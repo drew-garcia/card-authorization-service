@@ -1,6 +1,6 @@
 [project]
 name = "card-authorization-service"
-version = "0.1.0"
+version = "0.2.0"
 description = "A FastAPI and Postgres service that approves or declines card swipes in real time and stays correct under concurrent requests, retries and failures."
 readme = "README.md"
 authors = [
