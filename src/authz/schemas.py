@@ -114,3 +114,75 @@ class ReversalResponse(BaseModel):
     authorization_id: UUID
     released_cents: int
     hold_status: HoldStatus
+
+
+# Outbox events. Each event type lists here and in models.py (OUTBOX_EVENT_TYPES,
+# mirrored by a CHECK constraint); the unit tests check the lists match.
+AggregateType = Literal["authorization"]
+EventType = Literal[
+    "authorization.approved",
+    "authorization.declined",
+    "authorization.captured",
+    "authorization.reversed",
+    "authorization.expired",
+]
+
+# Event bodies are a contract with consumers: change one by adding a new
+# schema_version, not by editing it in place.
+
+
+class AuthorizationDecided(BaseModel):
+    """Payload of the authorization.approved and authorization.declined events."""
+
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: Literal[1] = 1
+    authorization_id: UUID
+    network_request_id: str
+    card_id: UUID
+    amount_cents: int
+    currency: Literal["USD"]
+    merchant_name: str
+    merchant_category_code: str
+    decision: Decision
+    decline_reason: DeclineReason | None
+
+
+class AuthorizationCaptured(BaseModel):
+    """Payload of authorization.captured: the hold was settled for amount_cents."""
+
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: Literal[1] = 1
+    authorization_id: UUID
+    capture_id: UUID
+    network_capture_id: str
+    card_id: UUID
+    amount_cents: int
+    released_cents: int
+    hold_status: HoldStatus
+
+
+class AuthorizationReversed(BaseModel):
+    """Payload of authorization.reversed: the whole hold went back to the card."""
+
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: Literal[1] = 1
+    authorization_id: UUID
+    reversal_id: UUID
+    network_reversal_id: str
+    card_id: UUID
+    released_cents: int
+
+
+class AuthorizationExpired(BaseModel):
+    """Payload of authorization.expired: the hold timed out and was released."""
+
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: Literal[1] = 1
+    authorization_id: UUID
+    hold_id: UUID
+    card_id: UUID
+    released_cents: int
