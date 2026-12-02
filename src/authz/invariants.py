@@ -14,6 +14,14 @@ The rules:
    captured comes from the ledger (minus the card's card_spend entries).
 4. For every card, the ledger's captured total matches what its holds say
    was captured.
+5. The outbox: no change has more than one event, every event matches its
+   change, and every event points to a change that exists. Each
+   authorization has at most one approved/declined event, matching its
+   decision; each capture and reversal at most one event; each hold at most
+   one expired event, and only if it is expired. "At most", not "exactly":
+   rows written before the outbox existed have no event (there was no
+   backfill). The tests start from an empty database, so they also check
+   the counts are equal.
 
 It uses plain SQL with GROUP BY: the database does the sums, so the check is
 one query per rule however many rows there are. It only reads, so for a
@@ -109,4 +117,82 @@ def check_invariants(session: Session) -> list[str]:
                 f"but its holds show {holds_captured}"
             )
 
+    problems.extend(_outbox_problems(session))
+    return problems
+
+
+# Rule 5. Each query returns (id, event count) for every row that breaks it.
+# payload->>'capture_id' reads a JSONB field as text, hence the ::text casts.
+_OUTBOX_CHECKS = [
+    (
+        """
+        SELECT a.id, COUNT(o.id)
+        FROM authorizations a
+        JOIN outbox_events o ON o.aggregate_id = a.id
+         AND o.event_type IN ('authorization.approved', 'authorization.declined')
+        GROUP BY a.id, a.decision
+        HAVING COUNT(o.id) > 1
+            OR bool_or(o.event_type <> 'authorization.' || a.decision)
+        """,
+        "authorization {id} has {count} decision events, or one not matching its decision",
+    ),
+    (
+        """
+        SELECT c.id, COUNT(o.id)
+        FROM captures c
+        JOIN outbox_events o ON o.event_type = 'authorization.captured'
+         AND o.payload->>'capture_id' = c.id::text
+        GROUP BY c.id, c.authorization_id
+        HAVING COUNT(o.id) > 1 OR bool_or(o.aggregate_id <> c.authorization_id)
+        """,
+        "capture {id} has {count} captured events, or one on another authorization",
+    ),
+    (
+        """
+        SELECT r.id, COUNT(o.id)
+        FROM reversals r
+        JOIN outbox_events o ON o.event_type = 'authorization.reversed'
+         AND o.payload->>'reversal_id' = r.id::text
+        GROUP BY r.id, r.authorization_id
+        HAVING COUNT(o.id) > 1 OR bool_or(o.aggregate_id <> r.authorization_id)
+        """,
+        "reversal {id} has {count} reversed events, or one on another authorization",
+    ),
+    (
+        """
+        SELECT h.id, COUNT(o.id)
+        FROM holds h
+        JOIN outbox_events o ON o.event_type = 'authorization.expired'
+         AND o.payload->>'hold_id' = h.id::text
+        GROUP BY h.id, h.status, h.authorization_id
+        HAVING COUNT(o.id) > 1 OR h.status <> 'expired'
+            OR bool_or(o.aggregate_id <> h.authorization_id)
+        """,
+        "hold {id} has {count} expired events, or isn't expired, or is on another authorization",
+    ),
+    (
+        """
+        SELECT o.id, 1
+        FROM outbox_events o
+        WHERE NOT CASE o.event_type
+            WHEN 'authorization.captured' THEN EXISTS
+                (SELECT 1 FROM captures c WHERE c.id::text = o.payload->>'capture_id')
+            WHEN 'authorization.reversed' THEN EXISTS
+                (SELECT 1 FROM reversals r WHERE r.id::text = o.payload->>'reversal_id')
+            WHEN 'authorization.expired' THEN EXISTS
+                (SELECT 1 FROM holds h WHERE h.id::text = o.payload->>'hold_id')
+            ELSE EXISTS
+                (SELECT 1 FROM authorizations a WHERE a.id = o.aggregate_id)
+        END
+        """,
+        "event {id} describes a change that doesn't exist",
+    ),
+]
+
+
+def _outbox_problems(session: Session) -> list[str]:
+    problems: list[str] = []
+    for sql, message in _OUTBOX_CHECKS:
+        for row_id, count in session.execute(text(sql)).all():
+            problems.append("outbox: " + message.format(id=row_id, count=count))
     return problems
