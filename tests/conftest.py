@@ -9,15 +9,17 @@ integration/ and concurrency/ conftests opt in to clean_tables for their tests.
 """
 
 from collections.abc import Callable, Iterator
-from uuid import UUID
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, make_url, text
+from sqlalchemy import Engine, insert, make_url, text
 from sqlmodel import Session, SQLModel, create_engine
 
 import authz.models  # noqa: F401  # registers the tables on SQLModel.metadata
+from authz.models import OutboxEventRow
 from authz.schemas import AuthorizationRequest
 from authz.services.authorizations import authorize
 from authz.services.cards import create_card
@@ -29,6 +31,8 @@ MakeCard = Callable[[int], str]
 MakeHold = Callable[[str, int, int], str]
 # event type -> (events of that type, changes that should each have one).
 OutboxCounts = Callable[[], dict[str, tuple[int, int]]]
+# Writes outbox events: (count, aggregates) -> their ids, oldest first.
+SeedEvents = Callable[[int, int], list[UUID]]
 
 
 @pytest.fixture(scope="session")
@@ -175,3 +179,42 @@ def outbox_counts(engine: Engine) -> OutboxCounts:
         return {event_type: (events, changes) for event_type, events, changes in rows}
 
     return _outbox_counts
+
+
+@pytest.fixture
+def seed_events(engine: Engine) -> SeedEvents:
+    """Returns a function that writes `count` unpublished outbox events.
+
+    For the delivery tests, which need many events fast and don't care what
+    they describe. Event i belongs to aggregate i % aggregates, and each event
+    is 1 ms newer than the one before, so the delivery order is known: the
+    first event of each aggregate is `approved`, the later ones `captured`.
+    They point at no real authorization, so check_invariants() would flag
+    them; tests that seed events don't call it.
+    """
+
+    def _seed_events(count: int, aggregates: int) -> list[UUID]:
+        aggregate_ids = [uuid4() for _ in range(aggregates)]
+        base = datetime.now(UTC) - timedelta(hours=1)
+        rows = [
+            {
+                "id": uuid4(),
+                "aggregate_type": "authorization",
+                "aggregate_id": aggregate_ids[i % aggregates],
+                "event_type": (
+                    "authorization.approved"
+                    if i < aggregates
+                    else "authorization.captured"
+                ),
+                "payload": {"seq": i},
+                "created_at": base + timedelta(milliseconds=i),
+            }
+            for i in range(count)
+        ]
+        with engine.begin() as conn:
+            # Chunks keep each INSERT's parameter count well under the driver's limit.
+            for start in range(0, count, 1_000):
+                conn.execute(insert(OutboxEventRow), rows[start : start + 1_000])
+        return [r["id"] for r in rows]
+
+    return _seed_events

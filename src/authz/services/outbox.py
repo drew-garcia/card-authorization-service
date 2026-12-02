@@ -3,8 +3,8 @@
 Appending never commits. It runs inside the caller's transaction, so an event
 commits or rolls back together with the change it describes (hard rule 2):
 no event is ever published for a change that didn't happen, and no committed
-change is ever missing its event. A relay worker (not built yet) will read
-rows WHERE published_at IS NULL and deliver them.
+change is ever missing its event. The delivery worker (services/delivery.py)
+reads rows WHERE published_at IS NULL and delivers them.
 """
 
 from collections.abc import Sequence
