@@ -40,6 +40,10 @@ concurrency tests, which CI runs 10 times against real Postgres.
   expiry worker uses `FOR UPDATE SKIP LOCKED`, so many copies can run at once.
 - **Each change commits whole or not at all.** A debit and its hold, a capture and its
   ledger entries, a release and its hold update each happen in one transaction.
+- **Every change announces itself exactly once.** Each authorization decision,
+  capture, reversal and expiry writes one row to `outbox_events` in the same
+  transaction as the change (a transactional outbox). If the transaction rolls back,
+  even at `COMMIT`, the event goes with it; a retry or a `409` writes none.
 - **The ledger always balances.** A deferred constraint trigger refuses any commit
   in which a ledger transaction's entries don't sum to zero.
 - **Balances match the books.** For every card, available = limit - pending holds -
