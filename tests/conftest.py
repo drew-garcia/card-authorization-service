@@ -27,6 +27,8 @@ from authz.settings import get_settings
 MakeCard = Callable[[int], str]
 # Places an approved hold: (card_id, amount_cents, age_seconds) -> authorization id.
 MakeHold = Callable[[str, int, int], str]
+# event type -> (events of that type, changes that should each have one).
+OutboxCounts = Callable[[], dict[str, tuple[int, int]]]
 
 
 @pytest.fixture(scope="session")
@@ -134,3 +136,42 @@ def make_hold(engine: Engine) -> MakeHold:
         return str(response.authorization_id)
 
     return _make_hold
+
+
+@pytest.fixture
+def outbox_counts(engine: Engine) -> OutboxCounts:
+    """Returns a function counting outbox events against the changes they describe.
+
+    For each event type it gives (events, changes). The tests start from
+    empty tables, so every change must have exactly one event and the two
+    numbers must be equal. check_invariants() can only check "at most one",
+    because rows from before the outbox existed have none.
+    """
+
+    def _outbox_counts() -> dict[str, tuple[int, int]]:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT t.event_type,
+                           (SELECT COUNT(*) FROM outbox_events o
+                            WHERE o.event_type = t.event_type),
+                           t.changes
+                    FROM (VALUES
+                      ('authorization.approved',
+                       (SELECT COUNT(*) FROM authorizations
+                        WHERE decision = 'approved')),
+                      ('authorization.declined',
+                       (SELECT COUNT(*) FROM authorizations
+                        WHERE decision = 'declined')),
+                      ('authorization.captured', (SELECT COUNT(*) FROM captures)),
+                      ('authorization.reversed', (SELECT COUNT(*) FROM reversals)),
+                      ('authorization.expired',
+                       (SELECT COUNT(*) FROM holds WHERE status = 'expired'))
+                    ) AS t(event_type, changes)
+                    """
+                )
+            ).all()
+        return {event_type: (events, changes) for event_type, events, changes in rows}
+
+    return _outbox_counts

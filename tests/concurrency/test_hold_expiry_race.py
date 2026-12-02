@@ -28,6 +28,8 @@ from authz.services.holds import expire_holds
 
 MakeCard = Callable[[int], str]
 MakeHold = Callable[[str, int, int], str]
+# The outbox_counts fixture in tests/conftest.py.
+OutboxCounts = Callable[[], dict[str, tuple[int, int]]]
 
 CARDS = 10
 HOLDS_PER_CARD = 100
@@ -93,7 +95,10 @@ def _statuses(engine: Engine) -> dict[str, int]:
 
 
 def test_concurrent_workers_release_each_hold_once(
-    engine: Engine, make_card: MakeCard, make_hold: MakeHold
+    engine: Engine,
+    make_card: MakeCard,
+    make_hold: MakeHold,
+    outbox_counts: OutboxCounts,
 ) -> None:
     cards = [make_card(LIMIT_CENTS) for _ in range(CARDS)]
     for card_id in cards:
@@ -110,6 +115,9 @@ def test_concurrent_workers_release_each_hold_once(
     assert all(avail == limit for limit, avail in _available(engine).values())
     with Session(engine) as s:
         assert check_invariants(s) == []
+    # One event per settled hold, whichever side won it.
+    counts = outbox_counts()
+    assert all(events == changes for events, changes in counts.values()), counts
     # The workers really overlapped: the work was shared, not done by one
     # thread while the others found nothing.
     assert sum(1 for batches in per_worker if batches) >= 2
@@ -125,7 +133,11 @@ async def _settle_all(
 
 
 def test_expiry_racing_captures_and_reversals_settles_each_hold_once(
-    live_server: str, engine: Engine, make_card: MakeCard, make_hold: MakeHold
+    live_server: str,
+    engine: Engine,
+    make_card: MakeCard,
+    make_hold: MakeHold,
+    outbox_counts: OutboxCounts,
 ) -> None:
     """Every old hold is captured, reversed or expired: exactly one of them.
 
@@ -204,3 +216,6 @@ def test_expiry_racing_captures_and_reversals_settles_each_hold_once(
     assert all(avail <= limit for limit, avail in _available(engine).values())
     with Session(engine) as s:
         assert check_invariants(s) == []
+    # One event per settled hold, whichever side won it.
+    counts = outbox_counts()
+    assert all(events == changes for events, changes in counts.values()), counts

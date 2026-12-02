@@ -26,13 +26,16 @@ from sqlmodel import Session, col, select
 
 from authz.models import AuthorizationRow, CaptureRow, CardRow, HoldRow, ReversalRow
 from authz.schemas import (
+    AuthorizationCaptured,
+    AuthorizationExpired,
+    AuthorizationReversed,
     CaptureRequest,
     CaptureResponse,
     HoldStatus,
     ReversalRequest,
     ReversalResponse,
 )
-from authz.services import ledger
+from authz.services import ledger, outbox
 from authz.services.idempotency import IdempotencyConflict, request_hash
 
 
@@ -107,6 +110,9 @@ def reversal_outcome(status: str) -> HoldStatus:
 #    debit (hard rule 3).
 # 5. A capture also posts its ledger transaction (services/ledger.py). It
 #    only inserts rows, so it takes no lock beyond the ones above.
+# 6. Append the outbox event (services/outbox.py), last, right before the
+#    commit: every check has passed by then, so a rejected request or a
+#    replay never writes one. It is an INSERT too, so it takes no new lock.
 #
 # Lock order is always hold, then card. authorize() locks the card and then
 # inserts a new hold, but it never locks an existing hold, so the two can't
@@ -181,6 +187,21 @@ def _capture(session: Session, request: CaptureRequest) -> CaptureResponse:
     # In the same transaction as the capture (hard rule 2): the entries
     # commit with it, or roll back with it if anything below fails.
     ledger.post_capture(session, capture_id, hold.card_id, request.amount_cents)
+    outbox.append_event(
+        session,
+        aggregate_type="authorization",
+        aggregate_id=hold.authorization_id,
+        event_type="authorization.captured",
+        payload=AuthorizationCaptured(
+            authorization_id=hold.authorization_id,
+            capture_id=capture_id,
+            network_capture_id=request.network_capture_id,
+            card_id=hold.card_id,
+            amount_cents=request.amount_cents,
+            released_cents=released_cents,
+            hold_status=new_status,
+        ),
+    )
     session.commit()
     # request.authorization_id, not hold.authorization_id: commit expires
     # loaded rows, and reading one again would run another SELECT.
@@ -228,6 +249,19 @@ def _reverse(session: Session, request: ReversalRequest) -> ReversalResponse:
         return _replay_reversal(session, original, hash_hex)
 
     _settle_hold(session, hold, new_status, 0, released_cents)
+    outbox.append_event(
+        session,
+        aggregate_type="authorization",
+        aggregate_id=hold.authorization_id,
+        event_type="authorization.reversed",
+        payload=AuthorizationReversed(
+            authorization_id=hold.authorization_id,
+            reversal_id=reversal_id,
+            network_reversal_id=request.network_reversal_id,
+            card_id=hold.card_id,
+            released_cents=released_cents,
+        ),
+    )
     session.commit()
     return ReversalResponse(
         reversal_id=reversal_id,
@@ -265,7 +299,8 @@ def expire_holds(session: Session, *, older_than_seconds: int, limit: int = 100)
        sorted id order: two batches that touch the same cards then lock them
        in the same order and can't deadlock each other.
 
-    Nothing is captured, so there is no ledger posting.
+    Nothing is captured, so there is no ledger posting. Each expired hold
+    gets an authorization.expired outbox event, in the same transaction.
     """
     try:
         return _expire_holds(session, older_than_seconds, limit)
@@ -278,7 +313,9 @@ def _expire_holds(session: Session, older_than_seconds: int, limit: int) -> int:
     # func.now() - timedelta(...) becomes now() - interval '...' in SQL.
     cutoff = func.now() - timedelta(seconds=older_than_seconds)
     claimed = session.exec(
-        select(HoldRow.id, HoldRow.card_id, HoldRow.amount_cents)
+        select(
+            HoldRow.id, HoldRow.authorization_id, HoldRow.card_id, HoldRow.amount_cents
+        )
         .where(HoldRow.status == "pending", col(HoldRow.created_at) < cutoff)
         .order_by(col(HoldRow.created_at))
         .limit(limit)
@@ -291,7 +328,7 @@ def _expire_holds(session: Session, older_than_seconds: int, limit: int) -> int:
     expired_ids = session.exec(
         update(HoldRow)
         .where(
-            col(HoldRow.id).in_([hold_id for hold_id, _, _ in claimed]),
+            col(HoldRow.id).in_([hold_id for hold_id, _, _, _ in claimed]),
             col(HoldRow.status) == "pending",
         )
         .values(status="expired", updated_at=func.now())
@@ -305,15 +342,32 @@ def _expire_holds(session: Session, older_than_seconds: int, limit: int) -> int:
     # only adds up amounts from the rows we locked; the balance itself is
     # never read here.
     released: defaultdict[UUID, int] = defaultdict(int)
-    for hold_id, card_id, amount_cents in claimed:
+    events: list[outbox.NewEvent] = []
+    for hold_id, authorization_id, card_id, amount_cents in claimed:
         if hold_id in expired:
             released[card_id] += amount_cents
+            events.append(
+                outbox.NewEvent(
+                    aggregate_type="authorization",
+                    aggregate_id=authorization_id,
+                    event_type="authorization.expired",
+                    payload=AuthorizationExpired(
+                        authorization_id=authorization_id,
+                        hold_id=hold_id,
+                        card_id=card_id,
+                        released_cents=amount_cents,
+                    ),
+                )
+            )
     for card_id in sorted(released):
         session.exec(
             update(CardRow)
             .where(col(CardRow.id) == card_id)
             .values(available_cents=col(CardRow.available_cents) + released[card_id])
         )
+    # One event per expired hold, one INSERT for the batch, in the same
+    # transaction as the releases.
+    outbox.append_events(session, events)
     session.commit()
     return len(expired)
 

@@ -21,6 +21,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
 
@@ -309,4 +310,70 @@ class LedgerEntryRow(SQLModel, table=True):
         sa_column=Column(
             DateTime(timezone=True), nullable=False, server_default=func.now()
         ),
+    )
+
+
+# The transactional outbox. Every event belongs to one authorization (its
+# aggregate), so a consumer sees each swipe's lifecycle as one ordered stream:
+# approved or declined, then at most one of captured, reversed or expired.
+# models.py and schemas.py both list the types; the unit tests check they match
+# the CHECK constraints below.
+OUTBOX_AGGREGATE_TYPES = ("authorization",)
+OUTBOX_EVENT_TYPES = (
+    "authorization.approved",
+    "authorization.declined",
+    "authorization.captured",
+    "authorization.reversed",
+    "authorization.expired",
+)
+
+
+class OutboxEventRow(SQLModel, table=True):
+    """One event to publish, written in the same transaction as its change.
+
+    The transactional outbox: because the event is an ordinary row, it commits
+    or rolls back together with the balance change and authorization record.
+    A relay (a later worker) reads unpublished rows and delivers them.
+    """
+
+    __tablename__ = "outbox_events"  # pyright: ignore[reportAssignmentType]
+    __table_args__ = (
+        CheckConstraint(
+            "aggregate_type IN ('authorization')",
+            name="ck_outbox_events_aggregate_type",
+        ),
+        CheckConstraint(
+            "event_type IN ('authorization.approved', 'authorization.declined', "
+            "'authorization.captured', 'authorization.reversed', "
+            "'authorization.expired')",
+            name="ck_outbox_events_event_type",
+        ),
+        # A partial index: only unpublished rows are in it, so the relay's
+        # "next batch" query stays fast however many published rows pile up.
+        Index(
+            "ix_outbox_events_unpublished",
+            "created_at",
+            postgresql_where=text("published_at IS NULL"),
+        ),
+    )
+
+    # Also the consumers' dedupe key: delivery will be at-least-once.
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    aggregate_type: str = Field(sa_type=Text)
+    # The authorization's id. No foreign key: declines for unknown cards are
+    # authorizations too, and events should outlive any future archiving.
+    aggregate_id: UUID = Field(index=True)
+    event_type: str = Field(sa_type=Text)
+    # JSONB: Postgres stores parsed JSON, so it can be queried and indexed.
+    # dict[str, Any] would be more precise, but SQLModel needs a concrete type.
+    payload: dict[str, object] = Field(sa_column=Column(JSONB, nullable=False))
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=True), nullable=False, server_default=func.now()
+        ),
+    )
+    # NULL until the relay has delivered the event.
+    published_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )

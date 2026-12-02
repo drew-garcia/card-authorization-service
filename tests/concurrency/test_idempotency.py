@@ -14,6 +14,8 @@ from authz.models import AuthorizationRow
 
 # The make_card fixture in tests/conftest.py: balance in cents -> new card id.
 MakeCard = Callable[[int], str]
+# The outbox_counts fixture in tests/conftest.py.
+OutboxCounts = Callable[[], dict[str, tuple[int, int]]]
 
 BALANCE_CENTS = 10_000
 AMOUNT_CENTS = 1_000
@@ -50,7 +52,11 @@ def _row_count(engine: Engine) -> int:
 # unknown_card: no card row to lock, so only the unique key serializes them.
 @pytest.mark.parametrize("card", ["existing_card", "unknown_card"])
 def test_concurrent_identical_requests_create_one_row(
-    live_server: str, make_card: MakeCard, engine: Engine, card: str
+    live_server: str,
+    make_card: MakeCard,
+    engine: Engine,
+    card: str,
+    outbox_counts: OutboxCounts,
 ) -> None:
     card_id = make_card(BALANCE_CENTS) if card == "existing_card" else str(uuid4())
     responses = asyncio.run(_post_all(live_server, [_body(card_id)] * REPEATS))
@@ -59,6 +65,13 @@ def test_concurrent_identical_requests_create_one_row(
     first = responses[0].json()
     assert all(r.json() == first for r in responses)
     assert _row_count(engine) == 1
+    # One decision, so one event: the 49 repeats rolled back before writing.
+    event_type = (
+        "authorization.approved"
+        if card == "existing_card"
+        else "authorization.declined"
+    )
+    assert outbox_counts()[event_type] == (1, 1)
     if card == "existing_card":
         assert first["decision"] == "approved"
         balance = httpx.get(f"{live_server}/cards/{card_id}").json()["available_cents"]

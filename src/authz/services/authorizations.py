@@ -8,11 +8,13 @@ from sqlmodel import Session, col, select
 
 from authz.models import AuthorizationRow, CardRow, HoldRow
 from authz.schemas import (
+    AuthorizationDecided,
     AuthorizationRequest,
     AuthorizationResponse,
     Decision,
     DeclineReason,
 )
+from authz.services import outbox
 
 # Re-exported: they lived here before captures and reversals needed them too.
 from authz.services.idempotency import IdempotencyConflict, request_hash
@@ -43,6 +45,9 @@ def authorize(session: Session, request: AuthorizationRequest) -> AuthorizationR
     IdempotencyConflict (409). A repeat does take the card's row lock and
     debit briefly before rolling back; that was the trade-off chosen over
     claiming the id first, which would need a nullable decision column.
+
+    Every decision also appends an authorization.approved or
+    authorization.declined event to the outbox, in the same transaction.
 
     An approval also places a pending hold for the amount, in the same
     transaction, so the debit and the hold always commit (or roll back)
@@ -117,6 +122,32 @@ def authorize(session: Session, request: AuthorizationRequest) -> AuthorizationR
                 amount_cents=request.amount_cents,
             )
         )
+    # The event, in the same transaction (hard rule 2). It comes after the
+    # repeat check above, so a retry never writes a second one, and a
+    # decline gets one too: consumers hear about every decision.
+    outbox.append_event(
+        session,
+        aggregate_type="authorization",
+        aggregate_id=authorization_id,
+        # Spelled out rather than f"authorization.{decision}": pyright can
+        # check a literal string against EventType, but not an f-string.
+        event_type=(
+            "authorization.approved"
+            if decision == "approved"
+            else "authorization.declined"
+        ),
+        payload=AuthorizationDecided(
+            authorization_id=authorization_id,
+            network_request_id=request.network_request_id,
+            card_id=request.card_id,
+            amount_cents=request.amount_cents,
+            currency=request.currency,
+            merchant_name=request.merchant_name,
+            merchant_category_code=request.merchant_category_code,
+            decision=decision,
+            decline_reason=decline_reason,
+        ),
+    )
     # commit() flushes the pending HoldRow INSERT first.
     session.commit()
     return AuthorizationResponse(

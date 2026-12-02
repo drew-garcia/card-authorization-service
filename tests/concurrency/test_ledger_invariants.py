@@ -31,6 +31,8 @@ from authz.invariants import check_invariants
 
 # The make_card fixture in tests/conftest.py: balance in cents -> new card id.
 MakeCard = Callable[[int], str]
+# The outbox_counts fixture in tests/conftest.py.
+OutboxCounts = Callable[[], dict[str, tuple[int, int]]]
 
 SEED = 20261127
 CARDS = 10
@@ -186,7 +188,11 @@ def _count(engine: Engine, table: str) -> int:
 
 
 def test_ledger_and_balances_add_up_after_1000_random_operations(
-    live_server: str, make_card: MakeCard, engine: Engine, session: Session
+    live_server: str,
+    make_card: MakeCard,
+    engine: Engine,
+    session: Session,
+    outbox_counts: OutboxCounts,
 ) -> None:
     rng = random.Random(SEED)
     card_ids = [make_card(rng.randint(5_000, 50_000)) for _ in range(CARDS)]
@@ -215,3 +221,7 @@ def test_ledger_and_balances_add_up_after_1000_random_operations(
     assert _unbalanced_transactions(engine) == []
     # ...and every other money rule, through the shared checker.
     assert check_invariants(session) == []
+    # And every committed change got exactly one outbox event: no retry,
+    # 409 or lost race wrote an extra one, and no success missed its own.
+    counts = outbox_counts()
+    assert all(events == changes for events, changes in counts.values()), counts
