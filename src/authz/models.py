@@ -15,6 +15,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     Text,
     UniqueConstraint,
     Uuid,
@@ -333,7 +334,7 @@ class OutboxEventRow(SQLModel, table=True):
 
     The transactional outbox: because the event is an ordinary row, it commits
     or rolls back together with the balance change and authorization record.
-    A relay (a later worker) reads unpublished rows and delivers them.
+    The delivery worker (services/delivery.py) sends unpublished rows.
     """
 
     __tablename__ = "outbox_events"  # pyright: ignore[reportAssignmentType]
@@ -348,7 +349,8 @@ class OutboxEventRow(SQLModel, table=True):
             "'authorization.expired')",
             name="ck_outbox_events_event_type",
         ),
-        # A partial index: only unpublished rows are in it, so the relay's
+        CheckConstraint("attempts >= 0", name="ck_outbox_events_attempts_nonnegative"),
+        # A partial index: only unpublished rows are in it, so the delivery worker's
         # "next batch" query stays fast however many published rows pile up.
         Index(
             "ix_outbox_events_unpublished",
@@ -373,7 +375,18 @@ class OutboxEventRow(SQLModel, table=True):
             DateTime(timezone=True), nullable=False, server_default=func.now()
         ),
     )
-    # NULL until the relay has delivered the event.
+    # NULL until the delivery worker has delivered the event.
     published_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
+    # Delivery retries (see services/delivery.py). attempts counts failed
+    # deliveries; next_attempt_at is when a failed event may be tried again
+    # (NULL means "now"), so a broken event backs off instead of being
+    # reclaimed in a hot loop. last_error is the latest failure, for humans.
+    attempts: int = Field(
+        default=0, sa_column=Column(Integer, nullable=False, server_default="0")
+    )
+    next_attempt_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    last_error: str | None = Field(default=None, sa_type=Text, nullable=True)
