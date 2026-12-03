@@ -317,11 +317,14 @@ def test_flaky_customer_gets_every_event_once_in_order(
 def test_concurrent_batches_are_disjoint(
     engine: Engine, seed_events: SeedEvents, make_endpoint: MakeEndpoint
 ) -> None:
-    """Four in-process workers (threads with their own connections) fan out
-    and drain at once; a slow send keeps their batches overlapping in time.
-    Every event is sent by exactly one of them."""
+    """Four in-process workers (threads with their own connections) drain at
+    once; a slow send keeps their batches overlapping in time. Every event is
+    sent by exactly one of them. Fan-out happens first: it is serialised, so
+    it isn't what this test is about (test_only_one_fan_out_runs_at_a_time)."""
     make_endpoint(max_in_flight=4)
     seed_events(1_000, 1_000)
+    with Session(engine) as s:
+        assert fan_out(s, limit=1_000) == 1_000
     start = threading.Barrier(4)
     sent: list[list[UUID]] = [[] for _ in range(4)]
 
@@ -334,13 +337,11 @@ def test_concurrent_batches_are_disjoint(
         start.wait()
         while True:
             with Session(engine) as s:
-                fanned = fan_out(s, limit=100)
-            with Session(engine) as s:
-                claimed = deliver_batch(
-                    s, send, limit=50, max_backoff_seconds=60
-                ).claimed
-            if claimed == 0 and fanned == 0:
-                return
+                if (
+                    deliver_batch(s, send, limit=50, max_backoff_seconds=60).claimed
+                    == 0
+                ):
+                    return
 
     threads = [threading.Thread(target=drain, args=(sent[i],)) for i in range(4)]
     for t in threads:
