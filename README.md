@@ -44,6 +44,11 @@ concurrency tests, which CI runs 10 times against real Postgres.
   capture, reversal and expiry writes one row to `outbox_events` in the same
   transaction as the change (a transactional outbox). If the transaction rolls back,
   even at `COMMIT`, the event goes with it; a retry or a `409` writes none.
+- **Events are delivered at least once, in order per authorization.** The delivery
+  worker marks an event sent in the same transaction that claimed it, after the
+  customer accepted it. Normally, SIGTERM included, each event arrives exactly once;
+  a crash between the customer's `2xx` and the commit sends that batch again, so
+  consumers dedupe on `X-Event-Id`.
 - **The ledger always balances.** A deferred constraint trigger refuses any commit
   in which a ledger transaction's entries don't sum to zero.
 - **Balances match the books.** For every card, available = limit - pending holds -
@@ -81,6 +86,31 @@ Every `HOLD_EXPIRY_INTERVAL_SECONDS` (default 60) it expires pending holds older
 than `HOLD_EXPIRY_SECONDS` (default 7 days), `HOLD_EXPIRY_BATCH_SIZE` (default 100)
 per transaction. It claims holds with `FOR UPDATE SKIP LOCKED`, so any number of
 copies can run at once without releasing a hold twice. Stop it with Ctrl-C or SIGTERM.
+
+## Delivery worker
+
+The delivery worker sends outbox events to a customer webhook (`DELIVERY_URL`) as
+JSON `POST`s. Try it locally with the fake customer, which counts deliveries per
+event id:
+
+```bash
+uv run authz-fake-customer                      # http://127.0.0.1:9000, stats at /stats
+DELIVERY_URL=http://127.0.0.1:9000/events uv run authz-delivery   # run as many as you like
+```
+
+- **Batches.** Each transaction claims up to `DELIVERY_BATCH_SIZE` (default 50) due
+  events with `FOR UPDATE SKIP LOCKED`, sends them, marks them published and
+  commits. Copies never claim the same event, so you can run several side by side.
+- **Ordering.** An event isn't claimed while an earlier event for the same
+  authorization is still unsent, so `captured` never arrives before `approved`.
+  Other authorizations aren't held up.
+- **Retries.** A failed send (refused, timed out after `DELIVERY_TIMEOUT_SECONDS`, or
+  not `2xx`) ends the batch. That event waits 2, 4, 8, ... seconds, up to
+  `DELIVERY_MAX_BACKOFF_SECONDS` (default 1 hour), before it's tried again.
+  `attempts` and `last_error` on the row show what happened.
+- **Shutdown.** On SIGTERM or Ctrl-C it finishes the batch in hand, commits, then exits.
+- **Headers.** `X-Event-Id` (the dedupe key), `X-Event-Type`, and
+  `User-Agent: authz-delivery/<host>-<pid>`.
 
 ## Tests
 

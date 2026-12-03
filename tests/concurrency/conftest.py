@@ -1,4 +1,4 @@
-"""Fixtures for concurrency tests, which hit a real multi-process server over HTTP."""
+"""Fixtures for concurrency tests, which run real servers and workers as processes."""
 
 import os
 import signal
@@ -105,3 +105,43 @@ def _wait_until_ready(
     proc.kill()
     output = log_path.read_text()
     pytest.fail(f"uvicorn not ready after {STARTUP_TIMEOUT_SECONDS}s:\n{output}")
+
+
+@pytest.fixture(scope="module")
+def customer_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """Run the fake customer as one uvicorn process; yield its base URL.
+
+    One process on purpose: its counters live in memory. Output goes to a
+    file for the same reason as live_server's (an unread pipe fills up).
+    """
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    log_path = tmp_path_factory.mktemp("customer") / "customer.log"
+    with log_path.open("w") as log_file:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "authz.simulator.customer:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                # A log line per request would only slow it down.
+                "--no-access-log",
+            ],
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            _wait_until_ready(proc, base_url, log_path)
+            yield base_url
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
