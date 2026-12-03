@@ -1,15 +1,22 @@
-"""The delivery worker: sends outbox events to the customer's webhook.
+"""The delivery worker: sends outbox events to every webhook endpoint, signed.
 
-Run it with `uv run authz-delivery` (or `python -m authz.workers.delivery`),
-with DELIVERY_URL set. Run as many copies as you like: each batch is claimed
-with FOR UPDATE SKIP LOCKED, so they never send the same event at once. The
-claim, retry and ordering rules are in services/delivery.py.
+Run it with `uv run authz-delivery` (or `python -m authz.workers.delivery`).
+Register endpoints first with POST /webhook-endpoints; until one exists,
+events wait in the outbox.
 
-This module only schedules and does HTTP. On SIGTERM or Ctrl-C it finishes
-the batch in hand (sends the rest, marks them published, commits) and then
-exits, so a deploy or scale-down doesn't cause a pile of redeliveries.
+Each process runs DELIVERY_CONCURRENCY threads, and you can run as many
+processes as you like. Batches are claimed with FOR UPDATE SKIP LOCKED, so no
+two threads send the same delivery at once, and each endpoint's max_in_flight
+caps how many of them can be busy with that endpoint. The claim, slot, retry
+and ordering rules are in services/delivery.py.
+
+This module only schedules, signs and does HTTP. On SIGTERM or Ctrl-C every
+thread finishes the batch in hand (sends the rest, records them, commits) and
+then the process exits, so a deploy or scale-down doesn't cause a pile of
+redeliveries.
 """
 
+import json
 import logging
 import os
 import signal
@@ -23,67 +30,98 @@ from sqlalchemy import Engine
 from sqlmodel import Session
 
 from authz.db import get_engine
-from authz.services.delivery import DeliveryError, OutboxMessage, Send, deliver_batch
+from authz.services.delivery import (
+    DeliveryError,
+    Endpoint,
+    OutboxMessage,
+    Send,
+    deliver_batch,
+    fan_out,
+)
+from authz.services.signing import webhook_headers
 from authz.settings import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
 
-def make_sender(client: httpx.Client, url: str, worker_id: str) -> Send:
-    """Return a `send` function that POSTs one event as JSON to `url`.
+def event_body(message: OutboxMessage) -> bytes:
+    """The JSON body of a delivery, as the exact bytes that get signed.
+
+    Serialised once, here, and sent with `content=` rather than `json=`, so
+    the bytes on the wire are the bytes the signature covers. Compact
+    separators just save space.
+    """
+    body = {
+        "id": str(message.id),
+        "aggregate_type": message.aggregate_type,
+        "aggregate_id": str(message.aggregate_id),
+        "event_type": message.event_type,
+        "created_at": message.created_at.isoformat(),
+        "payload": message.payload,
+    }
+    return json.dumps(body, separators=(",", ":")).encode()
+
+
+def make_sender(client: httpx.Client, worker_id: str) -> Send:
+    """Return a `send` function that POSTs one signed event to an endpoint.
 
     Anything but a 2xx is a failure, including a redirect (httpx doesn't
     follow redirects unless asked; a webhook that moved should be
     reconfigured, not chased). Transport errors and timeouts become
     DeliveryError too, so the service records them as a failed attempt.
+
+    The response is streamed and its body never read: only the status
+    matters, and an endpoint can't make the worker buffer a huge reply.
     """
     user_agent = f"authz-delivery/{worker_id}"
 
-    def send(message: OutboxMessage) -> None:
-        body = {
-            "id": str(message.id),
-            "aggregate_type": message.aggregate_type,
-            "aggregate_id": str(message.aggregate_id),
-            "event_type": message.event_type,
-            "created_at": message.created_at.isoformat(),
-            "payload": message.payload,
-        }
+    def send(endpoint: Endpoint, message: OutboxMessage) -> int:
+        body = event_body(message)
         headers = {
-            # The dedupe key: delivery is at-least-once.
-            "X-Event-Id": str(message.id),
+            # webhook-id (the dedupe key), webhook-timestamp, webhook-signature.
+            # Signed per attempt, so each retry has a fresh timestamp.
+            **webhook_headers([endpoint.secret], str(message.id), body),
+            "Content-Type": "application/json",
             "X-Event-Type": message.event_type,
             "User-Agent": user_agent,
         }
         try:
-            response = client.post(url, json=body, headers=headers)
+            with client.stream(
+                "POST", endpoint.url, content=body, headers=headers
+            ) as response:
+                status = response.status_code
         except httpx.HTTPError as exc:
             raise DeliveryError(f"{type(exc).__name__}: {exc}") from exc
-        if not response.is_success:
-            raise DeliveryError(f"HTTP {response.status_code}")
+        if not 200 <= status < 300:
+            raise DeliveryError(f"HTTP {status}", status_code=status)
+        return status
 
     return send
 
 
 def run(engine: Engine, settings: Settings, send: Send, stop: threading.Event) -> int:
-    """Deliver batches until `stop` is set; return how many events were sent.
+    """Fan out and deliver until `stop` is set; return how many were delivered.
 
-    `stop` is only looked at between batches, never inside one, which is what
-    makes shutdown finish the current batch. A full batch means there may be
-    more waiting, so the next one starts straight away; otherwise it sleeps
-    for the poll interval (stop.wait returns early when stop is set). A
-    failed batch also sleeps, so a dead customer isn't hammered. A database
-    error is logged and retried: its transaction was rolled back, and any
-    events it had sent go out again (at-least-once).
+    One loop per thread. `stop` is only looked at between batches, never
+    inside one, which is what makes shutdown finish the current batch. When
+    there was work it goes straight round again; when there was none it
+    sleeps for the poll interval (stop.wait returns early when stop is set).
+    A failed batch also sleeps, so a dead endpoint isn't hammered by this
+    thread. A database error is logged and retried: its transaction was
+    rolled back, and anything it had sent goes out again (at-least-once).
     """
     total = 0
     while not stop.is_set():
         try:
+            with Session(engine) as session:
+                fanned = fan_out(session, limit=settings.delivery_fan_out_batch_size)
             with Session(engine) as session:
                 result = deliver_batch(
                     session,
                     send,
                     limit=settings.delivery_batch_size,
                     max_backoff_seconds=settings.delivery_max_backoff_seconds,
+                    max_attempts=settings.delivery_max_attempts,
                 )
         except Exception:
             logger.exception("delivery batch failed; retrying next interval")
@@ -92,23 +130,31 @@ def run(engine: Engine, settings: Settings, send: Send, stop: threading.Event) -
         total += result.delivered
         if result.delivered:
             logger.info("delivered %d events", result.delivered)
-        if result.failed:
+        if result.failed and not result.dead:
             logger.warning("a delivery failed; it will be retried with backoff")
-        if result.failed or result.claimed < settings.delivery_batch_size:
+        if result.failed or (result.claimed == 0 and fanned == 0):
             stop.wait(settings.delivery_poll_interval_seconds)
     return total
 
 
 def main() -> None:
-    """Entry point: run the worker until SIGTERM or SIGINT."""
+    """Entry point: run the worker threads until SIGTERM or SIGINT."""
     logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s",
     )
     # httpx logs every request at INFO; one line per event is too much.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     settings = get_settings()
-    if not settings.delivery_url:
-        logger.error("DELIVERY_URL is not set; nowhere to deliver events")
+    pool = settings.db_pool_size + settings.db_max_overflow
+    if settings.delivery_concurrency > pool:
+        # Each thread holds a connection while it sends; more threads than
+        # connections would just queue for the pool and then time out.
+        logger.error(
+            "DELIVERY_CONCURRENCY (%d) is larger than the connection pool (%d)",
+            settings.delivery_concurrency,
+            pool,
+        )
         sys.exit(2)
 
     stop = threading.Event()
@@ -119,22 +165,40 @@ def main() -> None:
         )
         stop.set()
 
+    # Signal handlers always run in the main thread, which is why it only
+    # waits below and leaves the work to the other threads.
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
 
     worker_id = f"{socket.gethostname()}-{os.getpid()}"
     logger.info(
-        "delivery worker %s started: %s, batches of %d",
+        "delivery worker %s started: %d threads, batches of %d",
         worker_id,
-        settings.delivery_url,
+        settings.delivery_concurrency,
         settings.delivery_batch_size,
     )
-    # One client for the whole run, so connections are kept alive and reused
-    # instead of a new TCP connection per event.
+    engine = get_engine()
+    totals = [0] * settings.delivery_concurrency
+    # One client for the whole process, shared by the threads (httpx.Client
+    # is thread-safe), so connections are kept alive and reused.
     with httpx.Client(timeout=settings.delivery_timeout_seconds) as client:
-        send = make_sender(client, settings.delivery_url, worker_id)
-        total = run(get_engine(), settings, send, stop)
-    logger.info("delivery worker %s stopped after %d events", worker_id, total)
+        send = make_sender(client, worker_id)
+
+        def _loop(i: int) -> None:
+            totals[i] = run(engine, settings, send, stop)
+
+        threads = [
+            threading.Thread(target=_loop, args=(i,), name=f"delivery-{i}")
+            for i in range(settings.delivery_concurrency)
+        ]
+        for t in threads:
+            t.start()
+        # join() with a timeout, in a loop, so the main thread wakes up
+        # regularly and the signal handler gets to run promptly.
+        for t in threads:
+            while t.is_alive():
+                t.join(timeout=0.5)
+    logger.info("delivery worker %s stopped after %d events", worker_id, sum(totals))
 
 
 # `python -m authz.workers.delivery` runs the module as __main__.

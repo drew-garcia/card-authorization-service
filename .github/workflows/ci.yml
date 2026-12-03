@@ -17,8 +17,9 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # The concurrency suite runs 10 times (about 3 minutes locally), so leave room.
-    timeout-minutes: 25
+    # The concurrency suite runs 10 times (about 20 minutes locally, most of it
+    # the delivery tests' real worker processes and retry backoff), so leave room.
+    timeout-minutes: 40
 
     # A throwaway Postgres 17 for this job only, the same version as docker-compose.yml.
     services:

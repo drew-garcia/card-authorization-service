@@ -44,11 +44,14 @@ concurrency tests, which CI runs 10 times against real Postgres.
   capture, reversal and expiry writes one row to `outbox_events` in the same
   transaction as the change (a transactional outbox). If the transaction rolls back,
   even at `COMMIT`, the event goes with it; a retry or a `409` writes none.
-- **Events are delivered at least once, in order per authorization.** The delivery
-  worker marks an event sent in the same transaction that claimed it, after the
-  customer accepted it. Normally, SIGTERM included, each event arrives exactly once;
-  a crash between the customer's `2xx` and the commit sends that batch again, so
-  consumers dedupe on `X-Event-Id`.
+- **Webhooks are delivered at least once, signed, in order per authorization.**
+  Each event goes to every registered endpoint. A delivery is marked delivered in
+  the same transaction that claimed it, after the endpoint answered `2xx`. Normally,
+  SIGTERM included, each event reaches each endpoint once; a crash between the `2xx`
+  and the commit sends that batch again, so receivers dedupe on `webhook-id`.
+- **One slow customer can't hold up the others.** Each endpoint has `max_in_flight`
+  concurrency slots (Postgres advisory locks, freed even if a worker is killed), so
+  it never has more requests in flight than that, across every worker.
 - **The ledger always balances.** A deferred constraint trigger refuses any commit
   in which a ledger transaction's entries don't sum to zero.
 - **Balances match the books.** For every card, available = limit - pending holds -
@@ -87,30 +90,71 @@ than `HOLD_EXPIRY_SECONDS` (default 7 days), `HOLD_EXPIRY_BATCH_SIZE` (default 1
 per transaction. It claims holds with `FOR UPDATE SKIP LOCKED`, so any number of
 copies can run at once without releasing a hold twice. Stop it with Ctrl-C or SIGTERM.
 
-## Delivery worker
+## Webhooks
 
-The delivery worker sends outbox events to a customer webhook (`DELIVERY_URL`) as
-JSON `POST`s. Try it locally with the fake customer, which counts deliveries per
-event id:
+Every outbox event is delivered to every registered endpoint as a signed JSON
+`POST`. Register an endpoint, then run the delivery worker:
 
 ```bash
-uv run authz-fake-customer                      # http://127.0.0.1:9000, stats at /stats
-DELIVERY_URL=http://127.0.0.1:9000/events uv run authz-delivery   # run as many as you like
+curl -s localhost:8000/webhook-endpoints -H 'content-type: application/json' \
+  -d '{"url": "http://127.0.0.1:9000/events", "max_in_flight": 4}'
+# -> {"id": "...", "secret": "whsec_...", ...}  the secret is only shown here
+
+uv run authz-delivery         # run as many as you like
 ```
 
-- **Batches.** Each transaction claims up to `DELIVERY_BATCH_SIZE` (default 50) due
-  events with `FOR UPDATE SKIP LOCKED`, sends them, marks them published and
-  commits. Copies never claim the same event, so you can run several side by side.
-- **Ordering.** An event isn't claimed while an earlier event for the same
-  authorization is still unsent, so `captured` never arrives before `approved`.
-  Other authorizations aren't held up.
-- **Retries.** A failed send (refused, timed out after `DELIVERY_TIMEOUT_SECONDS`, or
-  not `2xx`) ends the batch. That event waits 2, 4, 8, ... seconds, up to
-  `DELIVERY_MAX_BACKOFF_SECONDS` (default 1 hour), before it's tried again.
-  `attempts` and `last_error` on the row show what happened.
-- **Shutdown.** On SIGTERM or Ctrl-C it finishes the batch in hand, commits, then exits.
-- **Headers.** `X-Event-Id` (the dedupe key), `X-Event-Type`, and
-  `User-Agent: authz-delivery/<host>-<pid>`.
+Until an endpoint exists, events wait in the outbox rather than being dropped. A new
+endpoint receives events created from then on. Try it with the fake customer, which
+verifies signatures, counts deliveries per event and applies each event once:
+
+```bash
+FAKE_CUSTOMER_SECRET=whsec_... uv run authz-fake-customer   # stats at :9000/stats
+```
+
+### Signatures
+
+Deliveries follow [Standard Webhooks](https://www.standardwebhooks.com), so any of
+its libraries can verify them (the tests check ours against the reference Python
+one):
+
+- `webhook-id`: the event id. The same on every retry and replay: the dedupe key.
+- `webhook-timestamp`: Unix seconds, signed afresh on every attempt, so a retry an
+  hour later still passes the receiver's 5-minute freshness check.
+- `webhook-signature`: `v1,<base64 HMAC-SHA256>` of `{id}.{timestamp}.{body}` with
+  the endpoint's secret. Verify the raw body, before parsing it.
+
+`authz.services.signing.verify()` is a reference receiver check.
+
+### Retries, dead deliveries and replay
+
+- **Fan-out.** The worker copies each new event into `webhook_deliveries`, one row
+  per endpoint, in one statement, so an event goes to all endpoints or none.
+- **Retries.** A failed attempt (refused, timed out after `DELIVERY_TIMEOUT_SECONDS`,
+  or not `2xx`) ends that endpoint's batch, and the delivery waits 2, 4, 8, ...
+  seconds (up to `DELIVERY_MAX_BACKOFF_SECONDS`) before the next try. Every attempt,
+  successful or not, is a row in `webhook_delivery_attempts` with its status code,
+  error and duration.
+- **Dead.** After `DELIVERY_MAX_ATTEMPTS` (default 8, about 4 minutes with the
+  default backoff) failures in a row, the delivery is marked `dead` and logged. A
+  dead delivery no longer holds up later events of its authorization.
+- **History.** `GET /events/{id}/deliveries` shows each endpoint's status and every
+  attempt.
+- **Replay.** `POST /events/{id}/replay` (optionally `?endpoint_id=...`) sends a
+  delivered or dead event again with a fresh set of attempts; a delivery that is
+  still pending is left alone, so replaying twice in a row sends once. `webhook-id`
+  stays the same, so a receiver that already applied the event drops it.
+
+### Ordering and concurrency
+
+- **Ordering.** A delivery waits while an earlier event of the same authorization
+  is still pending for that endpoint, so `captured` never arrives before `approved`.
+  Other authorizations and other endpoints aren't held up. A replayed old event can
+  arrive after newer ones; receivers that care should compare `created_at`.
+- **Concurrency.** Each worker process runs `DELIVERY_CONCURRENCY` threads (default
+  8; it must fit in `DB_POOL_SIZE`). A batch must hold one of its endpoint's
+  `max_in_flight` slots; an endpoint with every slot busy is skipped, not waited for.
+- **Shutdown.** On SIGTERM or Ctrl-C every thread finishes the batch in hand,
+  commits, then the process exits.
 
 ## Tests
 

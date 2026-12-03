@@ -1,11 +1,17 @@
-"""The fake customer counts every delivery, so duplicates and reordering show."""
+"""The fake customer counts every delivery, so duplicates and reordering show.
 
+It also verifies signatures when given a secret, applies each event once,
+and can fail each event's first N attempts.
+"""
+
+import json
 from collections.abc import Iterator
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
+from authz.services.signing import generate_secret, webhook_headers
 from authz.simulator.customer import app
 
 
@@ -26,8 +32,24 @@ def _deliver(
     worker: str = "w1",
 ) -> int:
     body = {"id": event_id, "aggregate_id": aggregate_id, "created_at": created_at}
-    headers = {"X-Event-Id": event_id, "User-Agent": worker}
+    headers = {"webhook-id": event_id, "User-Agent": worker}
     return client.post("/events", json=body, headers=headers).status_code
+
+
+def _signed(
+    client: TestClient, secret: str, event_id: str, body_override: bytes | None = None
+) -> int:
+    """Deliver one event signed with `secret`, as the worker would."""
+    body = json.dumps(
+        {
+            "id": event_id,
+            "aggregate_id": str(uuid4()),
+            "created_at": "2026-12-02T12:00:00Z",
+        }
+    ).encode()
+    headers = webhook_headers([secret], event_id, body)
+    sent = body if body_override is None else body_override
+    return client.post("/events", content=sent, headers=headers).status_code
 
 
 def test_counts_deliveries_and_duplicates(customer: TestClient) -> None:
@@ -38,6 +60,8 @@ def test_counts_deliveries_and_duplicates(customer: TestClient) -> None:
     stats = customer.get("/stats").json()
     assert stats["total"] == 3
     assert stats["unique"] == 2
+    # The duplicate was accepted (2xx) but applied only once.
+    assert stats["applied"] == 2
     assert stats["duplicates"] == {e2: 2}
     assert stats["by_worker"] == {"w1": 1, "w2": 2}
     assert stats["out_of_order"] == 0
@@ -59,7 +83,7 @@ def test_failures_are_counted_apart_from_deliveries(customer: TestClient) -> Non
     assert (stats["total"], stats["failures"]) == (0, 1)
 
 
-def test_missing_event_id_header_is_rejected(customer: TestClient) -> None:
+def test_missing_webhook_id_header_is_rejected(customer: TestClient) -> None:
     body = {
         "id": str(uuid4()),
         "aggregate_id": str(uuid4()),
@@ -71,3 +95,58 @@ def test_missing_event_id_header_is_rejected(customer: TestClient) -> None:
 def test_config_is_validated(customer: TestClient) -> None:
     assert customer.post("/config", json={"fail_rate": 1.5}).status_code == 422
     assert customer.post("/config", json={"delay_ms": -1}).status_code == 422
+    assert customer.post("/config", json={"fail_first_n": -1}).status_code == 422
+
+
+def test_fail_first_n_fails_each_event_n_times_then_accepts(
+    customer: TestClient,
+) -> None:
+    customer.post("/config", json={"fail_first_n": 3})
+    a, e1, e2 = str(uuid4()), str(uuid4()), str(uuid4())
+    codes = [_deliver(customer, e1, a, "2026-12-02T12:00:00Z") for _ in range(5)]
+    assert codes == [500, 500, 500, 204, 204]
+    assert _deliver(customer, e2, a, "2026-12-02T12:00:01Z") == 500  # counted per event
+    stats = customer.get("/stats").json()
+    assert stats["failures"] == 4
+    assert stats["applied"] == 1
+    assert stats["attempts_per_event"] == {"5": 1, "1": 1}  # JSON keys are strings
+
+
+def test_valid_signature_is_accepted(customer: TestClient) -> None:
+    secret = generate_secret()
+    customer.post("/config", json={"secret": secret})
+    assert _signed(customer, secret, str(uuid4())) == 204
+    stats = customer.get("/stats").json()
+    assert (stats["applied"], stats["bad_signatures"]) == (1, 0)
+
+
+def test_bad_signature_is_refused_and_not_applied(customer: TestClient) -> None:
+    secret = generate_secret()
+    customer.post("/config", json={"secret": secret})
+    assert _signed(customer, generate_secret(), str(uuid4())) == 401  # wrong key
+    assert _signed(customer, secret, str(uuid4()), body_override=b'{"x":1}') == 401
+    # Unsigned: no webhook-signature header at all.
+    assert _deliver(customer, str(uuid4()), str(uuid4()), "2026-12-02T12:00:00Z") == 401
+    stats = customer.get("/stats").json()
+    assert (stats["applied"], stats["total"], stats["bad_signatures"]) == (0, 0, 3)
+
+
+def test_secret_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = generate_secret()
+    monkeypatch.setenv("FAKE_CUSTOMER_SECRET", secret)
+    client = TestClient(app)
+    client.post("/reset")  # picks the secret up
+    try:
+        assert _signed(client, generate_secret(), str(uuid4())) == 401
+        assert _signed(client, secret, str(uuid4())) == 204
+    finally:
+        monkeypatch.delenv("FAKE_CUSTOMER_SECRET")
+        client.post("/reset")
+
+
+def test_malformed_body_is_rejected(customer: TestClient) -> None:
+    event_id = str(uuid4())
+    response = customer.post(
+        "/events", content=b"not json", headers={"webhook-id": event_id}
+    )
+    assert response.status_code == 422

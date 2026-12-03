@@ -32,6 +32,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-repeat>=0.9.4",
     "ruff>=0.17.5",
+    "standardwebhooks>=1.4.1",
 ]
 
 [tool.uv.build-backend]

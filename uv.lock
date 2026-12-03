@@ -80,6 +80,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-repeat" },
     { name = "ruff" },
+    { name = "standardwebhooks" },
 ]
 
 [package.metadata]
@@ -98,6 +99,7 @@ dev = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-repeat", specifier = ">=0.9.4" },
     { name = "ruff", specifier = ">=0.17.5" },
+    { name = "standardwebhooks", specifier = ">=1.4.1" },
 ]
 
 [[package]]
@@ -1589,6 +1591,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/04/6b/56dac6d06bd15f046f76edfa14eca057dc20c8781cde3df7864f744295d8/sqlmodel-0.0.50.tar.gz", hash = "sha256:8828720c5b6c397df72cdd055286846a352b614da80c1ba05ab7a57b2bb90821", size = 99272, upload-time = "2026-11-13T17:00:38.387Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/5c/ad/f3f627bd500cd88f20db43693a20f7316490bfa193e1c05761a32344737f/sqlmodel-0.0.50-py3-none-any.whl", hash = "sha256:df518bc74287e1da0b0d7833cd00f55e77cb1cdc8c27bc29f77eea27acb51c1a", size = 31430, upload-time = "2026-11-13T17:00:37.146Z" },
+]
+
+[[package]]
+name = "standardwebhooks"
+version = "1.4.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/65/e485605a796d60ad756d287c3d254ad75ef41027c113e1f9f4ed598d0dd6/standardwebhooks-1.4.1.tar.gz", hash = "sha256:91f4bd92fcf8e93323953936d4dd50a4d97050aec7410bc48f3094e3507e2b1f", size = 7805, upload-time = "2026-12-02T21:57:15.761Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/56/27/1f44d66454590ad94d7aadacbbb7bb5956cc9d1d0f72f8f13f2f09a318f4/standardwebhooks-1.4.1-py3-none-any.whl", hash = "sha256:70e0b8e93a2f2cff1a10a4fa81292a9baa1decb91b79cbb45d4c34c1f5dd6e9f", size = 8676, upload-time = "2026-12-02T21:57:14.58Z" },
 ]
 
 [[package]]

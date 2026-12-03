@@ -134,6 +134,80 @@ def test_upgrade_backfills_ledger_transactions_for_captures(
             conn.execute(text("TRUNCATE cards, authorizations, holds CASCADE"))
 
 
+def test_webhook_migration_keeps_sent_events_sent_and_downgrade_resends(
+    engine: Engine, alembic_config: Config
+) -> None:
+    """Upgrade: events the old worker sent stay published (no resend), unsent
+    ones stay in the outbox for fan-out. Downgrade: an event that reached no
+    endpoint goes back to unpublished, so the old worker sends it."""
+    sent, unsent, undelivered = (
+        "66666666-6666-4666-8666-666666666666",
+        "77777777-7777-4777-8777-777777777777",
+        "88888888-8888-4888-8888-888888888888",
+    )
+    insert_event = text(
+        "INSERT INTO outbox_events (id, aggregate_type, aggregate_id, event_type,"
+        " payload, published_at)"
+        " VALUES (:id, 'authorization', :id, 'authorization.approved', '{}', :pub)"
+    )
+    try:
+        command.downgrade(alembic_config, "4dc5645c42e6")
+        with engine.begin() as conn:
+            conn.execute(insert_event, {"id": sent, "pub": "2026-12-01T00:00:00Z"})
+            conn.execute(insert_event, {"id": unsent, "pub": None})
+            conn.execute(
+                text("UPDATE outbox_events SET attempts = 3 WHERE id = :id"),
+                {"id": unsent},
+            )
+        command.upgrade(alembic_config, "head")
+
+        with engine.connect() as conn:
+            published = dict(
+                conn.execute(
+                    text("SELECT id::text, published_at IS NOT NULL FROM outbox_events")
+                ).all()
+            )
+        assert published == {sent: True, unsent: False}
+        columns = {c["name"] for c in inspect(engine).get_columns("outbox_events")}
+        assert not columns & {"attempts", "next_attempt_at", "last_error"}
+
+        # Fan the unsent event out and fail it; add one that was delivered.
+        with engine.begin() as conn:
+            conn.execute(insert_event, {"id": undelivered, "pub": None})
+            conn.execute(
+                text(
+                    "INSERT INTO webhook_endpoints (id, url, secret, max_in_flight)"
+                    " VALUES (:e, 'https://example.com', 'whsec_AAAA', 1)"
+                ),
+                {"e": CARD_ID},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO webhook_deliveries (id, event_id, endpoint_id,"
+                    " aggregate_id, event_created_at, status, attempts, delivered_at)"
+                    " SELECT gen_random_uuid(), o.id, :e, o.aggregate_id, o.created_at,"
+                    " CASE WHEN o.id = :ok THEN 'delivered' ELSE 'dead' END, 0,"
+                    " CASE WHEN o.id = :ok THEN now() END"
+                    " FROM outbox_events o WHERE o.id IN (:ok, :bad)"
+                ),
+                {"e": CARD_ID, "ok": unsent, "bad": undelivered},
+            )
+            conn.execute(text("UPDATE outbox_events SET published_at = now()"))
+        command.downgrade(alembic_config, "4dc5645c42e6")
+
+        with engine.connect() as conn:
+            published = dict(
+                conn.execute(
+                    text("SELECT id::text, published_at IS NOT NULL FROM outbox_events")
+                ).all()
+            )
+        assert published == {sent: True, unsent: True, undelivered: False}
+    finally:
+        command.upgrade(alembic_config, "head")
+        with engine.begin() as conn:
+            conn.execute(text("TRUNCATE outbox_events, webhook_endpoints CASCADE"))
+
+
 CARD_ID = "11111111-1111-4111-8111-111111111111"
 APPROVED_ID = "22222222-2222-4222-8222-222222222222"
 DECLINED_ID = "33333333-3333-4333-8333-333333333333"

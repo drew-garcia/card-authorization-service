@@ -1,9 +1,18 @@
 """Request and response models for the HTTP API."""
 
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    StringConstraints,
+    UrlConstraints,
+    field_validator,
+)
 
 # Largest value a Postgres BIGINT can hold. Amounts above this could never be stored.
 BIGINT_MAX = 2**63 - 1
@@ -186,3 +195,102 @@ class AuthorizationExpired(BaseModel):
     hold_id: UUID
     card_id: UUID
     released_cents: int
+
+
+# Webhooks. DeliveryStatus mirrors WEBHOOK_DELIVERY_STATUSES in models.py
+# (and its CHECK constraint); the unit tests check they match.
+DeliveryStatus = Literal["pending", "delivered", "dead"]
+# Mirrors MAX_IN_FLIGHT_LIMIT in models.py; the unit tests check they match.
+MAX_IN_FLIGHT = 100
+
+# http or https only (HttpUrl), and at most 2,048 characters.
+WebhookUrl = Annotated[HttpUrl, UrlConstraints(max_length=2048)]
+
+
+class WebhookEndpointCreate(BaseModel):
+    """Body for POST /webhook-endpoints: where to send every event."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    url: WebhookUrl
+    # How many deliveries to this endpoint may be in flight at once.
+    max_in_flight: Annotated[int, Field(ge=1, le=MAX_IN_FLIGHT, strict=True)] = 4
+
+    # A classmethod validator: pydantic calls it after parsing the URL.
+    @field_validator("url")
+    @classmethod
+    def _no_credentials(cls, url: HttpUrl) -> HttpUrl:
+        """user:password@ in a URL ends up in logs and error messages; the
+        signature is how the receiver authenticates us."""
+        if url.username or url.password:
+            raise ValueError("the URL must not contain credentials")
+        return url
+
+
+class WebhookEndpoint(BaseModel):
+    """An endpoint as the API returns it. The secret is never shown again."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: UUID
+    url: str
+    max_in_flight: int
+    created_at: datetime
+
+
+class WebhookEndpointCreated(WebhookEndpoint):
+    """The response to POST /webhook-endpoints: the only time the secret is shown."""
+
+    # whsec_... ; the receiver verifies webhook-signature with it.
+    secret: str
+
+
+class WebhookDeliveryAttempt(BaseModel):
+    """One HTTP request made for a delivery."""
+
+    model_config = ConfigDict(frozen=True)
+
+    attempt_number: int
+    succeeded: bool
+    status_code: int | None
+    error: str | None
+    duration_ms: int
+    attempted_at: datetime
+
+
+class WebhookDelivery(BaseModel):
+    """One event's delivery to one endpoint, with every attempt, oldest first."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: UUID
+    endpoint_id: UUID
+    status: DeliveryStatus
+    attempts: int
+    next_attempt_at: datetime | None
+    last_error: str | None
+    delivered_at: datetime | None
+    attempt_history: list[WebhookDeliveryAttempt]
+
+
+class EventDeliveries(BaseModel):
+    """GET /events/{id}/deliveries: where an event has been sent, and how."""
+
+    model_config = ConfigDict(frozen=True)
+
+    event_id: UUID
+    # False while the event is still waiting in the outbox to be fanned out.
+    fanned_out: bool
+    deliveries: list[WebhookDelivery]
+
+
+class ReplayResponse(BaseModel):
+    """POST /events/{id}/replay: which deliveries were queued again."""
+
+    model_config = ConfigDict(frozen=True)
+
+    event_id: UUID
+    # Ids of the deliveries moved from delivered or dead back to pending.
+    # Ones already pending were left as they were: they're going anyway.
+    replayed: list[UUID]
+    deliveries: list[WebhookDelivery]

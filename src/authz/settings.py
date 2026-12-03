@@ -36,20 +36,29 @@ class Settings(BaseSettings):
     # transaction, and the card rows it locks, short.
     hold_expiry_batch_size: int = Field(default=100, gt=0)
 
-    # Outbox delivery (see workers/delivery.py). delivery_url is where events
-    # are POSTed. It may be unset because the API doesn't need it; the
-    # delivery worker refuses to start without it.
-    delivery_url: str | None = None
-    # Events claimed (and row-locked) per transaction.
+    # Webhook delivery (see workers/delivery.py). Endpoints and their secrets
+    # live in the webhook_endpoints table (POST /webhook-endpoints), not here.
+    # Deliveries claimed (and row-locked) per transaction, for one endpoint.
     delivery_batch_size: int = Field(default=50, gt=0)
-    # How long the worker sleeps when there was nothing (or little) to send.
+    # Outbox events fanned out into deliveries per transaction.
+    delivery_fan_out_batch_size: int = Field(default=500, gt=0)
+    # Threads per worker process, each running its own batches. Each holds a
+    # database connection while it sends, so this must fit in the pool
+    # (db_pool_size + db_max_overflow); the worker refuses to start otherwise.
+    delivery_concurrency: int = Field(default=8, gt=0)
+    # How long a thread sleeps when there was nothing to send.
     delivery_poll_interval_seconds: float = Field(default=1.0, gt=0)
-    # Per-request HTTP timeout. A batch holds its row locks and a database
-    # connection while it sends, and it stops at the first failure, so this
-    # also caps how long one slow customer can stall a batch.
+    # Per-request HTTP timeout. A batch holds its row locks, a concurrency
+    # slot and a database connection while it sends, and it stops at the
+    # first failure, so this also caps how long one slow endpoint can stall
+    # a batch.
     delivery_timeout_seconds: float = Field(default=5.0, gt=0)
-    # A failed event waits 2, 4, 8, ... seconds before its next try, capped here.
+    # A failed delivery waits 2, 4, 8, ... seconds before its next try, capped here.
     delivery_max_backoff_seconds: int = Field(default=3600, gt=0)
+    # After this many failed attempts in a row a delivery is marked dead and
+    # only POST /events/{id}/replay sends it again. With the default backoff,
+    # 8 attempts span about 4 minutes (2 + 4 + ... + 128 s).
+    delivery_max_attempts: int = Field(default=8, gt=0)
 
 
 @lru_cache

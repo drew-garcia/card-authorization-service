@@ -13,14 +13,25 @@ import httpx
 import pytest
 from sqlalchemy import Engine
 
+from authz.services.signing import generate_secret
+
 WORKERS = 4
 STARTUP_TIMEOUT_SECONDS = 20
+# The fake customer checks every delivery's signature with this secret, and
+# the endpoints the tests register use it (see customer_endpoint).
+CUSTOMER_SECRET = generate_secret()
 
 
 @pytest.fixture(autouse=True)
 def _clean_tables_before_each_test(clean_tables: None) -> None:
     """autouse=True applies this to every test in this folder, so each one
     starts with empty tables."""
+
+
+@pytest.fixture(scope="session")
+def customer_secret() -> str:
+    """The secret the fake customer verifies signatures with."""
+    return CUSTOMER_SECRET
 
 
 def _free_port() -> int:
@@ -113,6 +124,8 @@ def customer_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
     One process on purpose: its counters live in memory. Output goes to a
     file for the same reason as live_server's (an unread pipe fills up).
+    FAKE_CUSTOMER_SECRET makes it verify every signature, also after a
+    POST /config that doesn't mention the secret.
     """
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
@@ -131,6 +144,7 @@ def customer_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
                 # A log line per request would only slow it down.
                 "--no-access-log",
             ],
+            env={**os.environ, "FAKE_CUSTOMER_SECRET": CUSTOMER_SECRET},
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=True,

@@ -15,11 +15,13 @@ def _no_worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "HOLD_EXPIRY_SECONDS",
         "HOLD_EXPIRY_INTERVAL_SECONDS",
         "HOLD_EXPIRY_BATCH_SIZE",
-        "DELIVERY_URL",
         "DELIVERY_BATCH_SIZE",
+        "DELIVERY_FAN_OUT_BATCH_SIZE",
+        "DELIVERY_CONCURRENCY",
         "DELIVERY_POLL_INTERVAL_SECONDS",
         "DELIVERY_TIMEOUT_SECONDS",
         "DELIVERY_MAX_BACKOFF_SECONDS",
+        "DELIVERY_MAX_ATTEMPTS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -56,28 +58,35 @@ def test_hold_expiry_settings_must_be_positive(
 
 def test_delivery_defaults() -> None:
     s = Settings(database_url=DUMMY_URL, _env_file=None)  # pyright: ignore[reportCallIssue]
-    # Unset is allowed: the API doesn't need it, and the worker checks it itself.
-    assert s.delivery_url is None
     assert s.delivery_batch_size == 50
+    assert s.delivery_fan_out_batch_size == 500
+    # Fits in the default pool of 10 connections.
+    assert s.delivery_concurrency == 8
+    assert s.delivery_concurrency <= s.db_pool_size + s.db_max_overflow
     assert s.delivery_poll_interval_seconds == 1
     assert s.delivery_timeout_seconds == 5
     assert s.delivery_max_backoff_seconds == 3_600
+    assert s.delivery_max_attempts == 8
 
 
 @pytest.mark.parametrize(
     "name",
     [
         "DELIVERY_BATCH_SIZE",
+        "DELIVERY_FAN_OUT_BATCH_SIZE",
+        "DELIVERY_CONCURRENCY",
         "DELIVERY_POLL_INTERVAL_SECONDS",
         "DELIVERY_TIMEOUT_SECONDS",
         "DELIVERY_MAX_BACKOFF_SECONDS",
+        "DELIVERY_MAX_ATTEMPTS",
     ],
 )
 @pytest.mark.parametrize("value", ["0", "-1"])
 def test_delivery_settings_must_be_positive(
     monkeypatch: pytest.MonkeyPatch, name: str, value: str
 ) -> None:
-    """A zero batch would claim nothing forever; a zero timeout fails every send."""
+    """A zero batch would claim nothing forever; a zero timeout fails every send;
+    zero max attempts would mark every delivery dead before it was tried."""
     monkeypatch.setenv(name, value)
     with pytest.raises(ValidationError):
         Settings(database_url=DUMMY_URL, _env_file=None)  # pyright: ignore[reportCallIssue]
