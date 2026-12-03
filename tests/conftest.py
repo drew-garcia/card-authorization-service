@@ -20,9 +20,14 @@ from sqlmodel import Session, SQLModel, create_engine
 
 import authz.models  # noqa: F401  # registers the tables on SQLModel.metadata
 from authz.models import OutboxEventRow
-from authz.schemas import AuthorizationRequest
+from authz.schemas import (
+    AuthorizationRequest,
+    WebhookEndpointCreate,
+    WebhookEndpointCreated,
+)
 from authz.services.authorizations import authorize
 from authz.services.cards import create_card
+from authz.services.webhooks import create_endpoint
 from authz.settings import get_settings
 
 # Creates a card with the given balance in cents and returns its id.
@@ -33,6 +38,8 @@ MakeHold = Callable[[str, int, int], str]
 OutboxCounts = Callable[[], dict[str, tuple[int, int]]]
 # Writes outbox events: (count, aggregates) -> their ids, oldest first.
 SeedEvents = Callable[[int, int], list[UUID]]
+# Registers a webhook endpoint: (url, max_in_flight) -> it, secret included.
+MakeEndpoint = Callable[..., WebhookEndpointCreated]
 
 
 @pytest.fixture(scope="session")
@@ -218,3 +225,25 @@ def seed_events(engine: Engine) -> SeedEvents:
         return [r["id"] for r in rows]
 
     return _seed_events
+
+
+@pytest.fixture
+def make_endpoint(engine: Engine) -> MakeEndpoint:
+    """Returns a function that registers a webhook endpoint through the service.
+
+    The URL defaults to one that is never contacted: the delivery tests use
+    a fake `send`.
+    """
+
+    def _make_endpoint(
+        url: str = "http://customer.test/events", max_in_flight: int = 4
+    ) -> WebhookEndpointCreated:
+        with Session(engine) as s:
+            return create_endpoint(
+                s,
+                WebhookEndpointCreate.model_validate(
+                    {"url": url, "max_in_flight": max_in_flight}
+                ),
+            )
+
+    return _make_endpoint

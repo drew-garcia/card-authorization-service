@@ -349,9 +349,8 @@ class OutboxEventRow(SQLModel, table=True):
             "'authorization.expired')",
             name="ck_outbox_events_event_type",
         ),
-        CheckConstraint("attempts >= 0", name="ck_outbox_events_attempts_nonnegative"),
-        # A partial index: only unpublished rows are in it, so the delivery worker's
-        # "next batch" query stays fast however many published rows pile up.
+        # A partial index: only unpublished rows are in it, so the fan-out
+        # query stays fast however many published rows pile up.
         Index(
             "ix_outbox_events_unpublished",
             "created_at",
@@ -359,7 +358,8 @@ class OutboxEventRow(SQLModel, table=True):
         ),
     )
 
-    # Also the consumers' dedupe key: delivery will be at-least-once.
+    # Also the consumers' dedupe key (the webhook-id header): delivery is
+    # at-least-once.
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     aggregate_type: str = Field(sa_type=Text)
     # The authorization's id. No foreign key: declines for unknown cards are
@@ -375,14 +375,132 @@ class OutboxEventRow(SQLModel, table=True):
             DateTime(timezone=True), nullable=False, server_default=func.now()
         ),
     )
-    # NULL until the delivery worker has delivered the event.
+    # NULL until the delivery worker has fanned the event out: copied it into
+    # one webhook_deliveries row per endpoint. Retry state lives on those rows.
     published_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
-    # Delivery retries (see services/delivery.py). attempts counts failed
-    # deliveries; next_attempt_at is when a failed event may be tried again
-    # (NULL means "now"), so a broken event backs off instead of being
-    # reclaimed in a hot loop. last_error is the latest failure, for humans.
+
+
+# Webhooks. Every outbox event is delivered to every endpoint: the worker fans
+# an event out into one webhook_deliveries row per endpoint, then sends each
+# row on its own schedule. One slow or broken endpoint only delays its own rows.
+WEBHOOK_DELIVERY_STATUSES = ("pending", "delivered", "dead")
+# Upper bound on an endpoint's max_in_flight. Each in-flight delivery holds a
+# worker thread and a database connection, so this also caps what one
+# customer can take from everyone else.
+MAX_IN_FLIGHT_LIMIT = 100
+
+
+class WebhookEndpointRow(SQLModel, table=True):
+    """A customer URL that receives every event, signed with its secret."""
+
+    __tablename__ = "webhook_endpoints"  # pyright: ignore[reportAssignmentType]
+    __table_args__ = (
+        CheckConstraint(
+            f"max_in_flight BETWEEN 1 AND {MAX_IN_FLIGHT_LIMIT}",
+            name="ck_webhook_endpoints_max_in_flight",
+        ),
+    )
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    url: str = Field(sa_type=Text)
+    # "whsec_" + base64 of 32 random bytes (the Standard Webhooks format).
+    # Stored as is, not hashed: signing needs the key itself, unlike a
+    # password check. Encrypting it at rest is a follow-up.
+    secret: str = Field(sa_type=Text)
+    # How many deliveries to this endpoint may be in flight at once, across
+    # every worker process and thread.
+    max_in_flight: int = Field(sa_type=Integer)
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=True), nullable=False, server_default=func.now()
+        ),
+    )
+
+
+class WebhookDeliveryRow(SQLModel, table=True):
+    """One event on its way to one endpoint, with its retry state.
+
+    pending: due at next_attempt_at (NULL means now). delivered: the endpoint
+    answered 2xx. dead: it failed max_attempts times in a row; only a replay
+    (POST /events/{id}/replay) sends it again.
+    """
+
+    __tablename__ = "webhook_deliveries"  # pyright: ignore[reportAssignmentType]
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'delivered', 'dead')",
+            name="ck_webhook_deliveries_status",
+        ),
+        CheckConstraint(
+            "attempts >= 0", name="ck_webhook_deliveries_attempts_nonnegative"
+        ),
+        # delivered_at is set exactly when the delivery is delivered, and only
+        # a pending delivery can be scheduled for later.
+        CheckConstraint(
+            "(status = 'delivered') = (delivered_at IS NOT NULL)",
+            name="ck_webhook_deliveries_delivered_at_matches_status",
+        ),
+        CheckConstraint(
+            "status = 'pending' OR next_attempt_at IS NULL",
+            name="ck_webhook_deliveries_next_attempt_only_when_pending",
+        ),
+        # Fan-out inserts with ON CONFLICT DO NOTHING on this, so an event
+        # can never be queued twice for one endpoint.
+        UniqueConstraint(
+            "event_id", "endpoint_id", name="uq_webhook_deliveries_event_endpoint"
+        ),
+        # The claim: an endpoint's due rows, oldest event first.
+        Index(
+            "ix_webhook_deliveries_pending",
+            "endpoint_id",
+            "event_created_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+        # The ordering rule: "what is the oldest pending delivery of this
+        # authorization to this endpoint?" (see _claim in services/delivery.py).
+        # Equality on the first two columns, ORDER BY on the last two, so the
+        # LIMIT 1 reads one index entry and needs no sort. Without event_id
+        # (or with endpoint_id leading), a planner with no or stale
+        # statistics walked ix_webhook_deliveries_pending in time order
+        # instead, filtering out ~2,500 rows per candidate: 3-25 s per claim
+        # at 10,000 events, while holding an endpoint slot.
+        Index(
+            "ix_webhook_deliveries_pending_aggregate",
+            "aggregate_id",
+            "endpoint_id",
+            "event_created_at",
+            "event_id",
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    event_id: UUID = Field(
+        sa_column=Column(
+            Uuid,
+            ForeignKey("outbox_events.id", name="fk_webhook_deliveries_event_id"),
+            nullable=False,
+        )
+    )
+    endpoint_id: UUID = Field(
+        sa_column=Column(
+            Uuid,
+            ForeignKey(
+                "webhook_endpoints.id", name="fk_webhook_deliveries_endpoint_id"
+            ),
+            nullable=False,
+        )
+    )
+    # Copied from the event, so the ordering rule needs no join.
+    aggregate_id: UUID
+    event_created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    status: str = Field(default="pending", sa_type=Text)
+    # Failed attempts since the delivery was created or last replayed.
     attempts: int = Field(
         default=0, sa_column=Column(Integer, nullable=False, server_default="0")
     )
@@ -390,3 +508,49 @@ class OutboxEventRow(SQLModel, table=True):
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
     last_error: str | None = Field(default=None, sa_type=Text, nullable=True)
+    delivered_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=True), nullable=False, server_default=func.now()
+        ),
+    )
+
+
+class WebhookDeliveryAttemptRow(SQLModel, table=True):
+    """One HTTP request for a delivery, successful or not. Insert-only.
+
+    Written in the same transaction as the delivery's new state, so a worker
+    killed mid-batch leaves no attempt rows for that batch (its sends are
+    then repeated, and recorded, by the next worker).
+    """
+
+    __tablename__ = "webhook_delivery_attempts"  # pyright: ignore[reportAssignmentType]
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    delivery_id: UUID = Field(
+        sa_column=Column(
+            Uuid,
+            ForeignKey(
+                "webhook_deliveries.id",
+                name="fk_webhook_delivery_attempts_delivery_id",
+            ),
+            nullable=False,
+            index=True,
+        )
+    )
+    # 1 for the first try; starts again at 1 after a replay.
+    attempt_number: int = Field(sa_type=Integer)
+    succeeded: bool
+    # NULL when there was no HTTP response (refused, timed out).
+    status_code: int | None = Field(default=None, sa_type=Integer, nullable=True)
+    error: str | None = Field(default=None, sa_type=Text, nullable=True)
+    duration_ms: int = Field(sa_type=Integer)
+    attempted_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=True), nullable=False, server_default=func.now()
+        ),
+    )
