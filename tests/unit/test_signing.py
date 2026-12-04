@@ -56,6 +56,7 @@ def test_we_verify_the_reference_librarys_signature() -> None:
 def test_known_answer() -> None:
     """A fixed vector, so a change to the signing input can't slip through
     with both sides changing together."""
+    # The Standard Webhooks spec's published example. secret-scan: allow
     secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
     assert (
         sign(

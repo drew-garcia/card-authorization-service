@@ -34,8 +34,21 @@ from sqlmodel import Session
 
 def check_invariants(session: Session) -> list[str]:
     """Return one message per broken rule, or an empty list if all hold."""
-    problems: list[str] = []
+    return [
+        *ledger_balance_problems(session),
+        *capture_ledger_problems(session),
+        *card_balance_problems(session),
+        *outbox_problems(session),
+    ]
 
+
+# The rules are separate functions so the invariant checker (authz.checker)
+# can report each one under the hard rule it belongs to.
+
+
+def ledger_balance_problems(session: Session) -> list[str]:
+    """Rule 1: every ledger transaction has 2+ entries that sum to zero."""
+    problems: list[str] = []
     unbalanced = session.execute(
         text(
             """
@@ -51,7 +64,12 @@ def check_invariants(session: Session) -> list[str]:
         problems.append(
             f"ledger transaction {txn_id} has {count} entries summing to {total}"
         )
+    return problems
 
+
+def capture_ledger_problems(session: Session) -> list[str]:
+    """Rule 2: each capture posts exactly once, for its amount."""
+    problems: list[str] = []
     # For each capture: how many ledger transactions it has, and what they
     # post to each account. FILTER limits an aggregate to matching rows.
     bad_captures = session.execute(
@@ -86,7 +104,12 @@ def check_invariants(session: Session) -> list[str]:
             f"transactions posting card_spend {card_side} and "
             f"merchant_settlement {merchant_side}"
         )
+    return problems
 
+
+def card_balance_problems(session: Session) -> list[str]:
+    """Rules 3 and 4: each card's balance matches its holds and the ledger."""
+    problems: list[str] = []
     # Subqueries, not joins, for the two sums: joining holds and entries onto
     # cards at once would repeat each hold once per entry and inflate both.
     cards = session.execute(
@@ -116,8 +139,6 @@ def check_invariants(session: Session) -> list[str]:
                 f"card {card_id}: ledger shows {ledger_captured} cents captured "
                 f"but its holds show {holds_captured}"
             )
-
-    problems.extend(_outbox_problems(session))
     return problems
 
 
@@ -190,7 +211,8 @@ _OUTBOX_CHECKS = [
 ]
 
 
-def _outbox_problems(session: Session) -> list[str]:
+def outbox_problems(session: Session) -> list[str]:
+    """Rule 5: at most one matching event per change, none for missing changes."""
     problems: list[str] = []
     for sql, message in _OUTBOX_CHECKS:
         for row_id, count in session.execute(text(sql)).all():
