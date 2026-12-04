@@ -1,0 +1,162 @@
+"""`uv run simulator`: command-line entry point.
+
+Exit codes: 0 when every check passed, 1 when a check found a violation,
+2 when the run couldn't start (bad flags, API down).
+"""
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from simulator.config import Config
+from simulator.run import Report, SetupError, run
+
+
+def build_parser() -> argparse.ArgumentParser:
+    defaults = Config()
+    p = argparse.ArgumentParser(
+        prog="simulator",
+        description=(
+            "Drive the card authorization service like a card network: swipes "
+            "at a set rate with duplicates and bursts, a client timeout with "
+            "same-ID retries, then captures and reversals. Every request and "
+            "response goes to a JSONL file."
+        ),
+        # Shows each flag's default in --help.
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--base-url", default=defaults.base_url)
+    p.add_argument("--cards", type=int, default=defaults.cards)
+    p.add_argument(
+        "--rate", type=float, default=defaults.rate, help="new swipes per second"
+    )
+    p.add_argument(
+        "--seconds",
+        type=float,
+        default=defaults.seconds,
+        help="how long to send new swipes",
+    )
+    p.add_argument("--seed", type=int, default=None, help="repeat a run's plan")
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=defaults.timeout,
+        help="client timeout per attempt, in seconds",
+    )
+    p.add_argument("--max-attempts", type=int, default=defaults.max_attempts)
+    p.add_argument("--duplicate-rate", type=float, default=defaults.duplicate_rate)
+    p.add_argument(
+        "--burst-card-fraction", type=float, default=defaults.burst_card_fraction
+    )
+    p.add_argument(
+        "--burst-chance",
+        type=float,
+        default=defaults.burst_chance,
+        help="chance a scheduled swipe is a burst on a hot card",
+    )
+    p.add_argument(
+        "--settle-delay",
+        type=float,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        default=(defaults.settle_delay_min, defaults.settle_delay_max),
+        help="seconds from approval to capture or reversal",
+    )
+    p.add_argument("--max-in-flight", type=int, default=defaults.max_in_flight)
+    p.add_argument(
+        "--drain-seconds",
+        type=float,
+        default=defaults.drain_seconds,
+        help="time allowed for settlements and in-flight requests after the run",
+    )
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="JSONL log path (default: simulator-runs/<timestamp>-<run id>.jsonl)",
+    )
+    return p
+
+
+def config_from_args(argv: list[str] | None = None) -> Config:
+    args = build_parser().parse_args(argv)
+    return Config(
+        base_url=args.base_url,
+        cards=args.cards,
+        rate=args.rate,
+        seconds=args.seconds,
+        seed=args.seed,
+        timeout=args.timeout,
+        max_attempts=args.max_attempts,
+        duplicate_rate=args.duplicate_rate,
+        burst_card_fraction=args.burst_card_fraction,
+        burst_chance=args.burst_chance,
+        settle_delay_min=args.settle_delay[0],
+        settle_delay_max=args.settle_delay[1],
+        max_in_flight=args.max_in_flight,
+        drain_seconds=args.drain_seconds,
+        out=args.out,
+    )
+
+
+def print_report(report: Report) -> None:
+    s = report.summary
+    print(f"run {s['run_id']} (seed {s['seed']}), log: {report.path}")
+    print(
+        f"swipes {s['swipes']} at {s['achieved_rate']}/s (target {s['target_rate']}/s), "
+        f"requests {s['requests']}, retries {s['retries']}, timeouts {s['timeouts']}"
+    )
+    print(f"decisions {json.dumps(s['decisions'])}")
+    for kind, counts in s["by_kind"].items():
+        latency = s["latency_ms"].get(kind, {})
+        print(
+            f"  {kind:<19} {json.dumps(counts)}  "
+            f"p50 {latency.get('p50')} ms  p99 {latency.get('p99')} ms"
+        )
+    print(
+        f"cards checked {s['cards_checked']}, uncertain {s['cards_uncertain']}, "
+        f"unanswered requests {s['unresolved']}, "
+        f"max schedule lag {s['max_schedule_lag_ms']} ms"
+        + (", interrupted" if s["interrupted"] else "")
+    )
+    for w in s["warnings"][:20]:
+        print(f"warning: {w}")
+    answer_rate = s["swipe_answer_rate"]
+    if answer_rate is not None and answer_rate < 0.5:
+        print(
+            f"OVERLOADED: only {answer_rate:.0%} of swipe attempts were answered "
+            f"within {s['timeout']}s, so the retries multiplied the load"
+        )
+    if s["violations"]:
+        print(f"VIOLATIONS ({len(s['violations'])}):")
+        for v in s["violations"][:20]:
+            print(f"  {v}")
+    elif s["cards_checked"] < s["cards"]:
+        # No wrong answer was seen, but not everything could be checked.
+        print(
+            f"no violations seen, but only {s['cards_checked']} of {s['cards']} "
+            "card balances could be checked"
+        )
+    else:
+        print("all checks passed")
+
+
+def main(argv: list[str] | None = None) -> None:
+    try:
+        config = config_from_args(argv)
+    except ValueError as e:
+        print(f"simulator: {e}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        report = asyncio.run(run(config))
+    except SetupError as e:
+        print(f"simulator: {e}", file=sys.stderr)
+        sys.exit(2)
+    print_report(report)
+    sys.exit(0 if report.ok else 1)
+
+
+if __name__ == "__main__":
+    main()

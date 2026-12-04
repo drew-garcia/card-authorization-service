@@ -1,0 +1,176 @@
+"""The simulator's outside-in checks: idempotency, races and money."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+from simulator.checks import CONFLICT_MARKER, Tracker, summarize
+from simulator.client import Outcome
+from simulator.plan import CardPlan
+from simulator.recorder import Recorder
+
+APPROVED: dict[str, Any] = {
+    "authorization_id": "a1",
+    "network_request_id": "req-1",
+    "card_id": "c0",
+    "amount_cents": 500,
+    "decision": "approved",
+    "decline_reason": None,
+}
+
+
+def _ok(body: dict[str, Any], status: int = 200) -> Outcome:
+    return Outcome(status=status, body=body, attempts=1)
+
+
+TIMED_OUT = Outcome(status=None, body=None, attempts=3)
+
+
+def _tracker(*balances: int) -> Tracker:
+    return Tracker([CardPlan(initial_balance_cents=b, hot=False) for b in balances])
+
+
+def test_a_repeat_with_the_same_answer_counts_once() -> None:
+    t = _tracker(10_000)
+    t.expect("req-1", 0)
+    assert t.authorization("req-1", 0, 500, _ok(APPROVED)) == "a1"
+    # The duplicate: same answer, no second settlement, no second debit.
+    assert t.authorization("req-1", 0, 500, _ok(APPROVED)) is None
+    assert t.violations == []
+    assert t.books[0].expected_cents == 9_500
+    assert t.decisions == {"approved": 1}
+
+
+def test_a_repeat_with_a_different_answer_is_a_violation() -> None:
+    t = _tracker(10_000)
+    t.authorization("req-1", 0, 500, _ok(APPROVED))
+    t.authorization("req-1", 0, 500, _ok({**APPROVED, "authorization_id": "a2"}))
+    assert len(t.violations) == 1 and "different answer" in t.violations[0]
+
+
+def test_an_identical_repeat_refused_as_a_conflict_is_a_violation() -> None:
+    t = _tracker(10_000)
+    t.authorization(
+        "req-1",
+        0,
+        500,
+        _ok({"detail": f"network_request_id was {CONFLICT_MARKER}"}, 409),
+    )
+    assert len(t.violations) == 1
+
+
+def test_a_decline_debits_nothing() -> None:
+    t = _tracker(100)
+    declined = {
+        **APPROVED,
+        "decision": "declined",
+        "decline_reason": "insufficient_funds",
+    }
+    assert t.authorization("req-1", 0, 500, _ok(declined)) is None
+    assert t.books[0].expected_cents == 100
+    assert t.decisions == {"insufficient_funds": 1}
+
+
+def test_a_release_counts_once_however_often_it_is_answered() -> None:
+    t = _tracker(10_000)
+    t.authorization("req-1", 0, 500, _ok(APPROVED))
+    capture = _ok(
+        {"capture_id": "x", "released_cents": 200, "hold_status": "partially_captured"}
+    )
+    t.settlement("cap-1", 0, capture, contested=False)
+    t.settlement("cap-1", 0, capture, contested=False)
+    assert t.books[0].expected_cents == 10_000 - 500 + 200
+    assert t.violations == []
+
+
+def test_refusing_an_uncontested_settlement_is_a_violation() -> None:
+    t = _tracker(10_000)
+    refused = _ok({"detail": "cannot capture a hold that is reversed"}, 409)
+    t.settlement("cap-1", 0, refused, contested=False)
+    assert len(t.violations) == 1
+
+
+def test_losing_a_race_is_expected() -> None:
+    t = _tracker(10_000)
+    won = _ok({"reversal_id": "r", "released_cents": 500, "hold_status": "reversed"})
+    lost = _ok({"detail": "cannot capture a hold that is reversed"}, 409)
+    t.settlement("cap-1", 0, lost, contested=True)
+    t.settlement("rev-1", 0, won, contested=True)
+    t.race(lost, won, "a1")
+    assert t.violations == []
+
+
+def test_both_sides_of_a_race_winning_is_a_violation() -> None:
+    t = _tracker(10_000)
+    t.race(_ok({"released_cents": 0}), _ok({"released_cents": 500}), "a1")
+    assert len(t.violations) == 1 and "both" in t.violations[0]
+
+
+def test_a_card_with_an_unanswered_request_is_not_balance_checked() -> None:
+    t = _tracker(10_000, 10_000)
+    t.expect("req-1", 0)
+    t.authorization("req-1", 0, 500, TIMED_OUT)
+    t.expect("req-2", 1)
+    t.authorization("req-2", 1, 500, _ok({**APPROVED, "network_request_id": "req-2"}))
+    assert t.uncertain_cards() == {0}
+    # Card 0's balance is whatever it is: it's not compared.
+    assert t.check_balances({0: 1, 1: 9_500}) == 1
+    assert t.violations == []
+
+
+def test_a_later_answer_resolves_a_timed_out_request() -> None:
+    """The original timed out but its duplicate got through."""
+    t = _tracker(10_000)
+    t.expect("req-1", 0)
+    t.authorization("req-1", 0, 500, TIMED_OUT)
+    t.authorization("req-1", 0, 500, _ok(APPROVED))
+    assert t.uncertain_cards() == set()
+
+
+def test_a_wrong_balance_is_a_violation() -> None:
+    t = _tracker(10_000)
+    t.authorization("req-1", 0, 500, _ok(APPROVED))
+    assert t.check_balances({0: 9_000}) == 1
+    assert t.violations == ["card 0: available 9000, expected 9500"]
+
+
+def test_summary_counts_and_percentiles(tmp_path: Path) -> None:
+    t = _tracker(10_000)
+    with Recorder(tmp_path / "log.jsonl") as r:
+        for attempt, status, error, ms in [
+            (1, None, "timeout", 1000.0),
+            (2, 200, None, 20.0),
+        ]:
+            r.attempt(
+                kind="swipe",
+                network_id="req-1",
+                attempt=attempt,
+                method="POST",
+                path="/authorizations",
+                request={},
+                status=status,
+                response=None,
+                error=error,
+                latency_ms=ms,
+                queued_ms=0,
+            )
+        s = summarize(
+            r.attempts,
+            t,
+            target_rate=50,
+            swipes_sent=100,
+            swipe_seconds=2.0,
+            max_lag_ms=3,
+            cards_checked=1,
+            abandoned=0,
+            interrupted=False,
+        )
+    assert s["achieved_rate"] == 50
+    assert s["retries"] == 1 and s["timeouts"] == 1
+    # One of the two swipe attempts got an answer before the timeout.
+    assert s["swipe_answer_rate"] == 0.5
+    assert s["cards"] == 1 and s["cards_checked"] == 1
+    assert s["by_kind"] == {"swipe": {"timeout": 1, "200": 1}}
+    # Only answered attempts count towards latency.
+    assert s["latency_ms"]["swipe"] == {"p50": 20.0, "p99": 20.0}
+    json.dumps(s)  # it goes into the JSONL file, so it must serialise

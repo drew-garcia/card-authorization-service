@@ -1,0 +1,479 @@
+"""One simulator run: set up cards, send swipes on schedule, settle, check.
+
+Everything runs on one asyncio event loop. Each swipe is its own task, so
+hundreds can wait on the network at once on one thread: `await` hands the
+thread to another task until the response arrives. Because only one task
+runs at a time between awaits, the shared Tracker and Recorder need no locks.
+"""
+
+import asyncio
+import random
+import secrets
+import signal
+from collections.abc import Coroutine
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from simulator.checks import Tracker, summarize
+from simulator.client import Outcome, RetryPolicy, Sender
+from simulator.config import Config
+from simulator.plan import CardPlan, Duplicate, Planner, Settlement, Swipe
+from simulator.recorder import Kind, Recorder
+
+# Setup and final checks aren't part of the simulated traffic, so they get a
+# generous timeout of their own instead of the network's 1 second.
+SETUP_TIMEOUT_SECONDS = 10.0
+SETUP_CONCURRENCY = 20
+# All final balance reads together must finish within this.
+FINAL_CHECK_SECONDS = 20.0
+
+
+class SetupError(Exception):
+    """The run couldn't start: the API is down, or creating cards failed."""
+
+
+@dataclass(frozen=True)
+class Report:
+    path: Path
+    summary: dict[str, Any]
+
+    @property
+    def ok(self) -> bool:
+        return not self.summary["violations"]
+
+
+def default_out_path(run_id: str) -> Path:
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return Path("simulator-runs") / f"{stamp}-{run_id}.jsonl"
+
+
+class Simulation:
+    def __init__(
+        self,
+        config: Config,
+        client: httpx.AsyncClient,
+        recorder: Recorder,
+        *,
+        run_id: str,
+        seed: int,
+    ) -> None:
+        self.config = config
+        self.recorder = recorder
+        self.run_id = run_id
+        self.planner = Planner(config, run_id, seed)
+        self.sender = Sender(
+            client,
+            recorder,
+            RetryPolicy(timeout=config.timeout, max_attempts=config.max_attempts),
+            asyncio.Semaphore(config.max_in_flight),
+        )
+        self.card_plans: list[CardPlan] = []
+        self.card_ids: list[str] = []
+        self.tracker = Tracker([])
+        # Set when no more swipes will be scheduled: settlements still
+        # waiting out their delay are sent straight away.
+        self.draining = asyncio.Event()
+        # Set by Ctrl-C (SIGINT) or SIGTERM: stop scheduling new swipes.
+        self.stopping = asyncio.Event()
+        # Strong references to running tasks. The event loop only keeps weak
+        # ones, so a task nobody holds can be garbage-collected mid-flight.
+        self.tasks: set[asyncio.Task[None]] = set()
+        self.swipes_sent = 0
+        self.max_lag_ms = 0.0
+
+    def spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Task[None]) -> None:
+        self.tasks.discard(task)
+        # A bug in a flow shouldn't vanish silently in a background task.
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            self.tracker.violations.append(f"simulator error: {exc!r}")
+
+    async def _wait(self, seconds: float, until: asyncio.Event) -> None:
+        """Sleep, but wake early if `until` is set."""
+        if seconds <= 0 or until.is_set():
+            return
+        try:
+            await asyncio.wait_for(until.wait(), timeout=seconds)
+        except TimeoutError:
+            pass
+
+    # Setup
+
+    async def setup(self) -> None:
+        # Sender turns a refused connection or a timeout into status None.
+        outcome = await self.sender.send(
+            kind="health",
+            network_id=None,
+            method="GET",
+            path="/openapi.json",
+            retry=False,
+            timeout=SETUP_TIMEOUT_SECONDS,
+            log_response=False,
+        )
+        if outcome.status != 200:
+            raise SetupError(
+                f"the API at {self.config.base_url} isn't answering "
+                f"(status {outcome.status}). Is `uv run fastapi dev` running?"
+            )
+        self.card_plans = self.planner.cards()
+        self.tracker = Tracker(self.card_plans)
+        gate = asyncio.Semaphore(SETUP_CONCURRENCY)
+
+        async def create(plan: CardPlan) -> str:
+            async with gate:
+                # POST /cards has no idempotency key, so a retry after a
+                # timeout could open a second card. Never retry it.
+                outcome = await self.sender.send(
+                    kind="card",
+                    network_id=None,
+                    method="POST",
+                    path="/cards",
+                    body={"initial_balance_cents": plan.initial_balance_cents},
+                    retry=False,
+                    timeout=SETUP_TIMEOUT_SECONDS,
+                )
+            if outcome.status != 201:
+                raise SetupError(
+                    f"creating a card failed: {outcome.status} {outcome.body!r}"
+                )
+            return str(outcome.body["id"])
+
+        # gather keeps the results in the order of the plans.
+        self.card_ids = list(
+            await asyncio.gather(*(create(p) for p in self.card_plans))
+        )
+
+    # Swipes
+
+    async def schedule(self) -> float:
+        """Launch swipes at their due times. Returns how long it ran, in seconds.
+
+        Open loop: each swipe starts on schedule whether or not earlier ones
+        have been answered. A load generator that waits for each answer
+        before sending the next slows down exactly when the server does, and
+        hides the slowness it should be measuring ("coordinated omission").
+        """
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        for arrival in self.planner.arrivals(self.card_plans):
+            await self._wait(start + arrival.due - loop.time(), self.stopping)
+            if self.stopping.is_set():
+                break
+            # How late this arrival is: a sign the simulator itself is the
+            # bottleneck, not the server.
+            lag = (loop.time() - start - arrival.due) * 1000
+            self.max_lag_ms = max(self.max_lag_ms, lag)
+            for swipe in arrival.swipes:
+                self.swipes_sent += 1
+                self.spawn(self._swipe_flow(swipe))
+        # Wait out the last gap so a run lasts `seconds`, not slightly less.
+        await self._wait(start + self.config.seconds - loop.time(), self.stopping)
+        return loop.time() - start
+
+    def _swipe_body(self, swipe: Swipe) -> dict[str, Any]:
+        return {
+            "network_request_id": swipe.network_request_id,
+            "card_id": self.card_ids[swipe.card_index],
+            "amount_cents": swipe.amount_cents,
+            "currency": "USD",
+            "merchant_name": swipe.merchant_name,
+            "merchant_category_code": swipe.merchant_category_code,
+        }
+
+    async def _with_duplicate(
+        self,
+        duplicate: Duplicate,
+        send: Coroutine[Any, Any, None],
+        resend: Coroutine[Any, Any, None],
+    ) -> None:
+        """Run `send`, and `resend` too if the plan says to send it twice."""
+        if duplicate is None:
+            resend.close()  # never awaited: close it to avoid a warning
+            await send
+        elif duplicate == "concurrent":
+            await asyncio.gather(send, resend)
+        else:
+            delay = duplicate
+
+            async def later() -> None:
+                await asyncio.sleep(delay)
+                await resend
+
+            # A separate task, so the original's settlement isn't held up.
+            self.spawn(later())
+            await send
+
+    async def _swipe_flow(self, swipe: Swipe) -> None:
+        body = self._swipe_body(swipe)
+        self.tracker.expect(swipe.network_request_id, swipe.card_index)
+
+        async def one(kind: Kind) -> None:
+            outcome = await self.sender.send(
+                kind=kind,
+                network_id=swipe.network_request_id,
+                method="POST",
+                path="/authorizations",
+                body=body,
+            )
+            authorization_id = self.tracker.authorization(
+                swipe.network_request_id, swipe.card_index, swipe.amount_cents, outcome
+            )
+            # Only the first approval of this network ID plans a settlement,
+            # whether it came from the original or the duplicate.
+            if authorization_id is not None:
+                self.spawn(self._settle(swipe, authorization_id))
+
+        await self._with_duplicate(
+            swipe.duplicate, one("swipe"), one("duplicate_swipe")
+        )
+
+    # Settlements
+
+    async def _settle(self, swipe: Swipe, authorization_id: str) -> None:
+        plan = swipe.settlement
+        if plan.kind == "none":
+            return  # left pending, for the hold expiry worker
+        await self._wait(plan.delay, self.draining)
+        card = swipe.card_index
+        if plan.kind == "capture":
+            await self._capture(plan, card, authorization_id)
+        elif plan.kind == "reversal":
+            await self._reversal(plan, card, authorization_id)
+        else:
+            await self._race(plan, card, authorization_id)
+
+    def _capture_body(self, plan: Settlement, authorization_id: str) -> dict[str, Any]:
+        return {
+            "network_capture_id": plan.network_capture_id,
+            "authorization_id": authorization_id,
+            "amount_cents": plan.capture_cents,
+        }
+
+    def _reversal_body(self, plan: Settlement, authorization_id: str) -> dict[str, Any]:
+        return {
+            "network_reversal_id": plan.network_reversal_id,
+            "authorization_id": authorization_id,
+        }
+
+    async def _send_settlement(
+        self,
+        kind: Kind,
+        network_id: str,
+        path: str,
+        body: dict[str, Any],
+        card: int,
+        *,
+        contested: bool = False,
+    ) -> Outcome:
+        outcome = await self.sender.send(
+            kind=kind, network_id=network_id, method="POST", path=path, body=body
+        )
+        self.tracker.settlement(network_id, card, outcome, contested=contested)
+        return outcome
+
+    async def _capture(
+        self, plan: Settlement, card: int, authorization_id: str
+    ) -> None:
+        assert plan.network_capture_id is not None
+        network_id = plan.network_capture_id
+        body = self._capture_body(plan, authorization_id)
+        self.tracker.expect(network_id, card)
+
+        async def one(kind: Kind) -> None:
+            await self._send_settlement(kind, network_id, "/captures", body, card)
+
+        await self._with_duplicate(
+            plan.capture_duplicate, one("capture"), one("duplicate_capture")
+        )
+
+    async def _reversal(
+        self, plan: Settlement, card: int, authorization_id: str
+    ) -> None:
+        assert plan.network_reversal_id is not None
+        network_id = plan.network_reversal_id
+        body = self._reversal_body(plan, authorization_id)
+        self.tracker.expect(network_id, card)
+
+        async def one(kind: Kind) -> None:
+            await self._send_settlement(kind, network_id, "/reversals", body, card)
+
+        await self._with_duplicate(
+            plan.reversal_duplicate, one("reversal"), one("duplicate_reversal")
+        )
+
+    async def _race(self, plan: Settlement, card: int, authorization_id: str) -> None:
+        """A capture and a reversal at the same moment. The hold row lock
+        must let exactly one of them move the hold out of pending."""
+        assert plan.network_capture_id is not None
+        assert plan.network_reversal_id is not None
+        self.tracker.expect(plan.network_capture_id, card)
+        self.tracker.expect(plan.network_reversal_id, card)
+        capture, reversal = await asyncio.gather(
+            self._send_settlement(
+                "capture",
+                plan.network_capture_id,
+                "/captures",
+                self._capture_body(plan, authorization_id),
+                card,
+                contested=True,
+            ),
+            self._send_settlement(
+                "reversal",
+                plan.network_reversal_id,
+                "/reversals",
+                self._reversal_body(plan, authorization_id),
+                card,
+                contested=True,
+            ),
+        )
+        self.tracker.race(capture, reversal, authorization_id)
+
+    # End of run
+
+    async def drain(self) -> int:
+        """Send settlements now and wait for everything still running.
+
+        Returns how many tasks were cancelled at the deadline. Their requests
+        never got an answer, so their cards count as uncertain.
+        """
+        self.draining.set()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.config.drain_seconds
+        # Tasks can start more tasks (an approval starts its settlement), so
+        # keep waiting until none are left or time is up.
+        while self.tasks and (remaining := deadline - loop.time()) > 0:
+            await asyncio.wait(set(self.tasks), timeout=remaining)
+        abandoned = len(self.tasks)
+        for task in list(self.tasks):
+            task.cancel()
+        if self.tasks:
+            await asyncio.wait(set(self.tasks))
+        return abandoned
+
+    async def final_balances(self) -> dict[int, int]:
+        """The available balance of every card that can be checked.
+
+        Cards with an unanswered request are skipped: their expected balance
+        is unknown, so reading it would prove nothing. Each read is one
+        attempt, and all of them share one deadline, so an overloaded server
+        delays the end of a run by at most FINAL_CHECK_SECONDS rather than
+        by a retried timeout per card.
+        """
+        uncertain = self.tracker.uncertain_cards()
+        wanted = [
+            (i, card_id)
+            for i, card_id in enumerate(self.card_ids)
+            if i not in uncertain
+        ]
+        gate = asyncio.Semaphore(SETUP_CONCURRENCY)
+        balances: dict[int, int] = {}
+        unreadable: list[int] = []
+
+        async def fetch(index: int, card_id: str) -> None:
+            async with gate:
+                outcome = await self.sender.send(
+                    kind="balance",
+                    network_id=None,
+                    method="GET",
+                    path=f"/cards/{card_id}",
+                    retry=False,
+                    timeout=SETUP_TIMEOUT_SECONDS,
+                )
+            if outcome.status == 200:
+                balances[index] = outcome.body["available_cents"]
+            else:
+                unreadable.append(index)
+
+        try:
+            async with asyncio.timeout(FINAL_CHECK_SECONDS):
+                await asyncio.gather(*(fetch(i, c) for i, c in wanted))
+        except TimeoutError:
+            pass  # the cards not read yet are reported below
+        missing = len(wanted) - len(balances)
+        if missing:
+            # An availability problem, not a wrong balance: report it, but
+            # don't call it a violation.
+            self.tracker.warnings.append(
+                f"{missing} card balances couldn't be read "
+                f"({len(unreadable)} errors, the rest past the "
+                f"{FINAL_CHECK_SECONDS:.0f}s deadline)"
+            )
+        return balances
+
+
+def _install_stop_handlers(stopping: asyncio.Event) -> None:
+    """Ctrl-C or SIGTERM: stop sending new swipes, then finish as normal."""
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stopping.set)
+        except (NotImplementedError, RuntimeError):
+            pass  # Windows, or not the main thread: default handling
+
+
+async def run(config: Config, *, handle_signals: bool = True) -> Report:
+    # Random, not from the seed: two runs with the same seed must still use
+    # different network IDs (see Planner).
+    run_id = secrets.token_hex(4)
+    # A seed is always used, and logged, so a run's plan can be repeated.
+    seed = (
+        config.seed
+        if config.seed is not None
+        else random.SystemRandom().getrandbits(32)
+    )
+    path = config.out or default_out_path(run_id)
+    # The client's own timeout is off: Sender bounds each attempt itself.
+    # The pool allows every in-flight request a connection, so no request
+    # spends its 1 second waiting for one.
+    limits = httpx.Limits(
+        max_connections=config.max_in_flight + SETUP_CONCURRENCY,
+        max_keepalive_connections=config.max_in_flight,
+    )
+    async with httpx.AsyncClient(
+        base_url=config.base_url, timeout=None, limits=limits
+    ) as client:
+        with Recorder(path) as recorder:
+            sim = Simulation(config, client, recorder, run_id=run_id, seed=seed)
+            recorder.run_started(
+                run_id=run_id,
+                seed=seed,
+                started_at=datetime.now(UTC).isoformat(),
+                # vars() turns the dataclass into a dict of its fields.
+                config={
+                    k: str(v) if isinstance(v, Path) else v
+                    for k, v in vars(config).items()
+                },
+            )
+            if handle_signals:
+                _install_stop_handlers(sim.stopping)
+            await sim.setup()
+            swipe_seconds = await sim.schedule()
+            abandoned = await sim.drain()
+            balances = await sim.final_balances()
+            checked = sim.tracker.check_balances(balances)
+            summary = {
+                "run_id": run_id,
+                "seed": seed,
+                "timeout": config.timeout,
+                **summarize(
+                    recorder.attempts,
+                    sim.tracker,
+                    target_rate=config.rate,
+                    swipes_sent=sim.swipes_sent,
+                    swipe_seconds=swipe_seconds,
+                    max_lag_ms=sim.max_lag_ms,
+                    cards_checked=checked,
+                    abandoned=abandoned,
+                    interrupted=sim.stopping.is_set(),
+                ),
+            }
+            recorder.summary(summary)
+    return Report(path=path, summary=summary)
