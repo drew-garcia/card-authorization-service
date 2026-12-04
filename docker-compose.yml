@@ -1,14 +1,47 @@
-# Local development database. The credentials are for this machine only.
+# The whole stack: Postgres, migrations, the API (4 workers), 2 delivery
+# workers, the hold expiry worker and the fake customer that receives webhooks.
+# Spec and edge cases: design-notes/compose-stack.md.
+#
+#   docker compose run --rm --build simulate   # everything, then simulate and check (exit 0 = pass)
+#   docker compose up -d --wait                # the long-running stack
+#   docker compose up -d postgres              # only the database, for native dev and pytest
+#
+# Every ${VAR:-default} can be set in .env (see .env.example); none is needed.
+# The credentials are for this machine only.
+
+# YAML anchors (&name / <<: *name) share settings between services. Compose
+# ignores top-level keys that start with x-.
+x-app: &app
+  build:
+    context: .
+    target: runtime
+  image: card-authorization-service:runtime
+  environment: &app-env
+    # Set here, not read from .env: the host's .env points at localhost:5433
+    # for native dev, and a fresh clone has no .env. authz_stack is the
+    # stack's own database; the simulation empties it, so it must not be
+    # the dev database (authz) or the tests' (authz_test).
+    DATABASE_URL: postgresql+psycopg://authz:${POSTGRES_PASSWORD:-authz}@postgres:5432/authz_stack
+  # A tiny init process as PID 1: forwards signals and reaps zombie processes.
+  init: true
+  restart: unless-stopped
+
 services:
   postgres:
     image: postgres:17
+    # The default max_connections (100) is too close to what the stack uses:
+    # 4 API workers x 10 + 2 delivery workers x 10 + hold expiry 10, plus the
+    # simulator and checker. See DB_POOL_SIZE in src/authz/settings.py.
+    command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_USER: authz
-      POSTGRES_PASSWORD: authz
+      # Only applied when the volume is first created; changing it later
+      # needs `docker compose down -v` (which deletes the data).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-authz}
       POSTGRES_DB: authz
     ports:
       # Host port 5433, so it doesn't clash with a Postgres already on 5432.
-      - "5433:5432"
+      - "${POSTGRES_PORT:-5433}:5432"
     volumes:
       # A named volume keeps the data when the container restarts or is recreated.
       - pgdata:/var/lib/postgresql/data
@@ -19,6 +52,174 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+    restart: unless-stopped
+
+  # One-off: create authz_stack if it's missing. docker/initdb only runs on a
+  # brand-new volume, so an existing pgdata volume never got it from there.
+  stack-db:
+    image: postgres:17
+    environment:
+      PGHOST: postgres
+      PGUSER: authz
+      PGPASSWORD: ${POSTGRES_PASSWORD:-authz}
+      PGDATABASE: authz
+    command:
+      - sh
+      - -c
+      - >-
+        psql -qtAc "SELECT 1 FROM pg_database WHERE datname = 'authz_stack'" | grep -q 1
+        || createdb authz_stack
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # One-off: apply every migration, then exit. The services below wait for it.
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      stack-db:
+        condition: service_completed_successfully
+    restart: "no"
+
+  api:
+    <<: *app
+    command:
+      - uvicorn
+      - authz.main:app
+      - --host=0.0.0.0
+      - --port=8000
+      - --workers=${API_WORKERS:-4}
+      - --no-access-log
+      # On SIGTERM, requests in flight get this long to finish.
+      - --timeout-graceful-shutdown=20
+    ports:
+      # 8080, so 8000 stays free for `uv run fastapi dev`.
+      - "${API_PORT:-8080}:8000"
+    healthcheck:
+      # /readyz also checks the database. The image has no curl, so Python
+      # makes the request; urlopen raises (exit 1) on anything but 2xx.
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+      start_interval: 1s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  delivery:
+    <<: *app
+    command: ["authz-delivery"]
+    environment:
+      <<: *app-env
+      HEARTBEAT_FILE: /tmp/heartbeat
+    deploy:
+      replicas: ${DELIVERY_REPLICAS:-2}
+    # On SIGTERM a worker finishes the batch in hand before it exits; a batch
+    # of 50 slow sends can take a while, so give it more than the default 10 s.
+    stop_grace_period: 30s
+    healthcheck: &heartbeat
+      # The worker touches the file every half second while all its threads
+      # are alive (src/authz/workers/heartbeat.py).
+      test: ["CMD", "python", "-m", "authz.workers.heartbeat", "/tmp/heartbeat", "15"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+      start_interval: 1s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      receiver:
+        condition: service_healthy
+
+  hold-expiry:
+    <<: *app
+    command: ["authz-hold-expiry"]
+    environment:
+      <<: *app-env
+      HEARTBEAT_FILE: /tmp/heartbeat
+    healthcheck: *heartbeat
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # The fake customer: verifies, counts and dedupes webhook deliveries. One
+  # process on purpose, its counters live in memory (so no replicas). The
+  # simulate run registers it and hands it the endpoint's secret.
+  receiver:
+    <<: *app
+    command: ["authz-fake-customer"]
+    environment:
+      FAKE_CUSTOMER_HOST: 0.0.0.0
+      FAKE_CUSTOMER_PORT: "9000"
+    ports:
+      - "${RECEIVER_PORT:-9000}:9000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/stats', timeout=3)
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+      start_interval: 1s
+
+  # One-off (profile sim, so `up` leaves it out): `docker compose run --rm simulate`
+  # starts everything above, waits for it to be healthy, then runs the
+  # simulator and the invariant checker. It EMPTIES authz_stack first.
+  simulate:
+    build:
+      context: .
+      target: tools
+    image: card-authorization-service:tools
+    profiles: [sim]
+    environment:
+      <<: *app-env
+      SIM_SECONDS: ${SIM_SECONDS:-10}
+      SIM_SEED: ${SIM_SEED:-20261204}
+      SIM_MIGRATIONS_BASE: ${SIM_MIGRATIONS_BASE:-}
+      HOST_UID: ${HOST_UID:-1000}
+      HOST_GID: ${HOST_GID:-1000}
+    volumes:
+      # The checker reads the repository (git history, source, migrations)
+      # from here; read-only, so nothing in the container can change it.
+      - .:/repo:ro
+      # The run log and checker reports land on the host.
+      - ./simulator-runs:/app/simulator-runs
+    # $$ is a literal $ for the shell; a single $ is compose's interpolation.
+    # It runs as root (it writes into the bind mount, which Docker may have
+    # created as root), so the output is handed to HOST_UID afterwards.
+    command:
+      - bash
+      - -c
+      - >-
+        scripts/simulate_and_check.sh --reset
+        --api-url http://api:8000 --receiver-url http://receiver:9000 --repo /repo
+        --seconds "$$SIM_SECONDS" --seed "$$SIM_SEED" --out simulator-runs/compose
+        $${SIM_MIGRATIONS_BASE:+--migrations-base "$$SIM_MIGRATIONS_BASE"};
+        status=$$?;
+        chown -R "$$HOST_UID:$$HOST_GID" simulator-runs/compose 2>/dev/null;
+        exit $$status
+    depends_on:
+      api:
+        condition: service_healthy
+      delivery:
+        condition: service_healthy
+      hold-expiry:
+        condition: service_healthy
+      receiver:
+        condition: service_healthy
+    restart: "no"
 
 volumes:
   pgdata:
