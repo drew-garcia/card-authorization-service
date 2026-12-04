@@ -1,6 +1,7 @@
 """A fake customer webhook that verifies, counts and applies deliveries.
 
-Run it with `uv run authz-fake-customer` (port 9000, or FAKE_CUSTOMER_PORT),
+Run it with `uv run authz-fake-customer` (127.0.0.1:9000, or
+FAKE_CUSTOMER_HOST and FAKE_CUSTOMER_PORT),
 register http://127.0.0.1:9000/events with POST /webhook-endpoints, and give
 it the endpoint's secret: FAKE_CUSTOMER_SECRET=whsec_... in its environment,
 or POST /config {"secret": "whsec_..."}.
@@ -178,11 +179,22 @@ async def reset() -> Response:
     return Response(status_code=204)
 
 
+def bind_address() -> tuple[str, int]:
+    """(host, port) to serve on: FAKE_CUSTOMER_HOST and FAKE_CUSTOMER_PORT.
+
+    127.0.0.1 by default, so a local run isn't reachable from the network. In
+    a container that would make it unreachable from the other containers too,
+    so docker-compose.yml sets FAKE_CUSTOMER_HOST=0.0.0.0.
+    """
+    host = os.environ.get("FAKE_CUSTOMER_HOST") or "127.0.0.1"
+    port = int(os.environ.get("FAKE_CUSTOMER_PORT") or "9000")
+    return host, port
+
+
 def main() -> None:
-    """Entry point: serve on 127.0.0.1, one process (see the module docstring)."""
-    uvicorn.run(
-        app, host="127.0.0.1", port=int(os.environ.get("FAKE_CUSTOMER_PORT", "9000"))
-    )
+    """Entry point: one process (see the module docstring), on bind_address()."""
+    host, port = bind_address()
+    uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":
