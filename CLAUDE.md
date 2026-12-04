@@ -20,6 +20,7 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Type check: `uv run pyright`
 - Database (once set up): `docker compose up -d`, then `uv run alembic upgrade head`
 - New migration: `uv run alembic revision --autogenerate -m "<what changed>"`
+- Invariant checker: `uv run authz-check-invariants` (add `--log <run.jsonl>` after a simulator run); simulate and check end to end: `scripts/simulate_and_check.sh --reset` on a throwaway database
 
 ## Layout
 

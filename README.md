@@ -209,6 +209,40 @@ Every request and response goes to `simulator-runs/<timestamp>-<run id>.jsonl`
 Network IDs look like `sim-<run id>-req-17`, so runs never collide in a database
 that isn't wiped between them.
 
+## Invariant checker
+
+`uv run authz-check-invariants` checks the 7 hard rules in `CLAUDE.md` and exits 1
+if any is broken (2 if it can't run). It only reads: every database check runs in
+one `REPEATABLE READ, READ ONLY` snapshot, so it is safe against a live database.
+
+```bash
+# After a simulator run: cross-check the log too, and compare migrations with main.
+uv run authz-check-invariants --log simulator-runs/<run>.jsonl --migrations-base origin/main
+
+# The whole loop CI runs (10 s there), against a throwaway database:
+docker compose exec postgres createdb -U authz authz_sim
+DATABASE_URL=postgresql+psycopg://authz:authz@localhost:5433/authz_sim \
+  scripts/simulate_and_check.sh --seconds 60 --reset --migrations-base origin/main
+```
+
+| Rule | What is checked |
+|---|---|
+| 1. Integer cents | every `*_cents` column is `BIGINT`, no float/numeric columns, every `*_cents` value in event payloads and in the run log is an integer |
+| 2. One transaction with its event | exactly one outbox event per change; the change, its hold, ledger rows and event carry the same `now()` (Postgres's transaction start time, so equal means same transaction); holds agree with their captures and reversals; event payloads agree with their rows |
+| 3. No read-check-write | `0 <= available <= limit`, `available = limit - pending holds - captured`, and a static scan of `src/authz` for balance writes not computed from the column or debits without a `WHERE available_cents >= ...` guard |
+| 4. Idempotency keys | a unique index on each network ID, well-formed request hashes, and for every ID in the run log: repeats got the original answer, that answer matches the row, a different body never got a `2xx`, and a committed request was never answered `4xx`. `advice_id` is reported as skipped until it exists |
+| 5. Ledger sums to zero | the existing ledger checks, plus the deferred balance trigger is still installed |
+| 6. Migrations never edited | no file under `migration/versions/` that existed at `--migrations-base` was changed, one migration head, the database at head, and the schema matching the models (`alembic check`) |
+| 7. No secrets | no tracked `.env`, no credential patterns in tracked files or the run log, no credential defaults in `Settings`, no secrets in event payloads or delivery errors |
+
+`scripts/simulate_and_check.sh` migrates, starts `uvicorn --workers 4`, runs the
+simulator, stops the server, checks, expires every hold still pending, and checks
+again, so the expiry path is covered too. It refuses a database that already has
+rows (pass `--reset` to empty it), because strict mode expects exactly one event per
+change; `--allow-legacy-rows` relaxes that for databases with rows from before the
+outbox existed, such as an old dev database. A line in a tracked file can opt out of
+the secret scan with `# secret-scan: allow` on it or on the line before.
+
 ## Tests
 
 ```bash
