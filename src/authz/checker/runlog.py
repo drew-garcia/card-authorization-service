@@ -23,8 +23,8 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import Engine, text
 
 from authz.checker.db import snapshot_session
+from authz.checker.leaks import LEAK_PATTERNS
 from authz.checker.report import Findings
-from authz.checker.secrets import SECRET_PATTERNS
 from authz.schemas import AuthorizationRequest, CaptureRequest, ReversalRequest
 from authz.services.idempotency import request_hash
 
@@ -176,7 +176,7 @@ def check_run_log(path: Path, engine: Engine, findings: Findings) -> None:
         (
             f"{path}:{number}: {name}"
             for number, line in enumerate(path.read_text().splitlines(), start=1)
-            for name, pattern in SECRET_PATTERNS
+            for name, pattern in LEAK_PATTERNS
             if pattern.search(line)
         ),
     )

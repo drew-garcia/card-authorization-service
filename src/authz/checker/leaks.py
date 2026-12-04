@@ -1,15 +1,19 @@
-"""What a leaked secret looks like (hard rule 7).
+"""Patterns that recognise a leaked credential (hard rule 7).
 
 High-confidence patterns only: each one matches a credential format with a
 fixed prefix, so a match is almost never a false alarm. They are used on
 tracked files, the run log, and database text (outbox payloads, delivery
 errors), so they stick to regex syntax Python and Postgres share: no \\b
 (in Postgres that's a backspace).
+
+Only a pattern's label (such as "webhook signing secret") ever reaches the
+report, never the matched text, so the checker's output can't leak what it
+finds.
 """
 
 import re
 
-SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+LEAK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     # Our own webhook signing secrets (services/signing.py).
     ("webhook signing secret", re.compile(r"whsec_[A-Za-z0-9+/]{20,}")),
     ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
@@ -38,11 +42,11 @@ ALLOWED_URL_PASSWORDS = {"authz", "pass", "pw", "password", "test"}
 ALLOW_PRAGMA = "secret-scan: allow"
 
 
-def find_secrets(line: str) -> list[str]:
-    """Names of the secret kinds found in one line of text."""
+def find_leaks(line: str) -> list[str]:
+    """Labels of the credential kinds found in one line (never the text)."""
     if ALLOW_PRAGMA in line:
         return []
-    found = [name for name, pattern in SECRET_PATTERNS if pattern.search(line)]
+    found = [name for name, pattern in LEAK_PATTERNS if pattern.search(line)]
     for match in URL_CREDENTIALS.finditer(line):
         password = match.group(2)
         # Placeholders like ${DB_PASSWORD}, <password> or *** aren't secrets.

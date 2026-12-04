@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from authz.checker import repo
+from authz.checker.leaks import find_leaks
 from authz.checker.report import Findings, Status
-from authz.checker.secrets import find_secrets
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -118,7 +118,7 @@ def test_the_real_migrations_form_one_chain() -> None:
 # Rule 7
 
 
-def test_find_secrets_knows_each_kind() -> None:
+def test_find_leaks_knows_each_kind() -> None:
     samples = {
         "webhook signing secret": "whsec_" + "Q" * 32,
         "private key": "-----BEGIN RSA " + "PRIVATE KEY-----",
@@ -129,14 +129,14 @@ def test_find_secrets_knows_each_kind() -> None:
         "password in a URL": "postgresql://app:" + "hunter2" + "@db/prod",
     }
     for kind, sample in samples.items():
-        assert find_secrets(f"value = {sample!r}") == [kind], kind
+        assert find_leaks(f"value = {sample!r}") == [kind], kind
 
 
-def test_find_secrets_allows_dummies_placeholders_and_the_pragma() -> None:
+def test_find_leaks_allows_dummies_placeholders_and_the_pragma() -> None:
     url = "postgresql+psycopg://authz:" + "{}@localhost/authz"
     for password in ("authz", "pass", "${DB_PASSWORD}", "<password>", "***"):
-        assert find_secrets(url.format(password)) == [], password
-    assert find_secrets("whsec_" + "Q" * 32 + "  # secret-scan: allow") == []
+        assert find_leaks(url.format(password)) == [], password
+    assert find_leaks("whsec_" + "Q" * 32 + "  # secret-scan: allow") == []
 
 
 def _scan(path: Path) -> Findings:

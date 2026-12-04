@@ -29,8 +29,8 @@ from sqlmodel import Session, SQLModel
 
 import authz.models  # noqa: F401  # registers the tables on SQLModel.metadata
 from authz import invariants
+from authz.checker.leaks import LEAK_PATTERNS
 from authz.checker.report import Findings
-from authz.checker.secrets import SECRET_PATTERNS
 
 # A long-running check shouldn't hang CI; a minute is far more than any of
 # these queries needs at simulator scale.
@@ -467,7 +467,7 @@ def snapshot_session(engine: Engine) -> Session:
 
 def check_database(engine: Engine, findings: Findings, *, strict: bool = True) -> None:
     """Run every database check in one snapshot and record the results."""
-    secret_pattern = "|".join(f"(?:{p.pattern})" for _, p in SECRET_PATTERNS)
+    secret_pattern = "|".join(f"(?:{p.pattern})" for _, p in LEAK_PATTERNS)
     with snapshot_session(engine) as session:
         # SET LOCAL lasts until the end of this transaction only.
         session.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))

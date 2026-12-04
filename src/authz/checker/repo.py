@@ -13,8 +13,8 @@ from alembic.script import ScriptDirectory
 from alembic.script.revision import RevisionError
 from alembic.util import CommandError
 
+from authz.checker.leaks import ALLOW_PRAGMA, find_leaks
 from authz.checker.report import Findings
-from authz.checker.secrets import ALLOW_PRAGMA, find_secrets
 from authz.settings import Settings
 
 MIGRATIONS_DIR = "migration/versions"
@@ -124,13 +124,13 @@ def check_no_secrets_in_repo(repo: Path, findings: Findings) -> None:
         text = data.decode("utf-8", errors="replace")
         previous = ""
         for number, line in enumerate(text.splitlines(), start=1):
-            # find_secrets skips a line carrying the pragma; this also skips
+            # find_leaks skips a line carrying the pragma; this also skips
             # the line after one, for when the pragma needs its own line.
             allowed = ALLOW_PRAGMA in previous
             previous = line
             if allowed:
                 continue
-            for kind in find_secrets(line):
+            for kind in find_leaks(line):
                 problems.append(f"{rel}:{number}: {kind}")
     findings.ran(7, "no secrets in tracked files", problems)
 
