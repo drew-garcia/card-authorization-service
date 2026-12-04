@@ -15,6 +15,18 @@
 # covers the hold expiry path, which the simulator's own balance model
 # leaves out. Exit code: 0 if the simulator and both checks passed, else 1
 # (2 if something couldn't start).
+#
+# Against a server that is already running (the Docker Compose stack runs
+# it this way: docker compose run --rm simulate):
+#
+#   scripts/simulate_and_check.sh --reset --api-url http://api:8000 \
+#     --receiver-url http://receiver:9000 --repo /repo
+#
+# --api-url: don't start or stop uvicorn; wait for URL/readyz instead.
+# --receiver-url: register the fake customer as the webhook endpoint after
+#   the reset, and after each checker pass wait until delivery workers have
+#   sent it every event (python -m authz.simulator.stack). Needs running
+#   delivery workers. --repo: the repository the checker reads (default .).
 
 set -euo pipefail
 
@@ -24,10 +36,14 @@ reset=0
 out="simulator-runs/check-$(date -u +%Y%m%dT%H%M%SZ)"
 port=8765
 base=""
+api_url=""
+receiver_url=""
+repo=""
 
 usage() {
-    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
     echo "flags: --seconds N  --seed N  --reset  --out DIR  --port N  --migrations-base REF"
+    echo "       --api-url URL  --receiver-url URL  --repo DIR"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -38,6 +54,9 @@ while [[ $# -gt 0 ]]; do
         --out) out="$2"; shift 2 ;;
         --port) port="$2"; shift 2 ;;
         --migrations-base) base="$2"; shift 2 ;;
+        --api-url) api_url="${2%/}"; shift 2 ;;
+        --receiver-url) receiver_url="${2%/}"; shift 2 ;;
+        --repo) repo="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -87,41 +106,66 @@ if count:
     )
 EOF
 
-echo "== starting uvicorn (4 workers) on port $port"
-# setsid: the server and its workers get their own process group, so one
-# kill reaches all of them (killing only the parent can orphan workers that
-# still hold database connections).
-setsid uv run uvicorn authz.main:app --workers 4 --host 127.0.0.1 --port "$port" \
-    --no-access-log >"$out/uvicorn.log" 2>&1 &
-server=$!
-
-stop_server() {
-    if kill -0 "$server" 2>/dev/null; then
-        kill -TERM -- "-$server" 2>/dev/null || true
-        for _ in $(seq 1 100); do
-            kill -0 "$server" 2>/dev/null || return 0
-            sleep 0.1
-        done
-        kill -KILL -- "-$server" 2>/dev/null || true
-    fi
-}
-trap stop_server EXIT
-
-for _ in $(seq 1 200); do
-    if curl -sf "http://127.0.0.1:$port/openapi.json" >/dev/null; then
-        break
-    fi
-    if ! kill -0 "$server" 2>/dev/null; then
-        echo "uvicorn exited; its log:" >&2
-        cat "$out/uvicorn.log" >&2
+if [[ -n "$api_url" ]]; then
+    base_url="$api_url"
+    stop_server() { :; }  # not ours to stop
+    echo "== using the running server at $base_url"
+    ready=0
+    for _ in $(seq 1 300); do
+        if curl -sf "$base_url/readyz" >/dev/null; then ready=1; break; fi
+        sleep 0.2
+    done
+    if [[ $ready -eq 0 ]]; then
+        echo "$base_url/readyz never answered" >&2
         exit 2
     fi
-    sleep 0.1
-done
+else
+    echo "== starting uvicorn (4 workers) on port $port"
+    # setsid: the server and its workers get their own process group, so one
+    # kill reaches all of them (killing only the parent can orphan workers that
+    # still hold database connections).
+    setsid uv run uvicorn authz.main:app --workers 4 --host 127.0.0.1 --port "$port" \
+        --no-access-log >"$out/uvicorn.log" 2>&1 &
+    server=$!
+
+    stop_server() {
+        if kill -0 "$server" 2>/dev/null; then
+            kill -TERM -- "-$server" 2>/dev/null || true
+            for _ in $(seq 1 100); do
+                kill -0 "$server" 2>/dev/null || return 0
+                sleep 0.1
+            done
+            kill -KILL -- "-$server" 2>/dev/null || true
+        fi
+    }
+    trap stop_server EXIT
+
+    for _ in $(seq 1 200); do
+        if curl -sf "http://127.0.0.1:$port/openapi.json" >/dev/null; then
+            break
+        fi
+        if ! kill -0 "$server" 2>/dev/null; then
+            echo "uvicorn exited; its log:" >&2
+            cat "$out/uvicorn.log" >&2
+            exit 2
+        fi
+        sleep 0.1
+    done
+
+    base_url="http://127.0.0.1:$port"
+fi
+
+# After the reset (events created before an endpoint exists are never sent
+# to it) and once the server answers (registration goes through the API).
+if [[ -n "$receiver_url" ]]; then
+    echo "== registering the fake customer at $receiver_url"
+    uv run python -m authz.simulator.stack register \
+        --api-url "$base_url" --receiver-url "$receiver_url" || exit 2
+fi
 
 echo "== simulating for ${seconds}s (seed $seed)"
 sim_status=0
-uv run simulator --base-url "http://127.0.0.1:$port" --seconds "$seconds" \
+uv run simulator --base-url "$base_url" --seconds "$seconds" \
     --seed "$seed" --out "$out/run.jsonl" || sim_status=$?
 
 # Stop the server before checking, so no request is still in flight. (The
@@ -130,6 +174,9 @@ uv run simulator --base-url "http://127.0.0.1:$port" --seconds "$seconds" \
 stop_server
 
 check_args=(--log "$out/run.jsonl")
+if [[ -n "$repo" ]]; then
+    check_args+=(--repo "$repo")
+fi
 if [[ -n "$base" ]]; then
     check_args+=(--migrations-base "$base")
 fi
@@ -137,6 +184,17 @@ fi
 echo "== invariant checker, pass 1 (after the run)"
 check1=0
 uv run authz-check-invariants "${check_args[@]}" --json "$out/check-1.json" || check1=$?
+
+# Every event the run created must reach the receiver, signed and once each.
+wait_for_deliveries() {
+    [[ -n "$receiver_url" ]] || return 0
+    echo "== waiting for every event to reach $receiver_url"
+    uv run python -m authz.simulator.stack wait --receiver-url "$receiver_url" \
+        | tee "$out/deliveries-$1.txt"
+    return "${PIPESTATUS[0]}"
+}
+deliver1=0
+wait_for_deliveries 1 || deliver1=$?
 
 echo "== expiring every pending hold"
 # HOLD_EXPIRY_SECONDS=1 makes every hold older than a second due, and
@@ -153,11 +211,15 @@ EOF
 echo "== invariant checker, pass 2 (after expiry)"
 check2=0
 uv run authz-check-invariants "${check_args[@]}" --json "$out/check-2.json" || check2=$?
+deliver2=0
+wait_for_deliveries 2 || deliver2=$?
 
-echo "== simulator exit $sim_status, checker exits $check1 and $check2; output in $out"
-if [[ $sim_status -eq 2 || $check1 -eq 2 || $check2 -eq 2 ]]; then
-    exit 2
-fi
-if [[ $sim_status -ne 0 || $check1 -ne 0 || $check2 -ne 0 ]]; then
-    exit 1
-fi
+echo "== simulator exit $sim_status, checker exits $check1 and $check2," \
+    "delivery checks $deliver1 and $deliver2; output in $out"
+statuses=("$sim_status" "$check1" "$check2" "$deliver1" "$deliver2")
+for s in "${statuses[@]}"; do
+    if [[ $s -eq 2 ]]; then exit 2; fi
+done
+for s in "${statuses[@]}"; do
+    if [[ $s -ne 0 ]]; then exit 1; fi
+done
