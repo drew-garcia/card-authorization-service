@@ -156,6 +156,59 @@ one):
 - **Shutdown.** On SIGTERM or Ctrl-C every thread finishes the batch in hand,
   commits, then the process exits.
 
+## Network simulator
+
+`simulator/` is a separate package (a uv workspace member) that plays the card
+network. It only talks HTTP to the API and never imports `authz`.
+
+```bash
+uv run uvicorn authz.main:app --workers 4      # one dev process tops out near 60 req/s
+uv run simulator --cards 100 --rate 50 --seconds 60
+```
+
+What it sends:
+
+- **Swipes at a fixed rate.** `--rate` new swipes per second, each started on
+  schedule whether or not earlier ones were answered (open loop), so a slow server
+  shows up as latency instead of quietly lowering the load.
+- **Bursts.** 10% of cards are hot: now and then one gets 5 to 15 simultaneous
+  swipes, which also drains it into `insufficient_funds` declines. A burst uses up
+  its share of the rate, so the average stays at `--rate`.
+- **Duplicates.** 5% of swipes, captures and reversals are sent twice with the same
+  network ID: half at the same moment as the original, half up to 0.5 s later.
+- **Timeouts and retries.** Each attempt has a 1 s wall-clock limit (`--timeout`).
+  A timeout, a dropped connection or a `5xx` is retried with the same body and ID,
+  up to 3 attempts in all; a `4xx` is not. `POST /cards` is never retried: it has
+  no idempotency key, so a retry could open a second card.
+- **Settlement.** 2 to 10 s after an approval: 65% are captured (a third of those
+  partially), 20% reversed, 2% get a capture and a reversal at the same moment, and
+  the rest are left pending for the expiry worker. After `--seconds`, settlements
+  still waiting are sent at once, and the run waits up to `--drain-seconds` for them.
+
+What it checks, from responses alone (exit code 1 on any violation):
+
+- every `2xx` answer to one network ID is identical, and no identical repeat is
+  refused as "a different request body";
+- a capture/reversal race has at most one winner, and settling a fresh pending hold
+  is accepted;
+- at the end, each card's balance is its starting balance minus approvals plus
+  released cents, counting each network ID once. A card with a request that never got
+  an answer is skipped: whether the server applied it is unknown.
+
+If most swipes time out it prints `OVERLOADED`: past its capacity the server keeps
+working on requests the client has already given up on, the retries multiply the
+load, and it doesn't recover until the traffic stops. Exit code 2 means the run
+couldn't start (bad flags, or the API isn't up). `--seed` repeats a run's plan:
+which cards, amounts, bursts, duplicates and settlements, though not its timing.
+`uv run simulator --help` lists every flag.
+
+Every request and response goes to `simulator-runs/<timestamp>-<run id>.jsonl`
+(gitignored; `--out` to change it): a `run` line with the config and seed, one
+`attempt` line per HTTP request (`kind`, `network_id`, `attempt`, `request`,
+`status`, `response`, `error`, `latency_ms`, ...), and a closing `summary` line.
+Network IDs look like `sim-<run id>-req-17`, so runs never collide in a database
+that isn't wiped between them.
+
 ## Tests
 
 ```bash
