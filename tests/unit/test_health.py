@@ -15,9 +15,7 @@ from authz.main import app
 
 # Port 1 on localhost: the connection is refused at once. connect_timeout
 # keeps the test quick on a machine where it would hang instead.
-UNREACHABLE_URL = (
-    "postgresql+psycopg://nobody:nothing@127.0.0.1:1/none?connect_timeout=2"
-)
+UNREACHABLE_URL = "postgresql+psycopg://user:pass@127.0.0.1:1/none?connect_timeout=2"
 
 
 @pytest.fixture
