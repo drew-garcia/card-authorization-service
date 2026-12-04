@@ -30,3 +30,5 @@ htmlcov/
 .idea/
 .DS_Store
 playground/
+# Network simulator request logs (uv run simulator)
+simulator-runs/

@@ -1,0 +1,19 @@
+[project]
+name = "card-network-simulator"
+version = "0.1.0"
+description = "A fake card network that drives the authorization service over HTTP: swipes at a set rate, duplicates, bursts, timeouts and retries, captures and reversals."
+requires-python = ">=3.12"
+# Only an HTTP client: the simulator is an outside caller and never imports authz.
+dependencies = [
+    "httpx>=0.28.1",
+]
+
+[project.scripts]
+simulator = "simulator.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "simulator"
