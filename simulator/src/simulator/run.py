@@ -28,6 +28,8 @@ from simulator.recorder import Kind, Recorder
 # generous timeout of their own instead of the network's 1 second.
 SETUP_TIMEOUT_SECONDS = 10.0
 SETUP_CONCURRENCY = 20
+# All final balance reads together must finish within this.
+FINAL_CHECK_SECONDS = 20.0
 
 
 class SetupError(Exception):
@@ -357,9 +359,23 @@ class Simulation:
         return abandoned
 
     async def final_balances(self) -> dict[int, int]:
-        """Each card's available balance now. A GET is safe to retry."""
+        """The available balance of every card that can be checked.
+
+        Cards with an unanswered request are skipped: their expected balance
+        is unknown, so reading it would prove nothing. Each read is one
+        attempt, and all of them share one deadline, so an overloaded server
+        delays the end of a run by at most FINAL_CHECK_SECONDS rather than
+        by a retried timeout per card.
+        """
+        uncertain = self.tracker.uncertain_cards()
+        wanted = [
+            (i, card_id)
+            for i, card_id in enumerate(self.card_ids)
+            if i not in uncertain
+        ]
         gate = asyncio.Semaphore(SETUP_CONCURRENCY)
         balances: dict[int, int] = {}
+        unreadable: list[int] = []
 
         async def fetch(index: int, card_id: str) -> None:
             async with gate:
@@ -368,19 +384,28 @@ class Simulation:
                     network_id=None,
                     method="GET",
                     path=f"/cards/{card_id}",
+                    retry=False,
                     timeout=SETUP_TIMEOUT_SECONDS,
                 )
             if outcome.status == 200:
                 balances[index] = outcome.body["available_cents"]
             else:
-                # An availability problem, not a wrong balance: report it,
-                # but don't call it a violation.
-                self.tracker.warnings.append(
-                    f"card {index}: couldn't read its balance "
-                    f"({outcome.status or 'no answer'})"
-                )
+                unreadable.append(index)
 
-        await asyncio.gather(*(fetch(i, c) for i, c in enumerate(self.card_ids)))
+        try:
+            async with asyncio.timeout(FINAL_CHECK_SECONDS):
+                await asyncio.gather(*(fetch(i, c) for i, c in wanted))
+        except TimeoutError:
+            pass  # the cards not read yet are reported below
+        missing = len(wanted) - len(balances)
+        if missing:
+            # An availability problem, not a wrong balance: report it, but
+            # don't call it a violation.
+            self.tracker.warnings.append(
+                f"{missing} card balances couldn't be read "
+                f"({len(unreadable)} errors, the rest past the "
+                f"{FINAL_CHECK_SECONDS:.0f}s deadline)"
+            )
         return balances
 
 
@@ -437,6 +462,7 @@ async def run(config: Config, *, handle_signals: bool = True) -> Report:
             summary = {
                 "run_id": run_id,
                 "seed": seed,
+                "timeout": config.timeout,
                 **summarize(
                     recorder.attempts,
                     sim.tracker,

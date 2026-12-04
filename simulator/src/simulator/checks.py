@@ -179,6 +179,8 @@ def summarize(
         by_kind.setdefault(a.kind, Counter())[outcome] += 1
         if a.status is not None:
             latencies.setdefault(a.kind, []).append(a.latency_ms)
+    swipe_attempts = [a for a in attempts if a.kind == "swipe"]
+    answered = sum(1 for a in swipe_attempts if a.status is not None)
     return {
         "target_rate": target_rate,
         # New swipes only (bursts included), per second of the swipe phase.
@@ -194,6 +196,12 @@ def summarize(
         },
         "decisions": dict(tracker.decisions),
         "unresolved": tracker.unresolved(),
+        # Share of swipe attempts (retries included) that got any answer
+        # before the timeout. Low means the server was overloaded.
+        "swipe_answer_rate": (
+            round(answered / len(swipe_attempts), 3) if swipe_attempts else None
+        ),
+        "cards": len(tracker.cards),
         "cards_checked": cards_checked,
         "cards_uncertain": len(tracker.uncertain_cards()),
         "max_schedule_lag_ms": round(max_lag_ms, 1),

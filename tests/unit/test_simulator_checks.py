@@ -167,6 +167,9 @@ def test_summary_counts_and_percentiles(tmp_path: Path) -> None:
         )
     assert s["achieved_rate"] == 50
     assert s["retries"] == 1 and s["timeouts"] == 1
+    # One of the two swipe attempts got an answer before the timeout.
+    assert s["swipe_answer_rate"] == 0.5
+    assert s["cards"] == 1 and s["cards_checked"] == 1
     assert s["by_kind"] == {"swipe": {"timeout": 1, "200": 1}}
     # Only answered attempts count towards latency.
     assert s["latency_ms"]["swipe"] == {"p50": 20.0, "p99": 20.0}

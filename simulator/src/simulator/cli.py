@@ -123,10 +123,22 @@ def print_report(report: Report) -> None:
     )
     for w in s["warnings"][:20]:
         print(f"warning: {w}")
+    answer_rate = s["swipe_answer_rate"]
+    if answer_rate is not None and answer_rate < 0.5:
+        print(
+            f"OVERLOADED: only {answer_rate:.0%} of swipe attempts were answered "
+            f"within {s['timeout']}s, so the retries multiplied the load"
+        )
     if s["violations"]:
         print(f"VIOLATIONS ({len(s['violations'])}):")
         for v in s["violations"][:20]:
             print(f"  {v}")
+    elif s["cards_checked"] < s["cards"]:
+        # No wrong answer was seen, but not everything could be checked.
+        print(
+            f"no violations seen, but only {s['cards_checked']} of {s['cards']} "
+            "card balances could be checked"
+        )
     else:
         print("all checks passed")
 
