@@ -40,6 +40,7 @@ from authz.services.delivery import (
 )
 from authz.services.signing import webhook_headers
 from authz.settings import Settings, get_settings
+from authz.workers.heartbeat import supervise
 
 logger = logging.getLogger(__name__)
 
@@ -193,11 +194,10 @@ def main() -> None:
         ]
         for t in threads:
             t.start()
-        # join() with a timeout, in a loop, so the main thread wakes up
-        # regularly and the signal handler gets to run promptly.
-        for t in threads:
-            while t.is_alive():
-                t.join(timeout=0.5)
+        # Waits for the threads, waking every half second so the signal
+        # handler runs promptly, and touches the heartbeat file while all of
+        # them are alive.
+        supervise(threads, settings.heartbeat_file)
     logger.info("delivery worker %s stopped after %d events", worker_id, sum(totals))
 
 
