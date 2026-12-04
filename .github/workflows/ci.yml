@@ -140,3 +140,45 @@ jobs:
           name: simulation
           path: simulator-runs/ci/
           if-no-files-found: ignore
+
+  # The "fresh clone, one command" promise: build the images and run the
+  # whole stack (API with 4 workers, 2 delivery workers, hold expiry, the fake
+  # customer) in Docker Compose, then the simulate one-off: simulate, check
+  # the 7 hard rules, and prove every event reached the customer, signed and
+  # once each. Nothing is installed on the runner but Docker.
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The checker reads git history for rule 6, through the bind mount.
+          fetch-depth: 0
+
+      - name: docker compose run --rm --build simulate
+        env:
+          # As in the simulate job: compare migrations with the PR's base.
+          SIM_MIGRATIONS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # The runner's user, so the uploaded reports aren't owned by root.
+          export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
+          docker compose run --rm --build simulate
+
+      - name: Service status and logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 200
+
+      - name: Upload the run log and reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: compose-simulation
+          path: simulator-runs/compose/
+          if-no-files-found: ignore
+
+      - name: Tear down
+        if: always()
+        run: docker compose --profile sim down -v
