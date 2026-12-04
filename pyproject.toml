@@ -21,6 +21,7 @@ authz = "authz:main"
 authz-hold-expiry = "authz.workers.hold_expiry:main"
 authz-delivery = "authz.workers.delivery:main"
 authz-fake-customer = "authz.simulator.customer:main"
+authz-check-invariants = "authz.checker.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]

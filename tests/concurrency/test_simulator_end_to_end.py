@@ -2,7 +2,9 @@
 
 The simulator checks what it can see from outside (identical answers to
 repeats, one winner per race, balances that add up). These tests then check
-the database from inside with check_invariants() and the outbox counts, after
+the database from inside with check_invariants(), the outbox counts and the
+full invariant checker (every hard rule, plus the run log cross-checked
+against the database), after
 traffic full of duplicates, bursts, concurrent capture/reversal races and,
 in the second test, client timeouts that force same-ID retries.
 
@@ -18,9 +20,13 @@ from typing import Any
 
 from simulator.config import Config
 from simulator.run import Report, run
+from sqlalchemy import Engine
 from sqlmodel import Session
 
+from authz.checker.cli import run_checks
 from authz.invariants import check_invariants
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # The outbox_counts fixture in tests/conftest.py.
 OutboxCounts = Callable[[], dict[str, tuple[int, int]]]
@@ -51,10 +57,14 @@ def _run(base_url: str, tmp_path: Path, **overrides: Any) -> Report:
     return asyncio.run(run(config, handle_signals=False))
 
 
-def _assert_database_consistent(session: Session, outbox_counts: OutboxCounts) -> None:
+def _assert_database_consistent(
+    session: Session, outbox_counts: OutboxCounts, engine: Engine, log: Path
+) -> None:
     assert check_invariants(session) == []
     counts = outbox_counts()
     assert all(events == changes for events, changes in counts.values()), counts
+    findings = run_checks(engine, repo_root=REPO_ROOT, log=log)
+    assert findings.ok, findings.render()
 
 
 def test_simulated_traffic_keeps_every_guarantee(
@@ -62,6 +72,7 @@ def test_simulated_traffic_keeps_every_guarantee(
     tmp_path: Path,
     session: Session,
     outbox_counts: OutboxCounts,
+    engine: Engine,
 ) -> None:
     report = _run(live_server, tmp_path)
     s = report.summary
@@ -84,7 +95,7 @@ def test_simulated_traffic_keeps_every_guarantee(
     assert lines[0]["type"] == "run" and lines[-1]["type"] == "summary"
     assert sum(x["type"] == "attempt" for x in lines) == s["requests"]
 
-    _assert_database_consistent(session, outbox_counts)
+    _assert_database_consistent(session, outbox_counts, engine, report.path)
 
 
 def test_timeouts_and_same_id_retries_never_double_charge(
@@ -92,6 +103,7 @@ def test_timeouts_and_same_id_retries_never_double_charge(
     tmp_path: Path,
     session: Session,
     outbox_counts: OutboxCounts,
+    engine: Engine,
 ) -> None:
     """A client timeout shorter than many responses: the server often commits
     after the client gave up, then gets the same request again."""
@@ -101,4 +113,4 @@ def test_timeouts_and_same_id_retries_never_double_charge(
     assert s["timeouts"] > 0 and s["retries"] > 0, s
     assert s["violations"] == [], s["violations"]
     # The money adds up inside the database, whatever the client saw.
-    _assert_database_consistent(session, outbox_counts)
+    _assert_database_consistent(session, outbox_counts, engine, report.path)
