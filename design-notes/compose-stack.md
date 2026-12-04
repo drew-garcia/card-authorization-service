@@ -63,5 +63,5 @@ The run log and checker reports land in `./simulator-runs/compose/` on the host.
 - **Two simulations at once** on one stack are not supported. Both would reset the same database, and strict mode would fail.
 - **Shutdown.** Delivery containers get `stop_grace_period: 30s`, so a worker can finish the batch in hand, as it promises on SIGTERM. Containers use `init: true`, so signals are forwarded and zombie processes are reaped.
 - **Health checks** use Python's `urllib`, because the slim image has no curl.
-- **Worker heartbeats.** A worker writes its heartbeat only while all of its threads are alive. If a thread dies, the container turns unhealthy.
+- **Worker heartbeats.** A worker writes its heartbeat only while all of its threads are alive. If a thread dies, the container turns unhealthy. Plain Compose only *reports* `unhealthy`; `restart: unless-stopped` acts only when the process exits. Verified by freezing the hold-expiry process with SIGSTOP: it turned unhealthy after about 30 s and recovered on SIGCONT.
 - **Rule 6** (applied migrations unchanged) needs a base commit. The CI job sets `SIM_MIGRATIONS_BASE`; locally the check is skipped, and the report says so.
