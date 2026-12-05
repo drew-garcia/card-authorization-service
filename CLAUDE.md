@@ -21,6 +21,7 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Database only (for native dev and pytest): `docker compose up -d postgres`, then `uv run alembic upgrade head`
 - Whole stack in Docker: `docker compose up -d --wait`; simulate and check it end to end: `docker compose run --rm --build simulate` (empties the stack's own `authz_stack` database)
 - New migration: `uv run alembic revision --autogenerate -m "<what changed>"`
+- Logs: JSON lines with a `request_id` (`src/authz/logging.py`); follow one swipe with `docker compose logs --no-log-prefix api delivery | jq -c 'select(.request_id=="<id>")'`
 - Invariant checker: `uv run authz-check-invariants` (add `--log <run.jsonl>` after a simulator run); simulate and check end to end: `scripts/simulate_and_check.sh --reset` on a throwaway database
 
 ## Layout

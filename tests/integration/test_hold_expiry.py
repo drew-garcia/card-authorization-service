@@ -2,7 +2,9 @@
 
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -18,6 +20,7 @@ from authz.workers.hold_expiry import run, run_once
 
 MakeCard = Callable[[int], str]
 MakeHold = Callable[[str, int, int], str]
+JsonLogs = Callable[[], list[dict[str, Any]]]
 
 BALANCE_CENTS = 100_000
 HOLD_CENTS = 3_000
@@ -244,6 +247,59 @@ def test_run_once_drains_more_than_one_batch(
 
     assert run_once(engine, settings(hold_expiry_batch_size=10)) == 25
     assert balance(engine, card_id) == BALANCE_CENTS
+
+
+def test_each_expiry_batch_stamps_its_events_with_one_id(
+    engine: Engine, make_card: MakeCard, make_hold: MakeHold
+) -> None:
+    """No HTTP request here: each batch gets an expiry-... ID of its own."""
+    card_id = make_card(BALANCE_CENTS)
+    for _ in range(25):
+        make_hold(card_id, 100, OLD)
+
+    run_once(engine, settings(hold_expiry_batch_size=10))
+
+    with engine.connect() as conn:
+        ids = conn.execute(
+            text(
+                "SELECT request_id FROM outbox_events"
+                " WHERE event_type = 'authorization.expired'"
+            )
+        ).scalars()
+        per_batch = sorted(Counter(ids).values())
+        request_ids = (
+            conn.execute(
+                text(
+                    "SELECT DISTINCT request_id FROM outbox_events"
+                    " WHERE event_type = 'authorization.expired'"
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert per_batch == [5, 10, 10]
+    assert all(r is not None and r.startswith("expiry-") for r in request_ids)
+
+
+def test_each_expiry_batch_logs_a_line_with_its_id(
+    engine: Engine, make_card: MakeCard, make_hold: MakeHold, json_logs: JsonLogs
+) -> None:
+    card_id = make_card(BALANCE_CENTS)
+    for _ in range(3):
+        make_hold(card_id, 100, OLD)
+
+    run_once(engine, settings())
+
+    [line] = [ln for ln in json_logs() if ln["msg"] == "expired 3 holds"]
+    assert line["expired"] == 3
+    with engine.connect() as conn:
+        stored = conn.execute(
+            text(
+                "SELECT DISTINCT request_id FROM outbox_events"
+                " WHERE event_type = 'authorization.expired'"
+            )
+        ).scalar_one()
+    assert line["request_id"] == stored
 
 
 def test_run_expires_on_a_tick_and_stops_when_asked(

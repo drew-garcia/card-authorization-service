@@ -349,6 +349,12 @@ class OutboxEventRow(SQLModel, table=True):
             "'authorization.expired')",
             name="ck_outbox_events_event_type",
         ),
+        # Same limit as authz.logging.MAX_REQUEST_ID_LENGTH; the middleware
+        # never lets a longer one through, this is the database's guard.
+        CheckConstraint(
+            "length(request_id) <= 128",
+            name="ck_outbox_events_request_id_length",
+        ),
         # A partial index: only unpublished rows are in it, so the fan-out
         # query stays fast however many published rows pile up.
         Index(
@@ -375,6 +381,11 @@ class OutboxEventRow(SQLModel, table=True):
             DateTime(timezone=True), nullable=False, server_default=func.now()
         ),
     )
+    # The ID of the API request (or worker batch) that wrote this event, so
+    # the delivery worker's logs and the webhook's X-Request-ID header can be
+    # matched with the request that caused it. NULL for events written
+    # before it existed, or outside any request.
+    request_id: str | None = Field(default=None, sa_type=Text, nullable=True)
     # NULL until the delivery worker has fanned the event out: copied it into
     # one webhook_deliveries row per endpoint. Retry state lives on those rows.
     published_at: datetime | None = Field(

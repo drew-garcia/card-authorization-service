@@ -23,6 +23,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from types import FrameType
 
 import httpx
@@ -30,6 +31,7 @@ from sqlalchemy import Engine
 from sqlmodel import Session
 
 from authz.db import get_engine
+from authz.logging import bind_request_id, configure_logging
 from authz.services.delivery import (
     DeliveryError,
     Endpoint,
@@ -77,6 +79,12 @@ def make_sender(client: httpx.Client, worker_id: str) -> Send:
     user_agent = f"authz-delivery/{worker_id}"
 
     def send(endpoint: Endpoint, message: OutboxMessage) -> int:
+        # Everything logged while sending this event carries the request ID
+        # of the API request that wrote it.
+        with bind_request_id(message.request_id):
+            return _send(endpoint, message)
+
+    def _send(endpoint: Endpoint, message: OutboxMessage) -> int:
         body = event_body(message)
         headers = {
             # webhook-id (the dedupe key), webhook-timestamp, webhook-signature.
@@ -86,18 +94,74 @@ def make_sender(client: httpx.Client, worker_id: str) -> Send:
             "X-Event-Type": message.event_type,
             "User-Agent": user_agent,
         }
+        if message.request_id is not None:
+            # A header, not a body field: the signed event body (the
+            # customer-facing contract) stays the same. Customers can quote
+            # it to support to find the request that caused the event.
+            headers["X-Request-ID"] = message.request_id
+        # message.attempts counts earlier failures, so this try is one more.
+        fields: dict[str, object] = {
+            "event_id": message.id,
+            "event_type": message.event_type,
+            "authorization_id": message.aggregate_id,
+            "endpoint_id": endpoint.id,
+            "attempt": message.attempts + 1,
+        }
+        started = time.perf_counter()
         try:
             with client.stream(
                 "POST", endpoint.url, content=body, headers=headers
             ) as response:
                 status = response.status_code
         except httpx.HTTPError as exc:
+            _log_attempt(
+                logging.WARNING,
+                "webhook delivery failed",
+                fields,
+                started,
+                status_code=None,
+                error=f"{type(exc).__name__}: {exc}",
+            )
             raise DeliveryError(f"{type(exc).__name__}: {exc}") from exc
         if not 200 <= status < 300:
+            _log_attempt(
+                logging.WARNING,
+                "webhook delivery failed",
+                fields,
+                started,
+                status_code=status,
+                error=f"HTTP {status}",
+            )
             raise DeliveryError(f"HTTP {status}", status_code=status)
+        _log_attempt(
+            logging.INFO, "webhook delivered", fields, started, status_code=status
+        )
         return status
 
     return send
+
+
+def _log_attempt(
+    level: int,
+    msg: str,
+    fields: dict[str, object],
+    started: float,
+    *,
+    status_code: int | None,
+    error: str | None = None,
+) -> None:
+    """One log line per delivery attempt, success or failure.
+
+    The endpoint is logged by id, never by URL: a URL can hold a token.
+    """
+    extra = {
+        **fields,
+        "status_code": status_code,
+        "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+    }
+    if error is not None:
+        extra["error"] = error
+    logger.log(level, msg, extra=extra)
 
 
 def run(engine: Engine, settings: Settings, send: Send, stop: threading.Event) -> int:
@@ -140,13 +204,9 @@ def run(engine: Engine, settings: Settings, send: Send, stop: threading.Event) -
 
 def main() -> None:
     """Entry point: run the worker threads until SIGTERM or SIGINT."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s",
-    )
-    # httpx logs every request at INFO; one line per event is too much.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
     settings = get_settings()
+    # JSON lines, like the API; it also quiets httpx's per-request lines.
+    configure_logging(settings.log_level)
     pool = settings.db_pool_size + settings.db_max_overflow
     if settings.delivery_concurrency > pool:
         # Each thread holds a connection while it sends; more threads than

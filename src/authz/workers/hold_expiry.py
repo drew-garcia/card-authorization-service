@@ -19,6 +19,7 @@ from sqlalchemy import Engine
 from sqlmodel import Session
 
 from authz.db import get_engine
+from authz.logging import bind_request_id, configure_logging, new_request_id
 from authz.services.holds import expire_holds
 from authz.settings import Settings, get_settings
 from authz.workers.heartbeat import supervise
@@ -36,12 +37,17 @@ def run_once(engine: Engine, settings: Settings) -> int:
     """
     total = 0
     while True:
-        with Session(engine) as session:
-            count = expire_holds(
-                session,
-                older_than_seconds=settings.hold_expiry_seconds,
-                limit=settings.hold_expiry_batch_size,
-            )
+        # No HTTP request here, so each batch gets its own ID: its expired
+        # events store it, and the log line about the batch carries it.
+        with bind_request_id(f"expiry-{new_request_id()}"):
+            with Session(engine) as session:
+                count = expire_holds(
+                    session,
+                    older_than_seconds=settings.hold_expiry_seconds,
+                    limit=settings.hold_expiry_batch_size,
+                )
+            if count:
+                logger.info("expired %d holds", count, extra={"expired": count})
         total += count
         if count < settings.hold_expiry_batch_size:
             return total
@@ -57,9 +63,8 @@ def run(engine: Engine, settings: Settings, stop: threading.Event) -> None:
     """
     while not stop.is_set():
         try:
-            expired = run_once(engine, settings)
-            if expired:
-                logger.info("expired %d holds", expired)
+            # run_once logs each batch, with that batch's ID.
+            run_once(engine, settings)
         except Exception:
             logger.exception("hold expiry run failed; retrying next interval")
         stop.wait(settings.hold_expiry_interval_seconds)
@@ -67,10 +72,8 @@ def run(engine: Engine, settings: Settings, stop: threading.Event) -> None:
 
 def main() -> None:
     """Entry point: run the worker until SIGTERM or SIGINT."""
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
-    )
     settings = get_settings()
+    configure_logging(settings.log_level)
     stop = threading.Event()
 
     def _request_stop(signum: int, _frame: FrameType | None) -> None:

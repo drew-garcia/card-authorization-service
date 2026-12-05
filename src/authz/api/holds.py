@@ -1,5 +1,6 @@
 """Routes for settling holds: captures and reversals."""
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
@@ -15,6 +16,7 @@ from authz.services import holds
 from authz.services.idempotency import IdempotencyConflict
 
 router = APIRouter(tags=["holds"])
+logger = logging.getLogger(__name__)
 
 NOT_FOUND_DETAIL = "authorization not found"
 NOT_APPROVED_DETAIL = "authorization was declined, so it has no hold"
@@ -44,16 +46,31 @@ def create_capture(request: CaptureRequest, session: SessionDep) -> CaptureRespo
     The captured amount stays spent; the rest of the hold goes back to the
     card. Only a pending hold can be captured, once, for at most its amount.
     """
+    fields = {
+        "network_capture_id": request.network_capture_id,
+        "authorization_id": request.authorization_id,
+        "amount_cents": request.amount_cents,
+    }
     try:
-        return holds.capture(session, request)
+        response = holds.capture(session, request)
     except IdempotencyConflict:
-        raise HTTPException(status.HTTP_409_CONFLICT, CAPTURE_CONFLICT_DETAIL) from None
+        raise _rejected(409, CAPTURE_CONFLICT_DETAIL, "capture", fields) from None
     except (holds.InvalidHoldTransition, holds.CaptureExceedsHold) as e:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
+        raise _rejected(409, str(e), "capture", fields) from None
     except holds.AuthorizationNotApproved:
-        raise HTTPException(status.HTTP_409_CONFLICT, NOT_APPROVED_DETAIL) from None
+        raise _rejected(409, NOT_APPROVED_DETAIL, "capture", fields) from None
     except holds.AuthorizationNotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND_DETAIL) from None
+        raise _rejected(404, NOT_FOUND_DETAIL, "capture", fields) from None
+    logger.info(
+        "capture recorded",
+        extra={
+            **fields,
+            "capture_id": response.capture_id,
+            "released_cents": response.released_cents,
+            "hold_status": response.hold_status,
+        },
+    )
+    return response
 
 
 @router.post("/reversals", responses=_ERRORS)
@@ -62,15 +79,43 @@ def create_reversal(request: ReversalRequest, session: SessionDep) -> ReversalRe
 
     Only a pending hold can be reversed.
     """
+    fields = {
+        "network_reversal_id": request.network_reversal_id,
+        "authorization_id": request.authorization_id,
+    }
     try:
-        return holds.reverse(session, request)
+        response = holds.reverse(session, request)
     except IdempotencyConflict:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, REVERSAL_CONFLICT_DETAIL
-        ) from None
+        raise _rejected(409, REVERSAL_CONFLICT_DETAIL, "reversal", fields) from None
     except holds.InvalidHoldTransition as e:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
+        raise _rejected(409, str(e), "reversal", fields) from None
     except holds.AuthorizationNotApproved:
-        raise HTTPException(status.HTTP_409_CONFLICT, NOT_APPROVED_DETAIL) from None
+        raise _rejected(409, NOT_APPROVED_DETAIL, "reversal", fields) from None
     except holds.AuthorizationNotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND_DETAIL) from None
+        raise _rejected(404, NOT_FOUND_DETAIL, "reversal", fields) from None
+    logger.info(
+        "reversal recorded",
+        extra={
+            **fields,
+            "reversal_id": response.reversal_id,
+            "released_cents": response.released_cents,
+            "hold_status": response.hold_status,
+        },
+    )
+    return response
+
+
+def _rejected(
+    status_code: int, detail: str, operation: str, fields: dict[str, object]
+) -> HTTPException:
+    """Log a refused capture or reversal at WARNING and build its HTTP error.
+
+    A 404 or 409 here usually means the network and we disagree about a
+    hold's state, which is worth a look, so it is a WARNING, not just the
+    middleware's INFO line.
+    """
+    logger.warning(
+        f"{operation} rejected",
+        extra={**fields, "status": status_code, "reason": detail},
+    )
+    return HTTPException(status_code, detail)
