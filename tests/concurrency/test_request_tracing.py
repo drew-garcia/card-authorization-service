@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from sqlalchemy import Engine, text
@@ -48,14 +49,16 @@ def _body(card_id: str, i: int) -> dict[str, Any]:
     }
 
 
-async def _swipe_all(base_url: str, card_ids: list[str]) -> list[httpx.Response]:
+async def _swipe_all(
+    base_url: str, card_ids: list[str], run: str
+) -> list[httpx.Response]:
     async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
         return await asyncio.gather(
             *(
                 client.post(
                     "/authorizations",
                     json=_body(card_ids[i % len(card_ids)], i),
-                    headers={"X-Request-ID": f"trace-{i}"},
+                    headers={"X-Request-ID": f"trace-{run}-{i}"},
                 )
                 for i in range(SWIPES)
             )
@@ -106,13 +109,18 @@ def test_one_request_id_follows_each_swipe_from_request_to_webhook(
             {"s": customer_secret, "id": endpoint.id},
         )
 
-    responses = asyncio.run(_swipe_all(live_server, card_ids))
+    # The live server is module-scoped, so with `--count 10` its log file
+    # holds every earlier repeat's lines too. A fresh prefix per run keeps
+    # this run's request IDs from matching theirs.
+    run = uuid4().hex[:8]
+    responses = asyncio.run(_swipe_all(live_server, card_ids, run))
     assert all(r.status_code == 200 for r in responses)
     authorization_ids = {
-        f"trace-{i}": r.json()["authorization_id"] for i, r in enumerate(responses)
+        f"trace-{run}-{i}": r.json()["authorization_id"]
+        for i, r in enumerate(responses)
     }
     for i, r in enumerate(responses):
-        assert r.headers["X-Request-ID"] == f"trace-{i}"
+        assert r.headers["X-Request-ID"] == f"trace-{run}-{i}"
 
     # Each event stores the ID of the request that wrote it.
     with engine.connect() as conn:
