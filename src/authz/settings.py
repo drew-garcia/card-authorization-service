@@ -67,6 +67,26 @@ class Settings(BaseSettings):
     # workers/heartbeat.py). None, the default: no file is written.
     heartbeat_file: Path | None = None
 
+    # Velocity limits (services/velocity.py, design-notes/velocity-limits.md).
+    # A sliding window per card in Redis: at most velocity_max_authorizations
+    # approvals in any velocity_window_seconds, and at most
+    # velocity_daily_limit_cents approved in any velocity_daily_window_seconds
+    # (a rolling day, not a calendar day). Over either: velocity_exceeded.
+    # No default, like database_url: a Redis URL can carry a password, so it
+    # must come from the environment (hard rule 7; the invariant checker
+    # refuses a default on any *_url setting). Every process reads these
+    # settings, so the workers need it set too, though only the API uses it.
+    redis_url: str
+    velocity_enabled: bool = True
+    velocity_max_authorizations: int = Field(default=5, gt=0)
+    velocity_window_seconds: int = Field(default=10 * 60, gt=0)
+    velocity_daily_limit_cents: int = Field(default=500_00, gt=0)
+    velocity_daily_window_seconds: int = Field(default=24 * 60 * 60, gt=0)
+    # Connect and read timeout for each Redis call. Past it the check fails
+    # open: the swipe is decided on balance alone and a warning is logged.
+    # Short, because it sits on every authorization's critical path.
+    redis_timeout_seconds: float = Field(default=0.1, gt=0)
+
     # Log level for the API and the workers (see authz/logging.py). A
     # Literal, so a typo like LOG_LEVEL=INFOO fails at startup instead of
     # silently logging at the wrong level. Upper case, as logging expects.

@@ -39,6 +39,7 @@ THREADS = 8
 def _settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "database_url": "unused",
+        "redis_url": "unused",
         "delivery_batch_size": 10,
         "delivery_poll_interval_seconds": 0.01,
         "delivery_max_backoff_seconds": 1,

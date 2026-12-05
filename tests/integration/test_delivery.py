@@ -580,6 +580,7 @@ def test_the_slot_is_released_when_the_batch_commits(
 def _settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "database_url": "unused",
+        "redis_url": "unused",
         "delivery_batch_size": 50,
         "delivery_poll_interval_seconds": 0.01,
         **overrides,
