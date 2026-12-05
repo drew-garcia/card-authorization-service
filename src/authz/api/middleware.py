@@ -48,7 +48,8 @@ class RequestIdMiddleware:
         request_id = clean_request_id(incoming) or new_request_id()
         # A one-item list so the nested function can update it (assigning a
         # plain variable inside send_with_id would make a new local one).
-        status_code = [500]
+        # None until the response has started.
+        status_code: list[int | None] = [None]
         started = time.perf_counter()
 
         async def send_with_id(message: Message) -> None:
@@ -61,21 +62,45 @@ class RequestIdMiddleware:
             try:
                 await self.app(scope, receive, send_with_id)
             except Exception:
-                # The 500 itself is sent by Starlette's ServerErrorMiddleware,
-                # which sits outside this one; log it here, with the ID.
                 logger.exception(
                     "request failed",
                     extra=_fields(scope, 500, started),
                 )
+                # Send the 500 here, through send_with_id, so it carries the
+                # ID. Left to Starlette's ServerErrorMiddleware, which sits
+                # outside this one, it would go out without the header.
+                # That middleware sees the response has started, so it
+                # doesn't send a second one; it only re-raises, for uvicorn
+                # (and TestClient) to see the exception as before.
+                if status_code[0] is None:
+                    await _send_plain_500(send_with_id)
                 raise
+            # status_code is None only if the app returned without answering.
+            final = status_code[0] if status_code[0] is not None else 500
             # Client errors (4xx) are a normal answer, logged at INFO; the
             # route logs a WARNING itself where one is worth a look.
-            quiet = scope["path"] in QUIET_PATHS and status_code[0] < 400
+            quiet = scope["path"] in QUIET_PATHS and final < 400
             logger.log(
                 logging.DEBUG if quiet else logging.INFO,
                 "request completed",
-                extra=_fields(scope, status_code[0], started),
+                extra=_fields(scope, final, started),
             )
+
+
+async def _send_plain_500(send: Send) -> None:
+    """The same bare 500 ServerErrorMiddleware sends outside debug mode."""
+    body = b"Internal Server Error"
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 500,
+            "headers": [
+                (b"content-type", b"text/plain; charset=utf-8"),
+                (b"content-length", str(len(body)).encode()),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
 
 
 def _fields(scope: Scope, status: int, started: float) -> dict[str, object]:
