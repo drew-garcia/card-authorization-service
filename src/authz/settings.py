@@ -83,9 +83,17 @@ class Settings(BaseSettings):
     velocity_daily_limit_cents: int = Field(default=500_00, gt=0)
     velocity_daily_window_seconds: int = Field(default=24 * 60 * 60, gt=0)
     # Connect and read timeout for each Redis call. Past it the check fails
-    # open: the swipe is decided on balance alone and a warning is logged.
-    # Short, because it sits on every authorization's critical path.
-    redis_timeout_seconds: float = Field(default=0.1, gt=0)
+    # open: the swipe is decided on balance alone, flagged for review and a
+    # warning is logged (design-notes/redis-failure-policy.md). Short,
+    # because it sits on every authorization's critical path: a healthy
+    # Redis answers the script in about a millisecond.
+    redis_timeout_seconds: float = Field(default=0.05, gt=0)
+    # Circuit breaker around Redis (services/circuit_breaker.py): after
+    # failure_threshold failures within window_seconds, skip Redis entirely
+    # for reset_seconds, then let one call through to test it. Per process.
+    velocity_breaker_failure_threshold: int = Field(default=5, gt=0)
+    velocity_breaker_window_seconds: float = Field(default=10.0, gt=0)
+    velocity_breaker_reset_seconds: float = Field(default=5.0, gt=0)
 
     # Log level for the API and the workers (see authz/logging.py). A
     # Literal, so a typo like LOG_LEVEL=INFOO fails at startup instead of

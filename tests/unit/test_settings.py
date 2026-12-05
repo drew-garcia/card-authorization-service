@@ -111,7 +111,10 @@ def test_velocity_defaults_are_the_product_rules() -> None:
     assert s.velocity_window_seconds == 600
     assert s.velocity_daily_limit_cents == 500_00
     assert s.velocity_daily_window_seconds == 86_400
-    assert s.redis_timeout_seconds == 0.1
+    assert s.redis_timeout_seconds == 0.05
+    assert s.velocity_breaker_failure_threshold == 5
+    assert s.velocity_breaker_window_seconds == 10
+    assert s.velocity_breaker_reset_seconds == 5
 
 
 def test_redis_url_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -129,6 +132,9 @@ def test_redis_url_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
         "VELOCITY_DAILY_LIMIT_CENTS",
         "VELOCITY_DAILY_WINDOW_SECONDS",
         "REDIS_TIMEOUT_SECONDS",
+        "VELOCITY_BREAKER_FAILURE_THRESHOLD",
+        "VELOCITY_BREAKER_WINDOW_SECONDS",
+        "VELOCITY_BREAKER_RESET_SECONDS",
     ],
 )
 def test_velocity_settings_must_be_positive(
