@@ -7,7 +7,8 @@
 #   docker compose up -d postgres              # only the database, for native dev and pytest
 #
 # Every ${VAR:-default} can be set in .env (see .env.example); none is needed.
-# The credentials are for this machine only.
+# The credentials are for this machine only, so every published port listens
+# on 127.0.0.1 unless BIND_ADDRESS says otherwise (design-notes/bugs.md, bug 3).
 
 # YAML anchors (&name / <<: *name) share settings between services. Compose
 # ignores top-level keys that start with x-.
@@ -41,7 +42,7 @@ services:
       POSTGRES_DB: authz
     ports:
       # Host port 5433, so it doesn't clash with a Postgres already on 5432.
-      - "${POSTGRES_PORT:-5433}:5432"
+      - "${BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5433}:5432"
     volumes:
       # A named volume keeps the data when the container restarts or is recreated.
       - pgdata:/var/lib/postgresql/data
@@ -99,7 +100,7 @@ services:
       - --timeout-graceful-shutdown=20
     ports:
       # 8080, so 8000 stays free for `uv run fastapi dev`.
-      - "${API_PORT:-8080}:8000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8080}:8000"
     healthcheck:
       # /readyz also checks the database. The image has no curl, so Python
       # makes the request; urlopen raises (exit 1) on anything but 2xx.
@@ -164,7 +165,7 @@ services:
       FAKE_CUSTOMER_HOST: 0.0.0.0
       FAKE_CUSTOMER_PORT: "9000"
     ports:
-      - "${RECEIVER_PORT:-9000}:9000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${RECEIVER_PORT:-9000}:9000"
     healthcheck:
       test:
         - CMD
