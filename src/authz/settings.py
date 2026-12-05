@@ -1,6 +1,7 @@
 """Configuration, read from environment variables (and a local .env file)."""
 
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -59,6 +60,11 @@ class Settings(BaseSettings):
     # only POST /events/{id}/replay sends it again. With the default backoff,
     # 8 attempts span about 4 minutes (2 + 4 + ... + 128 s).
     delivery_max_attempts: int = Field(default=8, gt=0)
+
+    # Workers (delivery, hold expiry) touch this file every half second while
+    # all their threads are alive, for a container health check (see
+    # workers/heartbeat.py). None, the default: no file is written.
+    heartbeat_file: Path | None = None
 
 
 @lru_cache

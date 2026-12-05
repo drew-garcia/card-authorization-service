@@ -1,0 +1,21 @@
+# Keep the build context small and secret-free. The image gets the source,
+# the lockfile and the migrations; nothing from the developer's machine.
+.git
+.github
+.venv
+.env
+.env.*
+!.env.example
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+simulator-runs
+playground
+design-notes
+.vscode
+.idea
+.DS_Store

@@ -4,13 +4,45 @@
 
 A FastAPI and Postgres service that approves or declines card swipes in real time.
 
+## The whole stack in Docker
+
+Needs only Docker. From a fresh clone:
+
+```bash
+docker compose run --rm --build simulate   # build, start everything, simulate 10 s, check; exit 0 = pass
+docker compose up -d --wait                # or just start the stack and leave it running
+```
+
+| Service | Host port | What it is |
+|---|---|---|
+| `api` | 8080 | `uvicorn --workers 4`; `/healthz` (process up) and `/readyz` (database reachable) |
+| `delivery` | – | 2 webhook delivery workers |
+| `hold-expiry` | – | the hold expiry worker |
+| `receiver` | 9000 | the fake customer; stats at `/stats` |
+| `postgres` | 5433 | Postgres 17; the stack uses its own `authz_stack` database |
+| `migrate`, `stack-db` | – | one-offs: create `authz_stack` if missing, then `alembic upgrade head` |
+| `simulate` | – | one-off (profile `sim`): the simulator and the invariant checker |
+
+`simulate` **empties `authz_stack`** first: the checker's strict mode expects every
+row to come from the run. It registers the receiver as the webhook endpoint,
+simulates, checks, waits until the delivery workers have sent the receiver every
+event (signed, once each), expires the pending holds and checks again. The run log
+and reports land in `simulator-runs/compose/`. Your dev database (`authz`) and the
+tests' (`authz_test`) are never touched. Ports, worker counts and the run length are
+set in `.env` (see `.env.example`); none is needed. Design and edge cases:
+`design-notes/compose-stack.md`.
+
+Workers have no HTTP port, so they touch a heartbeat file while all their threads
+are alive, and the health check fails when it goes stale. Plain Docker Compose only
+reports `unhealthy`; it restarts a container when its process exits.
+
 ## Running locally
 
 Needs [uv](https://docs.astral.sh/uv/) and Docker.
 
 ```bash
 cp .env.example .env          # DATABASE_URL for the local database
-docker compose up -d          # Postgres 17 on localhost:5433
+docker compose up -d postgres # Postgres 17 on localhost:5433 (plain `up` starts the whole stack)
 uv sync
 uv run alembic upgrade head   # create the tables
 uv run fastapi dev            # API on http://localhost:8000, docs at /docs
@@ -246,7 +278,7 @@ the secret scan with `# secret-scan: allow` on it or on the line before.
 ## Tests
 
 ```bash
-uv run pytest                 # integration tests need `docker compose up -d`
+uv run pytest                 # integration tests need `docker compose up -d postgres`
 uv run pytest tests/concurrency --count 10   # the concurrency suite, 10 times, as CI runs it
 uv run ruff check . && uv run pyright
 ```

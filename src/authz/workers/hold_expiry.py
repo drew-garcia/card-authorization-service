@@ -21,6 +21,7 @@ from sqlmodel import Session
 from authz.db import get_engine
 from authz.services.holds import expire_holds
 from authz.settings import Settings, get_settings
+from authz.workers.heartbeat import supervise
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,14 @@ def main() -> None:
         settings.hold_expiry_interval_seconds,
         settings.hold_expiry_batch_size,
     )
-    run(get_engine(), settings, stop)
+    # The loop runs on its own thread so the main thread is free to touch
+    # the heartbeat file every half second: the loop itself sleeps for the
+    # whole interval (60 s by default), longer than a health check waits.
+    worker = threading.Thread(
+        target=run, args=(get_engine(), settings, stop), name="hold-expiry"
+    )
+    worker.start()
+    supervise([worker], settings.heartbeat_file)
 
 
 # `python -m authz.workers.hold_expiry` runs the module as __main__.

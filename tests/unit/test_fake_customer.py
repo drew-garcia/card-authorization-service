@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from authz.services.signing import generate_secret, webhook_headers
-from authz.simulator.customer import app
+from authz.simulator.customer import app, bind_address
 
 
 @pytest.fixture
@@ -150,3 +150,17 @@ def test_malformed_body_is_rejected(customer: TestClient) -> None:
         "/events", content=b"not json", headers={"webhook-id": event_id}
     )
     assert response.status_code == 422
+
+
+def test_binds_to_localhost_9000_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FAKE_CUSTOMER_HOST", raising=False)
+    monkeypatch.delenv("FAKE_CUSTOMER_PORT", raising=False)
+    assert bind_address() == ("127.0.0.1", 9000)
+
+
+def test_bind_address_comes_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_CUSTOMER_HOST", "0.0.0.0")
+    monkeypatch.setenv("FAKE_CUSTOMER_PORT", "9100")
+    assert bind_address() == ("0.0.0.0", 9100)
