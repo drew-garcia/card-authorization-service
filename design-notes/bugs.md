@@ -22,8 +22,16 @@ Every bug the 10-minute simulator runs turned up, with its evidence, cause, fix 
 | r025 | main | 25 (22.9 achieved) | 500 | 24% | 1,128 × 500 (pool timeout), 8 × 503 `/readyz` | 0 of 500 | pass / pass | 6,683 once each | **0** (bug 2) |
 | r025-fixed | bugs 1-3 fixed | 25 | 500 | 17% (0% for 6 min) | none | 0 of 500 | pass / **error** (bug 5) | 17,790 once each | 1 (2 from pass 2) |
 | r025-fastpath | bugs 1-5 fixed | 25 | 500 | 80% (45-55% for the first 2.5 min, then 100%) | none | 46 of 500 | pass / pass | every event once | 0 |
+| r035 | bugs 1-6 fixed | 35 | 700 | 69% (38% and 2% in minutes 2-3, then 100% for 7 min) | none | 16 of 700 | pass / pass | every event once | 0 |
+| r025-hot | bugs 1-6 fixed | 25 | 100 (hot cards) | 100%, no timeouts | none | **100 of 100** | pass / pass | every event once | 0 |
 | r050 (first try) | bugs 1-5 fixed | 50 | 1,000 | 6% before it was stopped; the simulator stalled (bug 6) | none | - | - | - | stopped |
 | r050 | bugs 1-6 fixed | 50 | 1,000 | 0% (the server decided 26,653 of 30,001 swipes, but almost all after 1 s) | none | 0 of 1,000 | pass / pass | every event once | 1 (overloaded) |
+
+How to read the table:
+
+- **r035 and r025-hot ran the final code** (only documentation changed after them). r035 is the final check at the highest rate this box sustains. The knee is between 35 and 50 swipes/s.
+- **r025-hot is the strongest money check.** With 100 cards, the cards run dry within minutes (73% of swipes declined), so the load is light. Every request got an answer, and all 100 cards' final balances matched the simulator's books.
+- **"Cards balance-checked" is low on the other runs** because a card with any unanswered request is skipped. The invariant checker still checks every card against the database, and it passed every time.
 
 ## Bug 1: a burst wedges an API worker (threadpool vs connection pool)
 
@@ -138,6 +146,8 @@ The event loop fell seconds behind, so answers the server sent in milliseconds w
 | Where the event loop spends its time | the pool scan | idle, in `epoll` |
 
 The server, not the simulator, is now what limits a 50/s run on this host.
+
+**Every run storms early.** Every run since bug 1 was fixed started its storm in the first 1-3 minutes; at 25 and 35/s it then ran clean. Early traffic is the heaviest: cards are full, so about 95% of swipes approve (60% by the end of a run), and the captures for those approvals follow 2-10 s later. In r035, minute 2 carried about 68 requests/s, against about 59/s for the rest of the run. Caches are cold too, because every run starts with a truncate and freshly recreated containers. Near its knee, that is enough to set off a retry storm. Since bug 4, the storms end on their own.
 
 ## Checked and fine
 
