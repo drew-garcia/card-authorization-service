@@ -4,6 +4,86 @@
 
 A FastAPI and Postgres service that approves or declines card swipes in real time.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    net["Card network<br/>(simulator/)"]
+    cust["Customer webhook endpoint<br/>(receiver: fake customer)"]
+
+    subgraph app["Service processes"]
+        api["api<br/>FastAPI on uvicorn, 4 workers<br/>routers, then services"]
+        expiry["hold-expiry worker"]
+        delivery["delivery workers x2<br/>8 threads each"]
+    end
+
+    subgraph pg["Postgres 17"]
+        money[("cards, authorizations, holds<br/>captures, reversals<br/>ledger_transactions, ledger_entries")]
+        outbox[("outbox_events")]
+        hooks[("webhook_endpoints<br/>webhook_deliveries<br/>webhook_delivery_attempts")]
+    end
+
+    checker["authz-check-invariants"]
+
+    net -- "POST /cards, /authorizations,<br/>/captures, /reversals" --> api
+    api -- "change + its event,<br/>one transaction" --> money
+    api --> outbox
+    expiry -- "expire stale pending holds,<br/>FOR UPDATE SKIP LOCKED" --> money
+    expiry --> outbox
+    outbox -- "fan out, one row per endpoint" --> hooks
+    delivery -- "claim batches,<br/>FOR UPDATE SKIP LOCKED,<br/>advisory-lock slots" --> hooks
+    delivery -- "signed POST (Standard Webhooks)<br/>with X-Request-ID" --> cust
+    checker -. "read-only snapshot,<br/>run log, git history" .-> pg
+```
+
+- **The API never talks to customers.** It records each decision, capture, reversal
+  and expiry together with an `outbox_events` row in one transaction; the delivery
+  workers send them later. A slow or broken customer can't slow a swipe down or
+  undo one, and a crash between the change and the webhook loses nothing.
+- **Every process is stateless,** so any of them can be run many times over.
+  Postgres arbitrates: a conditional `UPDATE` for balances, row locks for holds,
+  unique constraints for network IDs, `SKIP LOCKED` so workers never claim the same
+  row, and advisory locks for per-endpoint concurrency.
+- **Routers are thin.** `src/authz/api/` validates and calls `src/authz/services/`,
+  which holds every SQL statement and every transaction. The workers in
+  `src/authz/workers/` call the same services.
+
+One swipe, start to finish:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant N as Card network
+    participant A as api
+    participant P as Postgres
+    participant D as delivery worker
+    participant C as Customer
+
+    N->>A: POST /authorizations (network_request_id)
+    A->>P: BEGIN
+    A->>P: UPDATE cards SET available_cents = available_cents - amount<br/>WHERE id = card AND available_cents >= amount
+    Note over A,P: no row back: declined (insufficient_funds or card_not_found)
+    A->>P: INSERT authorization ON CONFLICT (network_request_id) DO NOTHING
+    alt repeat of a network_request_id
+        A->>P: ROLLBACK (undoes the debit)
+        A-->>N: same body: the original answer. Different body: 409
+    else first time
+        A->>P: INSERT hold (if approved), INSERT outbox_events
+        A->>P: COMMIT
+        A-->>N: 200 approved or declined
+    end
+    D->>P: fan out to webhook_deliveries, claim a batch (SKIP LOCKED)
+    D->>C: POST event, signed, webhook-id = event id
+    C-->>D: 2xx
+    D->>P: mark delivered, record the attempt, COMMIT
+    Note over N,P: later, one of: POST /captures, POST /reversals or the<br/>hold-expiry worker locks the hold and settles it once,<br/>with ledger entries and its own outbox event
+```
+
+Why each step is safe under concurrency, retries and crashes is in
+[Correctness guarantees](#correctness-guarantees); webhook retries, ordering and
+replay in [Webhooks](#webhooks); the Compose layout in
+[design-notes/compose-stack.md](design-notes/compose-stack.md).
+
 ## The whole stack in Docker
 
 Needs only Docker. From a fresh clone:
