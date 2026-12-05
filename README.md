@@ -11,7 +11,7 @@ A FastAPI and Postgres service that approves or declines card swipes in real tim
 | Try the whole system | Docker | `docker compose up -d --wait` | API on <http://localhost:8080> (docs at `/docs`), fake customer's stats on <http://localhost:9000/stats> |
 | Simulate a card network against it and check every invariant | Docker | `docker compose run --rm --build simulate` | exit code 0 = every check passed; reports in `simulator-runs/compose/` |
 | Develop | Docker, [uv](https://docs.astral.sh/uv/) | see [Running locally](#running-locally) | API on <http://localhost:8000> with reload |
-| Run the tests | Docker, uv | `docker compose up -d postgres && uv run pytest` | see [Tests](#tests) |
+| Run the tests | Docker, uv | `docker compose up -d postgres redis && uv run pytest` | see [Tests](#tests) |
 
 A first swipe against the Docker stack (`jq` only pulls out the card id):
 
@@ -80,11 +80,14 @@ sequenceDiagram
     autonumber
     participant N as Card network
     participant A as api
+    participant R as Redis
     participant P as Postgres
     participant D as delivery worker
     participant C as Customer
 
     N->>A: POST /authorizations (network_request_id)
+    A->>R: Lua: take a slot in the card's sliding windows (5 / 10 min, $500 / 24 h)
+    Note over A,R: over a limit: no debit, recorded as declined (velocity_exceeded).<br/>Redis down: skip the check (fail open). A decline gives the slot back.
     A->>P: BEGIN
     A->>P: UPDATE cards SET available_cents = available_cents - amount<br/>WHERE id = card AND available_cents >= amount
     Note over A,P: no row back: declined (insufficient_funds or card_not_found)
@@ -130,6 +133,7 @@ SIM_SECONDS=600 SIM_RATE=25 SIM_CARDS=500 docker compose run --rm --build simula
 | `hold-expiry` | – | the hold expiry worker |
 | `receiver` | 9000 | the fake customer; stats at `/stats` |
 | `postgres` | 5433 | Postgres 17; the stack uses its own `authz_stack` database |
+| `redis` | 6380 | Redis 7.4: per-card velocity windows (append-only file, no eviction) |
 | `migrate`, `stack-db` | – | one-offs: create `authz_stack` if missing, then `alembic upgrade head` |
 | `simulate` | – | one-off (profile `sim`): the simulator and the invariant checker |
 
@@ -152,8 +156,8 @@ reports `unhealthy`; it restarts a container when its process exits.
 Needs [uv](https://docs.astral.sh/uv/) and Docker.
 
 ```bash
-cp .env.example .env          # DATABASE_URL for the local database
-docker compose up -d postgres # Postgres 17 on localhost:5433 (plain `up` starts the whole stack)
+cp .env.example .env          # DATABASE_URL and REDIS_URL for the local databases
+docker compose up -d postgres redis # Postgres 17 on localhost:5433, Redis on 6380 (plain `up` starts the whole stack)
 uv sync
 uv run alembic upgrade head   # create the tables
 uv run fastapi dev            # API on http://localhost:8000, docs at /docs
@@ -178,6 +182,14 @@ concurrency tests, which CI runs 10 times against real Postgres.
   conditional `UPDATE cards ... WHERE available_cents >= :amount`. A concurrent swipe
   on the same card waits for the row lock, then re-checks against the committed
   balance. A `CHECK (available_cents >= 0)` constraint backs it up.
+- **A card never exceeds its velocity limits** (5 approvals per 10 minutes, $500 per
+  rolling 24 hours), while Redis is up. The one exception to "enforced by Postgres":
+  each card's sliding windows live in Redis, and the check and the reservation are
+  one Lua script, which Redis runs with nothing in between. 20 simultaneous swipes
+  give exactly 5 approvals, 20 runs in a row in CI. Only approvals count; if Redis
+  is down, swipes are decided on the balance alone (fail open, logged). Why, and
+  what happens when Postgres fails after Redis counted a swipe:
+  [design-notes/velocity-limits.md](design-notes/velocity-limits.md).
 - **Money is whole cents.** Every amount is an integer number of cents (`BIGINT` in
   Postgres), never a float.
 - **Every network ID is processed once.** `network_request_id`, `network_capture_id`
@@ -376,7 +388,8 @@ What it sends:
   schedule whether or not earlier ones were answered (open loop), so a slow server
   shows up as latency instead of quietly lowering the load.
 - **Bursts.** 10% of cards are hot: now and then one gets 5 to 15 simultaneous
-  swipes, which also drains it into `insufficient_funds` declines. A burst uses up
+  swipes, which also drains it into `insufficient_funds` and `velocity_exceeded`
+  declines. A burst uses up
   its share of the rate, so the average stays at `--rate`.
 - **Duplicates.** 5% of swipes, captures and reversals are sent twice with the same
   network ID: half at the same moment as the original, half up to 0.5 s later.
@@ -427,6 +440,7 @@ uv run authz-check-invariants --log simulator-runs/<run>.jsonl --migrations-base
 # The whole loop CI runs (10 s there), against a throwaway database:
 docker compose exec postgres createdb -U authz authz_sim
 DATABASE_URL=postgresql+psycopg://authz:authz@localhost:5433/authz_sim \
+REDIS_URL=redis://localhost:6380/1 \
   scripts/simulate_and_check.sh --seconds 60 --reset --migrations-base origin/main
 # --rate N (swipes/s, default 50) and --cards N (default 100) go to the simulator.
 ```
@@ -452,7 +466,7 @@ the secret scan with `# secret-scan: allow` on it or on the line before.
 ## Tests
 
 ```bash
-uv run pytest                 # integration tests need `docker compose up -d postgres`
+uv run pytest                 # integration tests need `docker compose up -d postgres redis`
 uv run pytest tests/concurrency --count 10   # the concurrency suite, 10 times, as CI runs it
 uv run ruff check . && uv run pyright
 ```
