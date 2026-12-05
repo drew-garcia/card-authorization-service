@@ -49,6 +49,12 @@ def test_extra_fields_become_json_fields_and_uuids_become_strings(
     assert line["amount_cents"] == 125
 
 
+def test_uvicorns_coloured_copy_of_the_message_is_dropped(json_logs: JsonLogs) -> None:
+    logger.info("started", extra={"color_message": "\x1b[1mstarted\x1b[0m"})
+    [line] = json_logs()
+    assert "color_message" not in line
+
+
 def test_a_line_outside_any_request_has_a_null_request_id(json_logs: JsonLogs) -> None:
     logger.warning("worker started")
     [line] = json_logs()

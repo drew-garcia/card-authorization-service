@@ -41,10 +41,11 @@ MAX_REQUEST_ID_LENGTH = 128
 _REQUEST_ID_RE = re.compile(rf"[A-Za-z0-9._:-]{{1,{MAX_REQUEST_ID_LENGTH}}}")
 
 # Attributes every LogRecord has. Anything else on a record came from
-# `extra={...}` and is emitted as its own JSON field.
+# `extra={...}` and is emitted as its own JSON field. color_message is an
+# extra uvicorn adds: the same message with terminal colour codes.
 _STANDARD_ATTRS = frozenset(
     logging.LogRecord("", 0, "", 0, "", None, None).__dict__
-) | {"message", "asctime", "request_id"}
+) | {"message", "asctime", "request_id", "color_message"}
 
 
 def new_request_id() -> str:
