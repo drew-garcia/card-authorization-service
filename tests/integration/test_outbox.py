@@ -162,7 +162,7 @@ def test_database_rejects_unknown_event_type(engine: Engine) -> None:
 def test_approval_writes_approved_event(engine: Engine, make_card: MakeCard) -> None:
     card_id = make_card(BALANCE_CENTS)
     with Session(engine) as s:
-        response = authorize(s, auth_request(card_id))
+        response = authorize(s, auth_request(card_id), limiter=None)
 
     [row] = events(engine)
     assert row["event_type"] == "authorization.approved"
@@ -187,7 +187,7 @@ def test_decline_writes_declined_event(
 ) -> None:
     card_id = make_card(100) if known_card else str(uuid4())
     with Session(engine) as s:
-        response = authorize(s, auth_request(card_id))
+        response = authorize(s, auth_request(card_id), limiter=None)
 
     [row] = events(engine)
     assert row["event_type"] == "authorization.declined"
@@ -203,11 +203,11 @@ def test_repeats_and_conflicting_reuse_write_no_more_events(
 ) -> None:
     card_id = make_card(BALANCE_CENTS)
     with Session(engine) as s:
-        authorize(s, auth_request(card_id))
+        authorize(s, auth_request(card_id), limiter=None)
     with Session(engine) as s:
-        authorize(s, auth_request(card_id))
+        authorize(s, auth_request(card_id), limiter=None)
     with Session(engine) as s, pytest.raises(IdempotencyConflict):
-        authorize(s, auth_request(card_id, amount_cents=1))
+        authorize(s, auth_request(card_id, amount_cents=1), limiter=None)
 
     assert len(events(engine)) == 1
 
@@ -317,7 +317,9 @@ def test_rejected_settlements_write_no_events(
     authorization_id = make_hold(card_id, HOLD_CENTS, 0)
     with Session(engine) as s:
         declined_id = str(
-            authorize(s, auth_request(card_id, 10**9, "big")).authorization_id
+            authorize(
+                s, auth_request(card_id, 10**9, "big"), limiter=None
+            ).authorization_id
         )
     before = len(events(engine))
 
@@ -347,7 +349,7 @@ Operation = Callable[[Engine, str, str], object]
 
 def _authorize(engine: Engine, card_id: str, _authorization_id: str) -> object:
     with Session(engine) as s:
-        return authorize(s, auth_request(card_id, 100, "new-1"))
+        return authorize(s, auth_request(card_id, 100, "new-1"), limiter=None)
 
 
 def _capture(engine: Engine, _card_id: str, authorization_id: str) -> object:

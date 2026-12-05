@@ -50,7 +50,7 @@ def card_locked(engine: Engine, make_card: MakeCard) -> Iterator[tuple[str, int]
     # the committed balance and never waits).
     card_id = make_card(10_000)
     with Session(engine) as s:
-        first = authorize(s, _request(card_id))
+        first = authorize(s, _request(card_id), limiter=None)
     assert first.decision == "approved"
     with engine.connect() as holder:
         holder.execute(
@@ -74,7 +74,7 @@ def test_a_repeat_is_answered_while_the_card_is_locked(
 ) -> None:
     card_id, available_cents = card_locked
     with _session_with_lock_timeout(engine) as s:
-        repeat = authorize(s, _request(card_id))
+        repeat = authorize(s, _request(card_id), limiter=None)
         # The repeat left no transaction open behind it.
         assert not s.in_transaction()
     assert repeat.decision == "approved"
@@ -94,4 +94,4 @@ def test_a_conflicting_repeat_is_refused_while_the_card_is_locked(
         _session_with_lock_timeout(engine) as s,
         pytest.raises(IdempotencyConflict),
     ):
-        authorize(s, _request(card_id, amount_cents=700))
+        authorize(s, _request(card_id, amount_cents=700), limiter=None)
