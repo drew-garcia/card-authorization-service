@@ -187,9 +187,12 @@ concurrency tests, which CI runs 10 times against real Postgres.
   each card's sliding windows live in Redis, and the check and the reservation are
   one Lua script, which Redis runs with nothing in between. 20 simultaneous swipes
   give exactly 5 approvals, 20 runs in a row in CI. Only approvals count; if Redis
-  is down, swipes are decided on the balance alone (fail open, logged). Why, and
-  what happens when Postgres fails after Redis counted a swipe:
-  [design-notes/velocity-limits.md](design-notes/velocity-limits.md).
+  is down or slower than 50 ms, swipes are decided on the balance alone (fail open)
+  and those approvals are flagged for review; a circuit breaker stops calling a
+  failing Redis for 5 seconds at a time. Why, and what happens when Postgres fails
+  after Redis counted a swipe:
+  [design-notes/velocity-limits.md](design-notes/velocity-limits.md),
+  [design-notes/redis-failure-policy.md](design-notes/redis-failure-policy.md).
 - **Money is whole cents.** Every amount is an integer number of cents (`BIGINT` in
   Postgres), never a float.
 - **Every network ID is processed once.** `network_request_id`, `network_capture_id`

@@ -108,7 +108,13 @@ url = get_settings().redis_url
 if url is None:
     print("REDIS_URL not set; nothing to empty")
 else:
-    redis.Redis.from_url(url).flushdb()
+    try:
+        redis.Redis.from_url(url, socket_connect_timeout=2).flushdb()
+    except (redis.ConnectionError, redis.TimeoutError) as exc:
+        # Redis down on purpose, to see the failure policy at work
+        # (design-notes/redis-failure-policy.md). Nothing to empty: every
+        # run makes new cards, so old windows could never match them.
+        print(f"Redis unreachable ({exc}); not emptied. The API will fail open.")
 EOF
 fi
 

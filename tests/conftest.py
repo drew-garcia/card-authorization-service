@@ -35,6 +35,7 @@ from authz.schemas import (
 )
 from authz.services.authorizations import authorize
 from authz.services.cards import create_card
+from authz.services.circuit_breaker import CircuitBreaker
 from authz.services.velocity import VelocityLimiter, VelocityLimits, make_client
 from authz.services.webhooks import create_endpoint
 from authz.settings import get_settings
@@ -78,6 +79,9 @@ DEFAULT_LIMITS_ENV = {
     "VELOCITY_DAILY_LIMIT_CENTS": "50000",
     "VELOCITY_DAILY_WINDOW_SECONDS": "86400",
 }
+
+# The production Redis timeout (settings.py's default, 50 ms).
+REDIS_TIMEOUT_SECONDS = 0.05
 
 # Velocity limits no test outside the velocity tests can reach, so the
 # existing balance races still assert what they always did, while every
@@ -134,16 +138,23 @@ def make_limiter(test_redis_url: str) -> Iterator[MakeLimiter]:
     """Returns a function building a VelocityLimiter on the test Redis.
 
     With no arguments: the production defaults (5 per 10 minutes, $500 per
-    day). Keyword arguments override single VelocityLimits fields.
+    day), a 50 ms timeout and a default circuit breaker. `breaker` swaps in
+    another breaker; other keyword arguments override VelocityLimits fields.
     """
     clients: list[redis.Redis] = []
 
-    def _make(url: str = test_redis_url, **overrides: int) -> VelocityLimiter:
-        client = make_client(url, timeout_seconds=0.1)
+    def _make(
+        url: str = test_redis_url,
+        breaker: CircuitBreaker | None = None,
+        **overrides: int,
+    ) -> VelocityLimiter:
+        # The production timeout (settings.py's default), written out like
+        # DEFAULT_LIMITS so a developer's .env can't change it.
+        client = make_client(url, timeout_seconds=REDIS_TIMEOUT_SECONDS)
         clients.append(client)
         # dataclasses.replace: a copy with some fields changed.
         limits = dataclasses.replace(DEFAULT_LIMITS, **overrides)
-        return VelocityLimiter(client, limits)
+        return VelocityLimiter(client, limits, breaker)
 
     yield _make
     for client in clients:

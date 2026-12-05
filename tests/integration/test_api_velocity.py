@@ -5,6 +5,8 @@ overrides client_limiter with the production defaults (5 approvals per 10
 minutes, $500 per 24 hours) unless a test builds its own.
 """
 
+import socket
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -193,6 +195,122 @@ def test_redis_down_fails_open_and_logs_it(
     assert len(warnings) == 8
     assert all(w["level"] == "WARNING" and w["request_id"] for w in warnings)
     assert {w["network_request_id"] for w in warnings} == {f"r{i}" for i in range(8)}
+
+
+def review_reasons(engine: Engine, card_id: str) -> dict[str, tuple[str, str | None]]:
+    """network_request_id -> (decision, review_reason) for one card's authorizations."""
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT network_request_id, decision, review_reason "
+                "FROM authorizations WHERE card_id = :card_id"
+            ),
+            {"card_id": card_id},
+        ).all()
+    return {rid: (decision, reason) for rid, decision, reason in rows}
+
+
+def event_review_reasons(engine: Engine) -> dict[str, str | None]:
+    """network_request_id -> review_reason in its decision event's payload."""
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT payload->>'network_request_id', payload->>'review_reason' "
+                "FROM outbox_events WHERE event_type IN "
+                "('authorization.approved', 'authorization.declined')"
+            )
+        ).all()
+    return {rid: reason for rid, reason in rows}
+
+
+def test_redis_down_approvals_are_flagged_for_review_and_declines_are_not(
+    client: TestClient,
+    make_card: MakeCard,
+    make_limiter: MakeLimiter,
+    engine: Engine,
+) -> None:
+    """The policy (design-notes/redis-failure-policy.md): fail open, flag for review.
+
+    Enough swipes to open the circuit breaker (5 failures), so both kinds of
+    skipped check are covered: Redis refused, and Redis not even asked.
+    """
+    limiter = make_limiter(url="redis://127.0.0.1:1/0")
+    app.dependency_overrides[get_velocity_limiter] = lambda: limiter
+    card_id = make_card(7000)
+    decisions = [swipe(client, card_id, f"r{i}")["decision"] for i in range(8)]
+    assert decisions == ["approved"] * 7 + ["declined"]
+    assert limiter.breaker.state == "open"
+
+    approved = {f"r{i}": ("approved", "velocity_unchecked") for i in range(7)}
+    assert review_reasons(engine, card_id) == {**approved, "r7": ("declined", None)}
+    # Consumers (fraud review) see it in the event too.
+    events = event_review_reasons(engine)
+    assert events == {**{f"r{i}": "velocity_unchecked" for i in range(7)}, "r7": None}
+
+
+def test_a_flagged_swipe_replays_the_same_answer_once_redis_is_back(
+    client: TestClient, make_card: MakeCard, make_limiter: MakeLimiter, engine: Engine
+) -> None:
+    """The repeat is answered from its row: it stays flagged, takes no slot."""
+    app.dependency_overrides[get_velocity_limiter] = lambda: make_limiter(
+        url="redis://127.0.0.1:1/0"
+    )
+    card_id = make_card(1_000_000)
+    first = swipe(client, card_id, "r0")
+    app.dependency_overrides[get_velocity_limiter] = lambda: make_limiter()
+    assert swipe(client, card_id, "r0") == first
+    assert review_reasons(engine, card_id) == {"r0": ("approved", "velocity_unchecked")}
+
+
+def test_a_hung_redis_costs_five_timeouts_then_none(
+    client: TestClient,
+    make_card: MakeCard,
+    make_limiter: MakeLimiter,
+    engine: Engine,
+) -> None:
+    """Redis accepts the connection and never replies (paused, overloaded).
+
+    The first swipes wait out the 50 ms timeout, then the breaker opens and
+    the rest skip Redis: the server sees exactly 5 connections (redis-py
+    drops a connection after a timeout, so each timed-out call opened one).
+    """
+    server = socket.create_server(("127.0.0.1", 0))
+    held: list[socket.socket] = []
+
+    def accept() -> None:
+        while True:
+            try:
+                held.append(server.accept()[0])
+            except OSError:
+                return
+
+    threading.Thread(target=accept, daemon=True).start()
+    port = server.getsockname()[1]
+    limiter = make_limiter(url=f"redis://127.0.0.1:{port}/0")
+    app.dependency_overrides[get_velocity_limiter] = lambda: limiter
+    try:
+        card_id = make_card(1_000_000)
+        decisions = {swipe(client, card_id, f"r{i}")["decision"] for i in range(20)}
+        connections = len(held)
+    finally:
+        server.close()
+        for conn in held:
+            conn.close()
+    assert decisions == {"approved"}
+    assert limiter.breaker.state == "open"
+    assert connections == 5
+    reasons = {reason for _, reason in review_reasons(engine, card_id).values()}
+    assert reasons == {"velocity_unchecked"}
+
+
+def test_approvals_with_a_healthy_redis_are_not_flagged(
+    client: TestClient, make_card: MakeCard, engine: Engine
+) -> None:
+    card_id = make_card(1_000_000)
+    swipe(client, card_id, "r0")
+    for i in range(1, 6):
+        swipe(client, card_id, f"r{i}")  # r5 is velocity_exceeded
+    assert {reason for _, reason in review_reasons(engine, card_id).values()} == {None}
 
 
 def test_velocity_disabled_skips_redis(client: TestClient, make_card: MakeCard) -> None:

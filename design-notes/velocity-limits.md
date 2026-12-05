@@ -40,7 +40,7 @@ Only approvals use up the limits:
 
 ## Decision 2: Redis down → fail open
 
-If Redis errors, or doesn't answer within `REDIS_TIMEOUT_SECONDS` (100 ms), the swipe is decided on the balance alone. Each skipped check logs a `WARNING` (`velocity check skipped: redis unavailable`) with the `request_id`, card and network ID.
+If Redis errors, or doesn't answer within `REDIS_TIMEOUT_SECONDS` (50 ms since [redis-failure-policy.md](redis-failure-policy.md), which also adds a circuit breaker and flags these approvals for review), the swipe is decided on the balance alone. Each skipped check logs a `WARNING` (`velocity check skipped: redis unavailable`) with the `request_id`, card and network ID.
 
 - **The client gives up fast.** redis-py's default is 3 retries with backoff, which during an outage would add seconds to every swipe. `make_client()` turns retries off.
 - **The money is still safe.** Velocity is a fraud control. The balance check in Postgres still stops over-spending.

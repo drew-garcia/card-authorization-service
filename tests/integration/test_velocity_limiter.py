@@ -4,13 +4,16 @@ The limits are the production defaults unless a test says otherwise:
 5 per 10 minutes, $500 per 24 hours (DEFAULT_LIMITS in tests/conftest.py).
 """
 
+import socket
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from uuid import UUID, uuid4
 
 import pytest
 import redis
 
+from authz.services.circuit_breaker import CircuitBreaker
 from authz.services.velocity import (
     Admitted,
     Exceeded,
@@ -154,3 +157,165 @@ def test_the_script_is_reloaded_after_redis_forgets_it(
     assert limiter.reserve(card, "r0", 100) == Admitted(new=True)
     redis_client.script_flush()
     assert limiter.reserve(card, "r1", 100) == Admitted(new=True)
+
+
+class HungRedis:
+    """A TCP server that accepts connections and never answers.
+
+    What a paused, overloaded or half-partitioned Redis looks like from the
+    client: the connection succeeds, the reply never comes. Only the read
+    timeout gets us out. Counts connections, to tell whether a call reached it.
+    """
+
+    def __init__(self) -> None:
+        self._server = socket.create_server(("127.0.0.1", 0))
+        self.port: int = self._server.getsockname()[1]
+        self.connections = 0
+        self._held: list[socket.socket] = []
+        self._thread = threading.Thread(target=self._accept, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"redis://127.0.0.1:{self.port}/0"
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                return  # closed
+            self.connections += 1
+            self._held.append(conn)  # keep it open, never reply
+
+    def close(self) -> None:
+        self._server.close()
+        for conn in self._held:
+            conn.close()
+
+
+@pytest.fixture
+def hung_redis() -> Iterator[HungRedis]:
+    server = HungRedis()
+    yield server
+    server.close()
+
+
+def timed_reserve(
+    limiter: VelocityLimiter, card: UUID, rid: str
+) -> tuple[object, float]:
+    started = time.monotonic()
+    result = limiter.reserve(card, rid, 100)
+    return result, time.monotonic() - started
+
+
+def test_a_hung_redis_times_out_after_about_50_ms(
+    make_limiter: MakeLimiter, card: UUID, hung_redis: HungRedis
+) -> None:
+    limiter = make_limiter(url=hung_redis.url)
+    result, elapsed = timed_reserve(limiter, card, "r0")
+    assert isinstance(result, Unavailable)
+    assert result.reason == "timeout"
+    # 50 ms read timeout; the upper bound leaves room for a slow CI box.
+    assert 0.04 <= elapsed < 0.25
+
+
+def test_a_stopped_redis_is_an_error_not_a_timeout(
+    make_limiter: MakeLimiter, card: UUID
+) -> None:
+    """Connection refused comes back at once; no need to wait 50 ms."""
+    limiter = make_limiter(url="redis://127.0.0.1:1/0")
+    result = limiter.reserve(card, "r0", 100)
+    assert isinstance(result, Unavailable)
+    assert result.reason == "error"
+
+
+def test_five_timeouts_open_the_breaker_and_later_calls_skip_redis(
+    make_limiter: MakeLimiter, card: UUID, hung_redis: HungRedis
+) -> None:
+    limiter = make_limiter(url=hung_redis.url)
+    for i in range(5):
+        result, _ = timed_reserve(limiter, card, f"r{i}")
+        assert isinstance(result, Unavailable) and result.reason == "timeout"
+    assert limiter.breaker.state == "open"
+    connections = hung_redis.connections
+
+    for i in range(5, 50):
+        result, elapsed = timed_reserve(limiter, card, f"r{i}")
+        assert isinstance(result, Unavailable) and result.reason == "circuit_open"
+        assert elapsed < 0.01  # no network at all
+    # release() is skipped too, and never raises.
+    limiter.release(card, "r0")
+    assert hung_redis.connections == connections
+
+
+def test_the_breaker_lets_a_probe_through_and_closes_when_redis_is_back(
+    make_limiter: MakeLimiter, card: UUID, test_redis_url: str
+) -> None:
+    """Redis comes back: after the reset time one call probes it, and it's used again.
+
+    The same breaker on two limiters stands in for one client whose Redis
+    goes away and comes back.
+    """
+    breaker = CircuitBreaker(
+        "redis", failure_threshold=5, window_seconds=10, reset_seconds=0.2
+    )
+    down = make_limiter(url="redis://127.0.0.1:1/0", breaker=breaker)
+    up = make_limiter(url=test_redis_url, breaker=breaker)
+    for i in range(5):
+        assert isinstance(down.reserve(card, f"d{i}", 100), Unavailable)
+    assert breaker.state == "open"
+    # Still open: even the healthy Redis isn't asked.
+    skipped = up.reserve(card, "r0", 100)
+    assert isinstance(skipped, Unavailable) and skipped.reason == "circuit_open"
+
+    time.sleep(0.25)
+    assert breaker.state == "half_open"
+    assert up.reserve(card, "r0", 100) == Admitted(new=True)
+    assert breaker.state == "closed"
+    assert up.reserve(card, "r1", 100) == Admitted(new=True)
+
+
+def test_a_failed_probe_keeps_the_breaker_open(
+    make_limiter: MakeLimiter, card: UUID
+) -> None:
+    breaker = CircuitBreaker(
+        "redis", failure_threshold=5, window_seconds=10, reset_seconds=0.2
+    )
+    down = make_limiter(url="redis://127.0.0.1:1/0", breaker=breaker)
+    for i in range(5):
+        down.reserve(card, f"d{i}", 100)
+    time.sleep(0.25)
+    probe = down.reserve(card, "probe", 100)
+    assert isinstance(probe, Unavailable) and probe.reason == "error"
+    assert breaker.state == "open"
+
+
+def test_an_over_the_limit_answer_is_a_healthy_redis(
+    make_limiter: MakeLimiter, card: UUID
+) -> None:
+    """Exceeded is Redis doing its job: it never counts against the breaker."""
+    limiter = make_limiter(max_authorizations=1)
+    limiter.reserve(card, "r0", 100)
+    for i in range(1, 20):
+        assert limiter.reserve(card, f"r{i}", 100) == Exceeded("count")
+    assert limiter.breaker.state == "closed"
+
+
+def test_a_redis_out_of_memory_error_counts_as_a_failure(
+    make_limiter: MakeLimiter, card: UUID, redis_client: redis.Redis
+) -> None:
+    """maxmemory with noeviction makes writes fail with a ResponseError (OOM).
+
+    The script can't run, so the check fails open and the breaker counts it.
+    """
+    limiter = make_limiter()
+    original = redis_client.config_get("maxmemory")["maxmemory"]
+    assert original is not None
+    redis_client.config_set("maxmemory", 1)  # 1 byte: every write is OOM
+    try:
+        result = limiter.reserve(card, "r0", 100)
+    finally:
+        redis_client.config_set("maxmemory", original)
+    assert isinstance(result, Unavailable) and result.reason == "error"
+    assert "OutOfMemory" in result.error

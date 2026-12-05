@@ -14,12 +14,13 @@ from authz.schemas import (
     AuthorizationResponse,
     Decision,
     DeclineReason,
+    ReviewReason,
 )
 from authz.services import outbox
 
 # Re-exported: they lived here before captures and reversals needed them too.
 from authz.services.idempotency import IdempotencyConflict, request_hash
-from authz.services.velocity import Admitted, Exceeded, VelocityLimiter
+from authz.services.velocity import Admitted, Exceeded, Unavailable, VelocityLimiter
 
 __all__ = ["IdempotencyConflict", "authorize", "request_hash"]
 
@@ -74,7 +75,9 @@ def authorize(
     the finally below gives the slot back. "The swipe", not "this call": a
     concurrent repeat may win the slot in Redis but lose the row lock in
     Postgres, so the slot's owner keeps it when the other copy approved. If Redis is down the
-    check is skipped (fail open). design-notes/velocity-limits.md.
+    check is skipped (fail open) and an approval is recorded with
+    review_reason velocity_unchecked. design-notes/velocity-limits.md and
+    design-notes/redis-failure-policy.md.
     """
     hash_hex = request_hash(request)
 
@@ -113,6 +116,7 @@ def authorize(
             request,
             hash_hex,
             over_velocity_limit=isinstance(reservation, Exceeded),
+            velocity_unchecked=isinstance(reservation, Unavailable),
             verdict=verdict,
         )
     finally:
@@ -141,12 +145,13 @@ def _decide(
     hash_hex: str,
     *,
     over_velocity_limit: bool,
+    velocity_unchecked: bool,
     verdict: _Verdict,
 ) -> AuthorizationResponse:
     """The transaction: debit (unless over the velocity limit), record, event."""
     if over_velocity_limit:
         # No debit: the card is over its velocity limit whatever its balance.
-        return _record(session, request, hash_hex, "velocity_exceeded", verdict)
+        return _record(session, request, hash_hex, "velocity_exceeded", None, verdict)
 
     # update() rather than text(): the column names are checked by pyright and
     # follow the model. col() tells pyright these are SQL columns, not ints.
@@ -171,7 +176,12 @@ def _decide(
             select(CardRow.id).where(CardRow.id == request.card_id)
         ).first()
         decline_reason = "insufficient_funds" if card_exists else "card_not_found"
-    return _record(session, request, hash_hex, decline_reason, verdict)
+    # Only an approval is flagged: a decline moved no money, so there's
+    # nothing for fraud review to look at.
+    review_reason: ReviewReason | None = (
+        "velocity_unchecked" if velocity_unchecked and decline_reason is None else None
+    )
+    return _record(session, request, hash_hex, decline_reason, review_reason, verdict)
 
 
 def _record(
@@ -179,6 +189,7 @@ def _record(
     request: AuthorizationRequest,
     hash_hex: str,
     decline_reason: DeclineReason | None,
+    review_reason: ReviewReason | None,
     verdict: _Verdict,
 ) -> AuthorizationResponse:
     """Write the decision, its hold and its event, and commit (or replay a repeat)."""
@@ -196,6 +207,7 @@ def _record(
             amount_cents=request.amount_cents,
             decision=decision,
             decline_reason=decline_reason,
+            review_reason=review_reason,
         )
         .on_conflict_do_nothing(index_elements=["network_request_id"])
         .returning(col(AuthorizationRow.id))
@@ -246,6 +258,7 @@ def _record(
             merchant_category_code=request.merchant_category_code,
             decision=decision,
             decline_reason=decline_reason,
+            review_reason=review_reason,
         ),
     )
     # commit() flushes the pending HoldRow INSERT first.

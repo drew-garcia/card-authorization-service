@@ -23,7 +23,11 @@ then doesn't approve the swipe, authorize() calls release() to give the
 slot back: only approvals count.
 
 Redis trouble never fails an authorization: reserve() returns Unavailable
-and authorize() decides on the balance alone (fail open, logged here).
+and authorize() decides on the balance alone, flagging an approval for
+review (fail open, logged here). Every call gives up after
+REDIS_TIMEOUT_SECONDS (50 ms), and a circuit breaker stops calling Redis at
+all for a while after repeated failures, so an outage costs each swipe
+nothing rather than a timeout (design-notes/redis-failure-policy.md).
 """
 
 import logging
@@ -37,6 +41,7 @@ from redis.backoff import NoBackoff
 from redis.maint_notifications import MaintNotificationsConfig
 from redis.retry import Retry
 
+from authz.services.circuit_breaker import CircuitBreaker
 from authz.settings import Settings, get_settings
 
 logger = logging.getLogger(__name__)
@@ -123,10 +128,16 @@ class Exceeded:
     rule: Literal["count", "amount"]
 
 
+# Why the check was skipped: Redis errored (refused, reset, OOM...), didn't
+# answer within the timeout, or the breaker is open and it wasn't asked.
+UnavailableReason = Literal["error", "timeout", "circuit_open"]
+
+
 @dataclass(frozen=True)
 class Unavailable:
-    """Redis didn't answer in time or errored: decide without the limits."""
+    """Redis wasn't consulted or didn't answer: decide without the limits."""
 
+    reason: UnavailableReason
     error: str
 
 
@@ -159,9 +170,16 @@ def _keys(card_id: UUID) -> list[str]:
 class VelocityLimiter:
     """The per-card sliding windows. Thread-safe: redis.Redis uses a pool."""
 
-    def __init__(self, client: redis.Redis, limits: VelocityLimits) -> None:
+    def __init__(
+        self,
+        client: redis.Redis,
+        limits: VelocityLimits,
+        breaker: CircuitBreaker | None = None,
+    ) -> None:
         self.client = client
         self.limits = limits
+        # Shared by reserve() and release(): both talk to the same Redis.
+        self.breaker = breaker if breaker is not None else CircuitBreaker("redis")
         # register_script sends EVALSHA (just the script's hash) and falls
         # back to EVAL with the full source if Redis hasn't seen it yet, for
         # example after a restart.
@@ -173,6 +191,15 @@ class VelocityLimiter:
     ) -> Reservation:
         """Take a slot for this swipe if it fits both windows."""
         limits = self.limits
+        if not self.breaker.allow():
+            # Redis failed repeatedly just now: don't make this swipe wait for
+            # another timeout. Still one warning per swipe, so each fail-open
+            # decision can be traced by its request_id.
+            return self._skipped(
+                card_id,
+                network_request_id,
+                Unavailable("circuit_open", "circuit breaker open"),
+            )
         try:
             # cast: redis-py types script calls as "sync or async result".
             status, detail = cast(
@@ -190,17 +217,19 @@ class VelocityLimiter:
                 ),
             )
         except redis.RedisError as exc:
-            # Fail open (design-notes/velocity-limits.md). The log line
-            # carries the request_id from the logging context.
-            logger.warning(
-                "velocity check skipped: redis unavailable",
-                extra={
-                    "card_id": card_id,
-                    "network_request_id": network_request_id,
-                    "error": repr(exc),
-                },
+            # Fail open (design-notes/redis-failure-policy.md). Every
+            # RedisError counts against the breaker, including a
+            # ResponseError such as OOM under noeviction: Redis can't do its
+            # job either way. TimeoutError is a subclass of RedisError.
+            self.breaker.record_failure()
+            reason: UnavailableReason = (
+                "timeout" if isinstance(exc, redis.TimeoutError) else "error"
             )
-            return Unavailable(repr(exc))
+            return self._skipped(
+                card_id, network_request_id, Unavailable(reason, repr(exc))
+            )
+        # Any answer, over a limit or not, means Redis is healthy.
+        self.breaker.record_success()
         if status == 1:
             return Admitted(new=detail == 1)
         rule = "count" if detail == b"count" else "amount"
@@ -209,12 +238,25 @@ class VelocityLimiter:
     def release(self, card_id: UUID, network_request_id: str) -> None:
         """Give a reserved slot back. Best effort: never raises.
 
-        If it fails, the slot stays taken until it slides out of the window.
-        That can only make the card decline sooner, never approve too much.
+        If it fails, or the breaker is open so it isn't tried, the slot stays
+        taken until it slides out of the window. That can only make the card
+        decline sooner, never approve too much.
         """
+        if not self.breaker.allow():
+            logger.warning(
+                "velocity slot not released",
+                extra={
+                    "card_id": card_id,
+                    "network_request_id": network_request_id,
+                    "error": "circuit breaker open",
+                },
+            )
+            return
         try:
             self._release(keys=_keys(card_id), args=[network_request_id])
+            self.breaker.record_success()
         except redis.RedisError as exc:
+            self.breaker.record_failure()
             logger.warning(
                 "velocity slot not released",
                 extra={
@@ -224,14 +266,35 @@ class VelocityLimiter:
                 },
             )
 
+    def _skipped(
+        self, card_id: UUID, network_request_id: str, result: Unavailable
+    ) -> Unavailable:
+        # The log line carries the request_id from the logging context.
+        logger.warning(
+            "velocity check skipped: redis unavailable",
+            extra={
+                "card_id": card_id,
+                "network_request_id": network_request_id,
+                "reason": result.reason,
+                "error": result.error,
+            },
+        )
+        return result
+
 
 def make_client(url: str, timeout_seconds: float) -> redis.Redis:
     """A Redis client that gives up fast.
 
     redis-py retries a failed command 3 times with backoff by default, which
-    would turn a 100 ms timeout into seconds on every swipe during an
+    would turn a 50 ms timeout into seconds on every swipe during an
     outage. Retry(NoBackoff(), 0) means one try. The pool reconnects on the
     next call, so recovery after an outage needs nothing from us.
+
+    socket_connect_timeout bounds the TCP connect, socket_timeout each read
+    and write. One script call is one round trip, so that is the whole call,
+    with two exceptions: the first EVALSHA after a Redis restart gets
+    NOSCRIPT and is sent again as EVAL (up to two timeouts), and resolving
+    the host name isn't bounded by either (use an IP or a local resolver).
     """
     return redis.Redis.from_url(
         url,
@@ -265,5 +328,11 @@ def get_velocity_limiter() -> VelocityLimiter | None:
                 _limiter = VelocityLimiter(
                     make_client(settings.redis_url, settings.redis_timeout_seconds),
                     VelocityLimits.from_settings(settings),
+                    CircuitBreaker(
+                        "redis",
+                        failure_threshold=settings.velocity_breaker_failure_threshold,
+                        window_seconds=settings.velocity_breaker_window_seconds,
+                        reset_seconds=settings.velocity_breaker_reset_seconds,
+                    ),
                 )
     return _limiter
