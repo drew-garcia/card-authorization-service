@@ -116,6 +116,11 @@ Needs only Docker. From a fresh clone:
 ```bash
 docker compose run --rm --build simulate   # build, start everything, simulate 10 s, check; exit 0 = pass
 docker compose up -d --wait                # or just start the stack and leave it running
+
+# A longer, harder run (as in design-notes/bugs.md): 10 minutes at 25 swipes/s.
+# About 20 cards per swipe/s keeps cards from running dry, so approvals,
+# captures and the ledger stay exercised for the whole run.
+SIM_SECONDS=600 SIM_RATE=25 SIM_CARDS=500 docker compose run --rm --build simulate
 ```
 
 | Service | Host port | What it is |
@@ -134,7 +139,8 @@ simulates, checks, waits until the delivery workers have sent the receiver every
 event (signed, once each), expires the pending holds and checks again. The run log
 and reports land in `simulator-runs/compose/`. Your dev database (`authz`) and the
 tests' (`authz_test`) are never touched. Ports, worker counts and the run length are
-set in `.env` (see `.env.example`); none is needed. Design and edge cases:
+set in `.env` (see `.env.example`); none is needed. Published ports listen on
+`127.0.0.1` only (`BIND_ADDRESS` changes that). Design and edge cases:
 `design-notes/compose-stack.md`.
 
 Workers have no HTTP port, so they touch a heartbeat file while all their threads
@@ -393,9 +399,10 @@ What it checks, from responses alone (exit code 1 on any violation):
   released cents, counting each network ID once. A card with a request that never got
   an answer is skipped: whether the server applied it is unknown.
 
-If most swipes time out it prints `OVERLOADED`: past its capacity the server keeps
-working on requests the client has already given up on, the retries multiply the
-load, and it doesn't recover until the traffic stops. Exit code 2 means the run
+If fewer than half the swipe attempts are answered within the timeout it prints
+`OVERLOADED` and exits 1: past its capacity the server keeps working on requests
+the client has already given up on, the retries multiply the load, and almost
+nothing can be checked (design-notes/bugs.md, bugs 2 and 4). Exit code 2 means the run
 couldn't start (bad flags, or the API isn't up). `--seed` repeats a run's plan:
 which cards, amounts, bursts, duplicates and settlements, though not its timing.
 `uv run simulator --help` lists every flag.
@@ -421,6 +428,7 @@ uv run authz-check-invariants --log simulator-runs/<run>.jsonl --migrations-base
 docker compose exec postgres createdb -U authz authz_sim
 DATABASE_URL=postgresql+psycopg://authz:authz@localhost:5433/authz_sim \
   scripts/simulate_and_check.sh --seconds 60 --reset --migrations-base origin/main
+# --rate N (swipes/s, default 50) and --cards N (default 100) go to the simulator.
 ```
 
 | Rule | What is checked |
