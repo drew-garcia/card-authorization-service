@@ -157,6 +157,10 @@ one):
 
 `authz.services.signing.verify()` is a reference receiver check.
 
+Each delivery also sends `X-Request-ID`: the ID of the API request that caused the
+event (see [Logs](#logs)). It is not signed, it isn't part of the body, and events
+written before it existed don't have one. Quote it to find the request in our logs.
+
 ### Retries, dead deliveries and replay
 
 - **Fan-out.** The worker copies each new event into `webhook_deliveries`, one row
@@ -187,6 +191,58 @@ one):
   `max_in_flight` slots; an endpoint with every slot busy is skipped, not waited for.
 - **Shutdown.** On SIGTERM or Ctrl-C every thread finishes the batch in hand,
   commits, then the process exits.
+
+## Logs
+
+The API and the workers write one JSON object per line to stderr, so `jq` or a log
+store can filter on fields. Every line has `ts` (UTC), `level`, `logger`, `msg`,
+`request_id` and `thread`, plus fields for what happened:
+
+```json
+{"ts": "2026-12-05T00:36:39.903+00:00", "level": "INFO", "logger": "authz.api.authorizations",
+ "msg": "authorization decided", "request_id": "trace-demo-1", "thread": "AnyIO worker thread",
+ "network_request_id": "demo-1", "authorization_id": "ed9b2cac-...", "card_id": "d877399d-...",
+ "amount_cents": 1250, "decision": "approved", "decline_reason": null}
+```
+
+**Request IDs.** Each API request gets one: the caller's `X-Request-ID` header if it
+is 1-128 characters of `A-Z a-z 0-9 . _ : -`, otherwise a fresh random one (an
+unsafe value is replaced, never logged). It is echoed in the response's
+`X-Request-ID` header and is on every line logged while handling the request. Each
+outbox event stores it (`outbox_events.request_id`), and the delivery worker sets
+it again while it sends that event. So one ID covers the request, the decision
+and every delivery attempt, retries and replays included:
+
+```bash
+curl -s localhost:8080/authorizations -H 'X-Request-ID: trace-demo-1' \
+  -H 'content-type: application/json' -d '{...}'
+docker compose logs --no-log-prefix api delivery | jq -c 'select(.request_id == "trace-demo-1")'
+# authorization decided -> request completed -> webhook delivered (one per endpoint and attempt)
+```
+
+| Line | Where | Key fields |
+| --- | --- | --- |
+| `request completed` / `request failed` (with `exc`) | every request | `method`, `path`, `status`, `duration_ms` |
+| `authorization decided` | `POST /authorizations` | `authorization_id`, `network_request_id`, `decision`, `decline_reason` |
+| `idempotency conflict` (WARNING) | 409 on a reused network ID | `network_request_id` |
+| `capture recorded` / `reversal recorded`, `... rejected` (WARNING) | captures, reversals | `authorization_id`, `released_cents`, `hold_status` / `status`, `reason` |
+| `webhook delivered` / `webhook delivery failed` (WARNING) | delivery worker, per attempt | `event_id`, `event_type`, `authorization_id`, `endpoint_id`, `attempt`, `status_code` |
+| `expired N holds` | hold expiry worker, per batch | `expired`; `request_id` is `expiry-<hex>`, also stored on those events |
+
+Things to know:
+
+- A network retry (same `network_request_id`) is a new request with its own ID. Its
+  `authorization decided` line has the original `authorization_id`, and the event keeps
+  the first request's ID, since a retry writes no event. Follow retries by
+  `authorization_id` or `network_request_id`.
+- Health checks (`/healthz`, `/readyz`) log at DEBUG unless they fail.
+- Lines outside a request (startup, shutdown, batch errors) have `request_id: null`.
+- An unhandled error logs `request failed` with the traceback and the ID, but its
+  500 response may lack the header: Starlette sends it from outside the middleware.
+- `LOG_LEVEL` (default `INFO`) sets the level. The API's uvicorn writes JSON from the
+  first line via `--log-config src/authz/uvicorn_log_config.json`; under
+  `uv run fastapi dev` its own startup lines stay plain text until the app loads.
+- Secrets aren't logged: endpoints appear by id, never by URL or secret.
 
 ## Network simulator
 
