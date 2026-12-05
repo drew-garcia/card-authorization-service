@@ -23,6 +23,9 @@ x-app: &app
     # stack's own database; the simulation empties it, so it must not be
     # the dev database (authz) or the tests' (authz_test).
     DATABASE_URL: postgresql+psycopg://authz:${POSTGRES_PASSWORD:-authz}@postgres:5432/authz_stack
+    # Velocity limits (src/authz/services/velocity.py). Database 0 is the
+    # stack's; the tests use 15 on the host's Redis.
+    REDIS_URL: redis://redis:6379/0
   # A tiny init process as PID 1: forwards signals and reaps zombie processes.
   init: true
   restart: unless-stopped
@@ -50,6 +53,35 @@ services:
       - ./docker/initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U authz -d authz"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  # Usage limits (velocity): a sliding window per card, in sorted sets.
+  # design-notes/velocity-limits.md.
+  redis:
+    image: redis:7.4-alpine
+    command:
+      - redis-server
+      # Append-only file, fsynced every second: a restart keeps the windows,
+      # instead of quietly giving every card a fresh 5 swipes and $500.
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      # Never evict: an evicted key would silently reset a card's limit.
+      # When memory is full, writes fail instead and the API fails open
+      # (logged). Every key expires after 24 h, so memory stays bounded.
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      # Host port 6380, so it doesn't clash with a Redis already on 6379.
+      - "${BIND_ADDRESS:-127.0.0.1}:${REDIS_PORT:-6380}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -117,6 +149,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
 
   delivery:
     <<: *app
@@ -231,3 +265,4 @@ services:
 
 volumes:
   pgdata:
+  redisdata:

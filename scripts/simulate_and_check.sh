@@ -4,6 +4,7 @@
 # acceptance run is 60.
 #
 #   DATABASE_URL=postgresql+psycopg://authz:authz@localhost:5433/authz_sim \
+#   REDIS_URL=redis://localhost:6380/1 \
 #     scripts/simulate_and_check.sh --seconds 60 --reset --migrations-base origin/main
 #
 # Use a throwaway database: the checker's strict mode expects every row to
@@ -43,7 +44,7 @@ receiver_url=""
 repo=""
 
 usage() {
-    sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
     echo "flags: --seconds N  --seed N  --rate N  --cards N  --reset  --out DIR  --port N"
     echo "       --migrations-base REF"
     echo "       --api-url URL  --receiver-url URL  --repo DIR"
@@ -71,6 +72,8 @@ if [[ -z "${DATABASE_URL:-}" ]]; then
     echo "DATABASE_URL must be set (point it at a throwaway database)" >&2
     exit 2
 fi
+# REDIS_URL (velocity limits) comes from the environment or .env, like
+# DATABASE_URL; the API refuses to start without it.
 
 cd "$(dirname "$0")/.."
 mkdir -p "$out"
@@ -92,6 +95,20 @@ from authz.db import get_engine
 tables = ", ".join(t.name for t in SQLModel.metadata.sorted_tables)
 with get_engine().begin() as conn:
     conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+EOF
+    # The velocity windows too, so a rerun's cards start with clean limits.
+    # Only REDIS_URL's own database (the stack's, or a throwaway one).
+    echo "== emptying the velocity windows in Redis"
+    uv run python - <<'EOF'
+import redis
+
+from authz.settings import get_settings
+
+url = get_settings().redis_url
+if url is None:
+    print("REDIS_URL not set; nothing to empty")
+else:
+    redis.Redis.from_url(url).flushdb()
 EOF
 fi
 
