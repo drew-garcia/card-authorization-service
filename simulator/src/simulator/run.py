@@ -43,7 +43,8 @@ class Report:
 
     @property
     def ok(self) -> bool:
-        return not self.summary["violations"]
+        """No violations, and not so overloaded that little could be checked."""
+        return not self.summary["violations"] and not self.summary["overloaded"]
 
 
 def default_out_path(run_id: str) -> Path:

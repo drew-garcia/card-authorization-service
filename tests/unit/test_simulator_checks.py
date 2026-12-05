@@ -8,6 +8,7 @@ from simulator.checks import CONFLICT_MARKER, Tracker, summarize
 from simulator.client import Outcome
 from simulator.plan import CardPlan
 from simulator.recorder import Recorder
+from simulator.run import Report
 
 APPROVED: dict[str, Any] = {
     "authorization_id": "a1",
@@ -174,3 +175,50 @@ def test_summary_counts_and_percentiles(tmp_path: Path) -> None:
     # Only answered attempts count towards latency.
     assert s["latency_ms"]["swipe"] == {"p50": 20.0, "p99": 20.0}
     json.dumps(s)  # it goes into the JSONL file, so it must serialise
+
+
+def _summary_with_answered(tmp_path: Path, answered: int, timed_out: int) -> Any:
+    """A summary of one swipe tried answered + timed_out times."""
+    t = _tracker(10_000)
+    with Recorder(tmp_path / "log.jsonl") as r:
+        for i in range(answered + timed_out):
+            r.attempt(
+                kind="swipe",
+                network_id="req-1",
+                attempt=i + 1,
+                method="POST",
+                path="/authorizations",
+                request={},
+                status=200 if i >= timed_out else None,
+                response=None,
+                error=None if i >= timed_out else "timeout",
+                latency_ms=1000.0,
+                queued_ms=0,
+            )
+        return summarize(
+            r.attempts,
+            t,
+            target_rate=50,
+            swipes_sent=1,
+            swipe_seconds=1.0,
+            max_lag_ms=0,
+            cards_checked=0,
+            abandoned=0,
+            interrupted=False,
+        )
+
+
+def test_half_the_swipes_answered_is_not_overloaded(tmp_path: Path) -> None:
+    s = _summary_with_answered(tmp_path, answered=1, timed_out=1)
+    assert s["overloaded"] is False
+    assert Report(path=tmp_path, summary=s).ok
+
+
+def test_an_overloaded_run_fails_even_without_violations(tmp_path: Path) -> None:
+    """Under half the swipe attempts answered: retries multiplied the load, and
+    almost nothing could be checked, so the run can't count as a pass (the
+    25 swipes/s bug bash run checked 0 of 500 cards and still exited 0)."""
+    s = _summary_with_answered(tmp_path, answered=1, timed_out=2)
+    assert s["overloaded"] is True
+    assert s["violations"] == []
+    assert not Report(path=tmp_path, summary=s).ok
