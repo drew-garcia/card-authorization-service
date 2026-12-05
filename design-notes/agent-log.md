@@ -71,3 +71,15 @@ Added JSON logging with a request ID on every line. The API takes it from `X-Req
 ## 2026-12-05: Release v0.2 docs (PR #25)
 
 Added a Quick start (four ways in, a re-runnable first swipe, stopping the stack) and an Architecture section with two Mermaid diagrams (components; one swipe from request to webhook and settlement) to the README, plus a fix for an old `pgdata` volume missing `authz_test`. Checked by running the snippet, the native path, `docker compose run simulate` and 554 tests. Not sure about: the diagrams were syntax-checked by hand, not rendered locally, and the v0.2 tag goes on this PR's merge commit rather than #17's.
+
+## 2026-12-05: Bug bash, 10-minute simulations at rising rates
+
+Ran 10-minute Compose-stack simulations at 25, 35 and 50 swipes/s (20 cards per swipe/s; new `SIM_RATE`/`SIM_CARDS` and `--rate`/`--cards`) and fixed six bugs, all written up in `design-notes/bugs.md`:
+1. A burst wedged API workers. A session holding a connection waited for a threadpool thread to build its response, causing 1,128 pool-timeout 500s at 25/s; fixed by `SessionClosingRoute`.
+2. An overloaded run exited 0.
+3. Postgres, the API and the receiver were published on 0.0.0.0, and Postgres had 54 failed internet logins.
+4. Repeats took their card's row lock, feeding retry storms (owner-core, needs your review).
+5. The checker's outbox query timed out on a 10-minute run.
+6. The simulator's own httpx pool was the bottleneck at 50/s.
+
+Also: 500s now carry `X-Request-ID`, and native runs log JSON. 25/s now passes (80% answered, storms die out in seconds); 50/s exceeds this shared 4-vCPU box. Not sure about: the `authorize()` fast path (bug 4) is core code you should review; no server-side load shedding was added; and whether anyone logged in to the exposed Postgres can't be told from its logs.
