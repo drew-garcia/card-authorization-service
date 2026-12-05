@@ -67,3 +67,7 @@ Built the whole stack in Docker Compose (multi-stage Dockerfile, API with 4 work
 ## 2026-12-05: Structured logging (PR #24)
 
 Added JSON logging with a request ID on every line. The API takes it from `X-Request-ID` or makes one, the outbox stores it in a new `outbox_events.request_id` column, and webhook deliveries send it as a header and log each attempt. One ID now follows a swipe from request to delivery, and a 50-swipe concurrency test across real processes checks this. Not sure about: a 500 response may lack the `X-Request-ID` header, and only per-attempt delivery logging was added (no sampling), which adds one line per webhook.
+
+## 2026-12-05: Release v0.2 docs (PR #25)
+
+Added a Quick start (four ways in, a re-runnable first swipe, stopping the stack) and an Architecture section with two Mermaid diagrams (components; one swipe from request to webhook and settlement) to the README, plus a fix for an old `pgdata` volume missing `authz_test`. Checked by running the snippet, the native path, `docker compose run simulate` and 554 tests. Not sure about: the diagrams were syntax-checked by hand, not rendered locally, and the v0.2 tag goes on this PR's merge commit rather than #17's.
