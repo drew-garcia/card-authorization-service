@@ -36,15 +36,18 @@ def authorize(session: Session, request: AuthorizationRequest) -> AuthorizationR
     gap in Python, and no retries. design-notes/race-fixes.md compares this
     with SELECT ... FOR UPDATE and SERIALIZABLE.
 
-    Idempotent on network_request_id (hard rule 4). The record is written with
-    INSERT ... ON CONFLICT DO NOTHING against a unique constraint. If another
-    transaction holds the same id, Postgres makes this INSERT wait until that
-    one commits, then inserts nothing. Nothing back means this is a repeat: we
-    roll back, which undoes the debit above, and answer from the stored row.
-    The same body hash gets the original response; a different one raises
-    IdempotencyConflict (409). A repeat does take the card's row lock and
-    debit briefly before rolling back; that was the trade-off chosen over
-    claiming the id first, which would need a nullable decision column.
+    Idempotent on network_request_id (hard rule 4). A repeat whose original
+    has already committed is found by a first lookup and answered from the
+    stored row, without touching the card. For one whose original is still in
+    flight, the record is written with INSERT ... ON CONFLICT DO NOTHING
+    against a unique constraint. If another transaction holds the same id,
+    Postgres makes this INSERT wait until that one commits, then inserts
+    nothing. Nothing back means this is a repeat: we roll back, which undoes
+    the debit above, and answer from the stored row. Either way the same body
+    hash gets the original response; a different one raises
+    IdempotencyConflict (409). Only that in-flight case takes the card's row
+    lock and debits briefly before rolling back; that was the trade-off chosen
+    over claiming the id first, which would need a nullable decision column.
 
     Every decision also appends an authorization.approved or
     authorization.declined event to the outbox, in the same transaction.
@@ -55,6 +58,19 @@ def authorize(session: Session, request: AuthorizationRequest) -> AuthorizationR
     makes a second one.
     """
     hash_hex = request_hash(request)
+
+    # Fast path for a repeat whose original has already committed (most of
+    # them: a network retries after its timeout, by when the original is
+    # usually done). It is answered from the stored row without touching the
+    # card. Before this, every repeat took the card's row lock and debited it
+    # below, only to roll back at the INSERT; under load most authorize calls
+    # were repeats, queued on hot cards' locks behind live swipes
+    # (design-notes/bugs.md, bug 4). A plain read is enough here: a row that
+    # exists never changes, and if it doesn't exist yet the unique key below
+    # still settles the race with an original that is still in flight.
+    original = _find(session, request.network_request_id)
+    if original is not None:
+        return _replay(session, original, hash_hex)
 
     # update() rather than text(): the column names are checked by pyright and
     # follow the model. col() tells pyright these are SQL columns, not ints.
@@ -100,19 +116,15 @@ def authorize(session: Session, request: AuthorizationRequest) -> AuthorizationR
     ).scalar_one_or_none()
 
     if authorization_id is None:
-        # A repeat. Roll back first so the debit above never commits, then
-        # read the original. It is visible: ON CONFLICT only resolves once the
-        # other transaction has committed, and under READ COMMITTED each new
-        # statement sees everything committed before it starts.
+        # A repeat whose original committed while we ran. Roll back first so
+        # the debit above never commits, then read the original. It is
+        # visible: ON CONFLICT only resolves once the other transaction has
+        # committed, and under READ COMMITTED each new statement sees
+        # everything committed before it starts.
         session.rollback()
-        original = session.exec(
-            select(AuthorizationRow).where(
-                AuthorizationRow.network_request_id == request.network_request_id
-            )
-        ).one()
-        if original.request_hash != hash_hex:
-            raise IdempotencyConflict(request.network_request_id)
-        return _to_response(original)
+        original = _find(session, request.network_request_id)
+        assert original is not None  # it just conflicted with us
+        return _replay(session, original, hash_hex)
 
     if decision == "approved":
         session.add(
@@ -158,6 +170,33 @@ def authorize(session: Session, request: AuthorizationRequest) -> AuthorizationR
         decision=decision,
         decline_reason=decline_reason,
     )
+
+
+def _find(session: Session, network_request_id: str) -> AuthorizationRow | None:
+    return session.exec(
+        select(AuthorizationRow).where(
+            AuthorizationRow.network_request_id == network_request_id
+        )
+    ).first()
+
+
+def _replay(
+    session: Session, original: AuthorizationRow, hash_hex: str
+) -> AuthorizationResponse:
+    """Answer a repeated network_request_id from the stored authorization.
+
+    Same body: the original response. Different body: IdempotencyConflict.
+    The response is built before rolling back, because a rollback expires
+    loaded rows and reading one again would run another SELECT. Rolling back
+    ends the read's transaction (nothing was written), so the connection goes
+    back to the pool now rather than when the request's session is closed.
+    """
+    stored_hash = original.request_hash
+    response = _to_response(original)
+    session.rollback()
+    if stored_hash != hash_hex:
+        raise IdempotencyConflict(response.network_request_id)
+    return response
 
 
 def _to_response(row: AuthorizationRow) -> AuthorizationResponse:
