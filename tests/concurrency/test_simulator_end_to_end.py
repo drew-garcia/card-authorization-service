@@ -20,8 +20,8 @@ from typing import Any
 
 from simulator.config import Config
 from simulator.run import Report, run
-from sqlalchemy import Engine
-from sqlmodel import Session
+from sqlalchemy import Engine, text
+from sqlmodel import Session, SQLModel
 
 from authz.checker.cli import run_checks
 from authz.invariants import check_invariants
@@ -55,6 +55,13 @@ def _run(base_url: str, tmp_path: Path, **overrides: Any) -> Report:
     )
     # handle_signals=False: leave pytest's own Ctrl-C handling alone.
     return asyncio.run(run(config, handle_signals=False))
+
+
+def _empty_tables(engine: Engine) -> None:
+    """What the clean_tables fixture does before each test, mid-test."""
+    tables = ", ".join(t.name for t in SQLModel.metadata.sorted_tables)
+    with engine.begin() as conn:
+        conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
 
 
 def _assert_database_consistent(
@@ -106,8 +113,30 @@ def test_timeouts_and_same_id_retries_never_double_charge(
     engine: Engine,
 ) -> None:
     """A client timeout shorter than many responses: the server often commits
-    after the client gave up, then gets the same request again."""
-    report = _run(live_server, tmp_path, timeout=0.03, max_attempts=6, rate=20.0)
+    after the client gave up, then gets the same request again.
+
+    How many responses are slower than the timeout depends on the machine. At
+    30 ms a busy dev box gets 36-180 timeouts per run (p99 right at 30 ms),
+    but a CI runner once answered a whole run faster, and the run exercised
+    nothing (PR #29). So a run without timeouts is thrown away and repeated
+    on empty tables with half the timeout, up to 3 times. The assertions
+    below are unchanged.
+    """
+
+    def attempt(n: int, timeout: float) -> Report:
+        out = tmp_path / f"attempt-{n}"
+        out.mkdir()
+        return _run(live_server, out, timeout=timeout, max_attempts=6, rate=20.0)
+
+    timeout = 0.03
+    report = attempt(0, timeout)
+    for n in (1, 2):
+        if report.summary["timeouts"] > 0:
+            break
+        # The checker expects every row to come from the logged run.
+        _empty_tables(engine)
+        timeout /= 2
+        report = attempt(n, timeout)
     s = report.summary
 
     assert s["timeouts"] > 0 and s["retries"] > 0, s
