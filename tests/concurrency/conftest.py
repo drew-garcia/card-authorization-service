@@ -30,6 +30,11 @@ def _clean_tables_before_each_test(clean_tables: None) -> None:
     starts with empty tables."""
 
 
+@pytest.fixture(autouse=True)
+def _flush_redis_before_each_test(flush_redis: None) -> None:
+    """The same for the velocity windows in Redis."""
+
+
 @pytest.fixture(scope="session")
 def customer_secret() -> str:
     """The secret the fake customer verifies signatures with."""
@@ -57,13 +62,25 @@ def live_server_log(live_server_and_log: tuple[str, Path]) -> Path:
 
 @pytest.fixture(scope="module")
 def live_server_and_log(
-    engine: Engine, test_database_url: str, tmp_path_factory: pytest.TempPathFactory
+    engine: Engine,
+    test_database_url: str,
+    tmp_path_factory: pytest.TempPathFactory,
+    server_env_unreachable_limits: dict[str, str],
 ) -> Iterator[tuple[str, Path]]:
     """Run the app under `uvicorn --workers 4`; yield its base URL and log file.
 
-    See run_server for how the server is started and stopped.
+    See run_server for how the server is started and stopped. Its velocity
+    limits are out of reach (server_env_unreachable_limits), so the balance
+    races keep asserting what they always did while every swipe still goes
+    through Redis; tests/concurrency/test_velocity_race.py starts its own
+    server with the real limits.
     """
-    with run_server(test_database_url, tmp_path_factory, workers=WORKERS) as server:
+    with run_server(
+        test_database_url,
+        tmp_path_factory,
+        workers=WORKERS,
+        base_env=server_env_unreachable_limits,
+    ) as server:
         yield server
 
 
@@ -73,7 +90,10 @@ StartServer = Callable[..., AbstractContextManager[tuple[str, Path]]]
 
 @pytest.fixture(scope="module")
 def start_server(
-    engine: Engine, test_database_url: str, tmp_path_factory: pytest.TempPathFactory
+    engine: Engine,
+    test_database_url: str,
+    tmp_path_factory: pytest.TempPathFactory,
+    server_env_unreachable_limits: dict[str, str],
 ) -> StartServer:
     """run_server with the test database filled in, for a module's own server.
 
@@ -81,7 +101,12 @@ def start_server(
     `with start_server(workers=1, env={...}) as (base_url, log_path):`.
     Depending on `engine` makes sure authz_test is migrated first.
     """
-    return functools.partial(run_server, test_database_url, tmp_path_factory)
+    return functools.partial(
+        run_server,
+        test_database_url,
+        tmp_path_factory,
+        base_env=server_env_unreachable_limits,
+    )
 
 
 @contextmanager
@@ -91,6 +116,7 @@ def run_server(
     *,
     workers: int,
     env: dict[str, str] | None = None,
+    base_env: dict[str, str] | None = None,
 ) -> Iterator[tuple[str, Path]]:
     """Run the app under `uvicorn --workers N`; yield its base URL and log file.
 
@@ -129,7 +155,14 @@ def run_server(
             "src/authz/uvicorn_log_config.json",
         ],
         # env: extra settings for this server, such as a smaller DB_POOL_SIZE.
-        env={**os.environ, "DATABASE_URL": database_url, **(env or {})},
+        # base_env: the fixture's defaults (Redis, velocity limits); env, a
+        # test's own, wins over it.
+        env={
+            **os.environ,
+            "DATABASE_URL": database_url,
+            **(base_env or {}),
+            **(env or {}),
+        },
         stdout=log_file,
         stderr=subprocess.STDOUT,
         start_new_session=True,

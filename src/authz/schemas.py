@@ -59,7 +59,7 @@ class Card(BaseModel):
 # Literal types give a closed set of values: pyright flags typos, and /docs
 # lists the allowed strings in the response schema.
 Decision = Literal["approved", "declined"]
-DeclineReason = Literal["insufficient_funds", "card_not_found"]
+DeclineReason = Literal["insufficient_funds", "card_not_found", "velocity_exceeded"]
 
 
 class AuthorizationResponse(BaseModel):

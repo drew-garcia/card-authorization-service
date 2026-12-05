@@ -8,15 +8,18 @@ Nothing here is autouse: a fixture in this root conftest only runs when a test
 integration/ and concurrency/ conftests opt in to clean_tables for their tests.
 """
 
+import dataclasses
 import io
 import json
 import logging
+import os
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+import redis
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import Engine, insert, make_url, text
@@ -32,6 +35,7 @@ from authz.schemas import (
 )
 from authz.services.authorizations import authorize
 from authz.services.cards import create_card
+from authz.services.velocity import VelocityLimiter, VelocityLimits, make_client
 from authz.services.webhooks import create_endpoint
 from authz.settings import get_settings
 
@@ -47,6 +51,121 @@ SeedEvents = Callable[[int, int], list[UUID]]
 JsonLogs = Callable[[], list[dict[str, Any]]]
 # Registers a webhook endpoint: (url, max_in_flight) -> it, secret included.
 MakeEndpoint = Callable[..., WebhookEndpointCreated]
+
+
+# A Redis database of the tests' own (15), so FLUSHDB before each test never
+# touches the dev stack's (0). TEST_REDIS_URL overrides it (CI does).
+TEST_REDIS_URL = os.environ.get("TEST_REDIS_URL", "redis://localhost:6380/15")
+# REDIS_URL is a required setting; a .env written before Redis existed
+# doesn't have it, so the tests (and the servers and workers they start,
+# which inherit this environment) fall back to the test database. Set before
+# anything calls get_settings(). An explicit REDIS_URL still wins.
+os.environ.setdefault("REDIS_URL", TEST_REDIS_URL)
+
+# The production defaults (settings.py), written out so a developer's .env
+# can't change what the velocity tests check. test_settings.py checks they
+# match the settings' defaults.
+DEFAULT_LIMITS = VelocityLimits(
+    max_authorizations=5,
+    window_ms=10 * 60 * 1000,
+    daily_limit_cents=500_00,
+    daily_window_ms=24 * 60 * 60 * 1000,
+)
+DEFAULT_LIMITS_ENV = {
+    "VELOCITY_ENABLED": "true",
+    "VELOCITY_MAX_AUTHORIZATIONS": "5",
+    "VELOCITY_WINDOW_SECONDS": "600",
+    "VELOCITY_DAILY_LIMIT_CENTS": "50000",
+    "VELOCITY_DAILY_WINDOW_SECONDS": "86400",
+}
+
+# Velocity limits no test outside the velocity tests can reach, so the
+# existing balance races still assert what they always did, while every
+# authorization still runs through Redis.
+UNREACHABLE_LIMITS = VelocityLimits(
+    max_authorizations=1_000_000_000,
+    window_ms=600_000,
+    daily_limit_cents=2**63 - 1,  # BIGINT_MAX: above any amount_cents
+    daily_window_ms=86_400_000,
+)
+# The same, as environment variables for live servers (settings.py names).
+UNREACHABLE_LIMITS_ENV = {
+    **DEFAULT_LIMITS_ENV,
+    "VELOCITY_MAX_AUTHORIZATIONS": str(UNREACHABLE_LIMITS.max_authorizations),
+    "VELOCITY_DAILY_LIMIT_CENTS": str(UNREACHABLE_LIMITS.daily_limit_cents),
+}
+# Makes a limiter on the test Redis; keyword overrides of VelocityLimits.
+MakeLimiter = Callable[..., VelocityLimiter]
+
+
+@pytest.fixture(scope="session")
+def test_redis_url() -> str:
+    return TEST_REDIS_URL
+
+
+@pytest.fixture(scope="session")
+def redis_client(test_redis_url: str) -> Iterator[redis.Redis]:
+    """A client on the test Redis database. Fails loudly if Redis isn't up.
+
+    Loudly on purpose: the API fails open when Redis is down, so without this
+    check a missing Redis would let every velocity test but the race ones
+    pass for the wrong reason.
+    """
+    client = redis.Redis.from_url(test_redis_url)
+    try:
+        client.ping()
+    except redis.ConnectionError as exc:
+        pytest.fail(
+            f"Redis isn't reachable at {test_redis_url} "
+            f"(docker compose up -d redis): {exc}"
+        )
+    yield client
+    client.close()
+
+
+@pytest.fixture
+def flush_redis(redis_client: redis.Redis) -> None:
+    """Empty the test Redis database, so no test sees another's windows."""
+    redis_client.flushdb()
+
+
+@pytest.fixture
+def make_limiter(test_redis_url: str) -> Iterator[MakeLimiter]:
+    """Returns a function building a VelocityLimiter on the test Redis.
+
+    With no arguments: the production defaults (5 per 10 minutes, $500 per
+    day). Keyword arguments override single VelocityLimits fields.
+    """
+    clients: list[redis.Redis] = []
+
+    def _make(url: str = test_redis_url, **overrides: int) -> VelocityLimiter:
+        client = make_client(url, timeout_seconds=0.1)
+        clients.append(client)
+        # dataclasses.replace: a copy with some fields changed.
+        limits = dataclasses.replace(DEFAULT_LIMITS, **overrides)
+        return VelocityLimiter(client, limits)
+
+    yield _make
+    for client in clients:
+        client.close()
+
+
+@pytest.fixture
+def unreachable_limiter(make_limiter: MakeLimiter) -> VelocityLimiter:
+    """A limiter on the test Redis whose limits no ordinary test reaches."""
+    return make_limiter(**dataclasses.asdict(UNREACHABLE_LIMITS))
+
+
+@pytest.fixture(scope="session")
+def server_env_default_limits(test_redis_url: str) -> dict[str, str]:
+    """Environment for a live server with the production velocity limits."""
+    return {"REDIS_URL": test_redis_url, **DEFAULT_LIMITS_ENV}
+
+
+@pytest.fixture(scope="session")
+def server_env_unreachable_limits(test_redis_url: str) -> dict[str, str]:
+    """Environment for a live server whose velocity limits no test reaches."""
+    return {"REDIS_URL": test_redis_url, **UNREACHABLE_LIMITS_ENV}
 
 
 @pytest.fixture(scope="session")
@@ -141,7 +260,7 @@ def make_hold(engine: Engine) -> MakeHold:
             merchant_category_code="5814",
         )
         with Session(engine) as s:
-            response = authorize(s, request)
+            response = authorize(s, request, limiter=None)
         assert response.decision == "approved"
         with engine.begin() as conn:
             conn.execute(

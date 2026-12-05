@@ -53,6 +53,7 @@ def status(engine: Engine, authorization_id: str) -> str:
 def settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "database_url": "unused",
+        "redis_url": "unused",
         "hold_expiry_seconds": WINDOW_SECONDS,
         "hold_expiry_interval_seconds": 0.01,
         "hold_expiry_batch_size": 100,
