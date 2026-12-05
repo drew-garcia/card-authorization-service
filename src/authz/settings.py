@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -65,6 +66,11 @@ class Settings(BaseSettings):
     # all their threads are alive, for a container health check (see
     # workers/heartbeat.py). None, the default: no file is written.
     heartbeat_file: Path | None = None
+
+    # Log level for the API and the workers (see authz/logging.py). A
+    # Literal, so a typo like LOG_LEVEL=INFOO fails at startup instead of
+    # silently logging at the wrong level. Upper case, as logging expects.
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
 
 @lru_cache

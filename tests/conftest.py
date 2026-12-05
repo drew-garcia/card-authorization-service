@@ -8,8 +8,12 @@ Nothing here is autouse: a fixture in this root conftest only runs when a test
 integration/ and concurrency/ conftests opt in to clean_tables for their tests.
 """
 
+import io
+import json
+import logging
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -19,6 +23,7 @@ from sqlalchemy import Engine, insert, make_url, text
 from sqlmodel import Session, SQLModel, create_engine
 
 import authz.models  # noqa: F401  # registers the tables on SQLModel.metadata
+from authz.logging import configure_logging
 from authz.models import OutboxEventRow
 from authz.schemas import (
     AuthorizationRequest,
@@ -38,6 +43,8 @@ MakeHold = Callable[[str, int, int], str]
 OutboxCounts = Callable[[], dict[str, tuple[int, int]]]
 # Writes outbox events: (count, aggregates) -> their ids, oldest first.
 SeedEvents = Callable[[int, int], list[UUID]]
+# Every JSON log line written so far in the test, parsed.
+JsonLogs = Callable[[], list[dict[str, Any]]]
 # Registers a webhook endpoint: (url, max_in_flight) -> it, secret included.
 MakeEndpoint = Callable[..., WebhookEndpointCreated]
 
@@ -247,3 +254,30 @@ def make_endpoint(engine: Engine) -> MakeEndpoint:
             )
 
     return _make_endpoint
+
+
+@pytest.fixture
+def json_logs() -> Iterator[JsonLogs]:
+    """Route all logging through the real JSON setup, into memory, for one test.
+
+    Calls the same configure_logging() the API and workers use, but with a
+    StringIO as the stream, and returns a function that parses what has been
+    written so far. Afterwards the root logger's handlers, level and record
+    factory are put back, so pytest's own log capture works for later tests.
+    """
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    saved_factory = logging.getLogRecordFactory()
+    access = logging.getLogger("uvicorn.access")
+    saved_access_disabled = access.disabled
+    stream = io.StringIO()
+    configure_logging("DEBUG", stream=stream)
+
+    def _lines() -> list[dict[str, Any]]:
+        return [json.loads(line) for line in stream.getvalue().splitlines()]
+
+    yield _lines
+    root.handlers[:] = saved_handlers
+    root.setLevel(saved_level)
+    logging.setLogRecordFactory(saved_factory)
+    access.disabled = saved_access_disabled
