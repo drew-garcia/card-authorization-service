@@ -82,7 +82,18 @@ jobs:
         # A race can pass by luck once, so run every concurrency test 10 times.
         # --count comes from pytest-repeat; each test repeats 10 times in a row,
         # and the module-scoped live_server is reused across the repeats.
-        run: uv run pytest -rxX tests/concurrency --count 10
+        # --basetemp: a known place for the live servers' and workers' log
+        # files (JSON lines; every 500 is a "request failed" line with its
+        # traceback), uploaded below when the suite fails.
+        run: uv run pytest -rxX tests/concurrency --count 10 --basetemp="$RUNNER_TEMP/pytest"
+
+      - name: Upload server and worker logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: concurrency-logs
+          path: ${{ runner.temp }}/pytest/**/*.log
+          if-no-files-found: ignore
 
   # The network simulator against a real 4-worker server for 10 seconds, then
   # the invariant checker on every hard rule, before and after expiring the
