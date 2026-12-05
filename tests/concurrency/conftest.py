@@ -1,12 +1,14 @@
 """Fixtures for concurrency tests, which run real servers and workers as processes."""
 
+import functools
 import os
 import signal
 import socket
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 import httpx
@@ -59,10 +61,44 @@ def live_server_and_log(
 ) -> Iterator[tuple[str, Path]]:
     """Run the app under `uvicorn --workers 4`; yield its base URL and log file.
 
+    See run_server for how the server is started and stopped.
+    """
+    with run_server(test_database_url, tmp_path_factory, workers=WORKERS) as server:
+        yield server
+
+
+# start_server's type: call it with workers= (and env=) inside a `with`.
+StartServer = Callable[..., AbstractContextManager[tuple[str, Path]]]
+
+
+@pytest.fixture(scope="module")
+def start_server(
+    engine: Engine, test_database_url: str, tmp_path_factory: pytest.TempPathFactory
+) -> StartServer:
+    """run_server with the test database filled in, for a module's own server.
+
+    functools.partial fixes the first arguments, so a test module writes
+    `with start_server(workers=1, env={...}) as (base_url, log_path):`.
+    Depending on `engine` makes sure authz_test is migrated first.
+    """
+    return functools.partial(run_server, test_database_url, tmp_path_factory)
+
+
+@contextmanager
+def run_server(
+    database_url: str,
+    tmp_path_factory: pytest.TempPathFactory,
+    *,
+    workers: int,
+    env: dict[str, str] | None = None,
+) -> Iterator[tuple[str, Path]]:
+    """Run the app under `uvicorn --workers N`; yield its base URL and log file.
+
     Each worker is a separate process with its own connection pool, like a real
     deployment, so requests really do run in parallel against Postgres.
-    Depending on `engine` makes sure authz_test is migrated before it starts.
-    DATABASE_URL in the environment takes priority over .env, so the workers
+    Callers depend on the `engine` fixture (start_server and
+    live_server_and_log do), which makes sure authz_test is migrated before
+    the server starts. DATABASE_URL in the environment takes priority over .env, so the workers
     use the test database.
 
     Server output goes to a file, not a pipe: uvicorn logs a line per request,
@@ -83,7 +119,7 @@ def live_server_and_log(
             "uvicorn",
             "authz.main:app",
             "--workers",
-            str(WORKERS),
+            str(workers),
             "--host",
             "127.0.0.1",
             "--port",
@@ -92,7 +128,8 @@ def live_server_and_log(
             "--log-config",
             "src/authz/uvicorn_log_config.json",
         ],
-        env={**os.environ, "DATABASE_URL": test_database_url},
+        # env: extra settings for this server, such as a smaller DB_POOL_SIZE.
+        env={**os.environ, "DATABASE_URL": database_url, **(env or {})},
         stdout=log_file,
         stderr=subprocess.STDOUT,
         start_new_session=True,

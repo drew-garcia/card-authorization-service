@@ -4,11 +4,13 @@ import logging
 
 from fastapi import APIRouter, HTTPException, status
 
-from authz.api.deps import SessionDep
+from authz.api.deps import SessionClosingRoute, SessionDep
 from authz.schemas import AuthorizationRequest, AuthorizationResponse
 from authz.services.authorizations import IdempotencyConflict, authorize
 
-router = APIRouter(prefix="/authorizations", tags=["authorizations"])
+router = APIRouter(
+    prefix="/authorizations", tags=["authorizations"], route_class=SessionClosingRoute
+)
 logger = logging.getLogger(__name__)
 
 CONFLICT_DETAIL = "network_request_id was already used with a different request body"

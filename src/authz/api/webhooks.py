@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, status
 
-from authz.api.deps import SessionDep
+from authz.api.deps import SessionClosingRoute, SessionDep
 from authz.schemas import (
     EventDeliveries,
     ReplayResponse,
@@ -15,7 +15,7 @@ from authz.schemas import (
 )
 from authz.services import webhooks
 
-router = APIRouter(tags=["webhooks"])
+router = APIRouter(tags=["webhooks"], route_class=SessionClosingRoute)
 
 EVENT_NOT_FOUND = "event not found"
 ENDPOINT_NOT_FOUND = "webhook endpoint not found"

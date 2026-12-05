@@ -4,11 +4,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, status
 
-from authz.api.deps import SessionDep
+from authz.api.deps import SessionClosingRoute, SessionDep
 from authz.schemas import Card, CardCreate
 from authz.services import cards
 
-router = APIRouter(prefix="/cards", tags=["cards"])
+router = APIRouter(prefix="/cards", tags=["cards"], route_class=SessionClosingRoute)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
