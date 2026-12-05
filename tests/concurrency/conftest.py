@@ -42,10 +42,22 @@ def _free_port() -> int:
 
 
 @pytest.fixture(scope="module")
-def live_server(
+def live_server(live_server_and_log: tuple[str, Path]) -> str:
+    """The live server's base URL (see live_server_and_log)."""
+    return live_server_and_log[0]
+
+
+@pytest.fixture(scope="module")
+def live_server_log(live_server_and_log: tuple[str, Path]) -> Path:
+    """The live server's output file: one JSON log line per line."""
+    return live_server_and_log[1]
+
+
+@pytest.fixture(scope="module")
+def live_server_and_log(
     engine: Engine, test_database_url: str, tmp_path_factory: pytest.TempPathFactory
-) -> Iterator[str]:
-    """Run the app under `uvicorn --workers 4` and yield its base URL.
+) -> Iterator[tuple[str, Path]]:
+    """Run the app under `uvicorn --workers 4`; yield its base URL and log file.
 
     Each worker is a separate process with its own connection pool, like a real
     deployment, so requests really do run in parallel against Postgres.
@@ -76,6 +88,9 @@ def live_server(
             "127.0.0.1",
             "--port",
             str(port),
+            # As in docker-compose.yml: uvicorn's own lines as JSON too.
+            "--log-config",
+            "src/authz/uvicorn_log_config.json",
         ],
         env={**os.environ, "DATABASE_URL": test_database_url},
         stdout=log_file,
@@ -84,7 +99,7 @@ def live_server(
     )
     try:
         _wait_until_ready(proc, base_url, log_path)
-        yield base_url
+        yield base_url, log_path
     finally:
         # SIGTERM: uvicorn shuts its workers down gracefully.
         proc.terminate()
