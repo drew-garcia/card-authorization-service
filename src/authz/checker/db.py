@@ -115,34 +115,45 @@ def _checks(strict: bool) -> list[SqlCheck]:
         SqlCheck(
             2,
             f"each change has {'exactly' if strict else 'at most'} one outbox event",
+            # Events are counted once per key (one pass over outbox_events),
+            # then joined to the rows. A correlated subquery per row instead
+            # (SELECT COUNT(*) ... WHERE payload->>'hold_id' = h.id::text)
+            # has no index to use, so it scanned every event for every row:
+            # with 7,605 expired holds it passed the statement timeout
+            # (design-notes/bugs.md, bug 5).
             f"""
-            WITH changes AS (
-                SELECT 'authorization' AS kind, a.id,
-                       (SELECT COUNT(*) FROM outbox_events o
-                        WHERE o.aggregate_id = a.id
-                          AND o.event_type IN {DECISION_EVENTS}) AS events
-                FROM authorizations a
+            WITH counts AS (
+                SELECT CASE WHEN event_type IN {DECISION_EVENTS} THEN 'authorization'
+                            WHEN event_type = 'authorization.captured' THEN 'capture'
+                            WHEN event_type = 'authorization.reversed' THEN 'reversal'
+                            WHEN event_type = 'authorization.expired' THEN 'expired hold'
+                       END AS kind,
+                       CASE WHEN event_type IN {DECISION_EVENTS} THEN aggregate_id::text
+                            WHEN event_type = 'authorization.captured'
+                                THEN payload->>'capture_id'
+                            WHEN event_type = 'authorization.reversed'
+                                THEN payload->>'reversal_id'
+                            WHEN event_type = 'authorization.expired'
+                                THEN payload->>'hold_id'
+                       END AS key,
+                       COUNT(*) AS events
+                FROM outbox_events
+                GROUP BY 1, 2
+            ),
+            changes AS (
+                SELECT 'authorization' AS kind, id FROM authorizations
                 UNION ALL
-                SELECT 'capture', c.id,
-                       (SELECT COUNT(*) FROM outbox_events o
-                        WHERE o.event_type = 'authorization.captured'
-                          AND o.payload->>'capture_id' = c.id::text)
-                FROM captures c
+                SELECT 'capture', id FROM captures
                 UNION ALL
-                SELECT 'reversal', r.id,
-                       (SELECT COUNT(*) FROM outbox_events o
-                        WHERE o.event_type = 'authorization.reversed'
-                          AND o.payload->>'reversal_id' = r.id::text)
-                FROM reversals r
+                SELECT 'reversal', id FROM reversals
                 UNION ALL
-                SELECT 'expired hold', h.id,
-                       (SELECT COUNT(*) FROM outbox_events o
-                        WHERE o.event_type = 'authorization.expired'
-                          AND o.payload->>'hold_id' = h.id::text)
-                FROM holds h WHERE h.status = 'expired'
+                SELECT 'expired hold', id FROM holds WHERE status = 'expired'
             )
-            SELECT format('%s %s has %s events', kind, id, events)
-            FROM changes WHERE events {exactly_or_at_most}
+            SELECT format('%s %s has %s events', ch.kind, ch.id,
+                          COALESCE(n.events, 0))
+            FROM changes ch
+            LEFT JOIN counts n ON n.kind = ch.kind AND n.key = ch.id::text
+            WHERE COALESCE(n.events, 0) {exactly_or_at_most}
             """,
         ),
         SqlCheck(
