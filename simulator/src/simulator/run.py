@@ -7,10 +7,12 @@ runs at a time between awaits, the shared Tracker and Recorder need no locks.
 """
 
 import asyncio
+import math
 import random
 import secrets
 import signal
 from collections.abc import Coroutine
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +21,7 @@ from typing import Any
 import httpx
 
 from simulator.checks import Tracker, summarize
-from simulator.client import Outcome, RetryPolicy, Sender
+from simulator.client import Outcome, Requester, RetryPolicy, Sender, ShardedClient
 from simulator.config import Config
 from simulator.plan import CardPlan, Duplicate, Planner, Settlement, Swipe
 from simulator.recorder import Kind, Recorder
@@ -28,6 +30,8 @@ from simulator.recorder import Kind, Recorder
 # generous timeout of their own instead of the network's 1 second.
 SETUP_TIMEOUT_SECONDS = 10.0
 SETUP_CONCURRENCY = 20
+# httpx clients the requests are spread over (see ShardedClient).
+CLIENT_SHARDS = 8
 # All final balance reads together must finish within this.
 FINAL_CHECK_SECONDS = 20.0
 
@@ -56,7 +60,7 @@ class Simulation:
     def __init__(
         self,
         config: Config,
-        client: httpx.AsyncClient,
+        client: Requester,
         recorder: Recorder,
         *,
         run_id: str,
@@ -432,15 +436,26 @@ async def run(config: Config, *, handle_signals: bool = True) -> Report:
     )
     path = config.out or default_out_path(run_id)
     # The client's own timeout is off: Sender bounds each attempt itself.
-    # The pool allows every in-flight request a connection, so no request
-    # spends its 1 second waiting for one.
+    # Each shard's pool allows every in-flight request a connection (the
+    # in-flight semaphore caps the total), so no request spends its 1 second
+    # waiting for one; only idle keep-alive connections are split between
+    # them. Sharding: see ShardedClient.
     limits = httpx.Limits(
         max_connections=config.max_in_flight + SETUP_CONCURRENCY,
-        max_keepalive_connections=config.max_in_flight,
+        max_keepalive_connections=math.ceil(config.max_in_flight / CLIENT_SHARDS),
     )
-    async with httpx.AsyncClient(
-        base_url=config.base_url, timeout=None, limits=limits
-    ) as client:
+    # AsyncExitStack closes every client it entered when the block ends.
+    async with AsyncExitStack() as stack:
+        client = ShardedClient(
+            [
+                await stack.enter_async_context(
+                    httpx.AsyncClient(
+                        base_url=config.base_url, timeout=None, limits=limits
+                    )
+                )
+                for _ in range(CLIENT_SHARDS)
+            ]
+        )
         with Recorder(path) as recorder:
             sim = Simulation(config, client, recorder, run_id=run_id, seed=seed)
             recorder.run_started(
