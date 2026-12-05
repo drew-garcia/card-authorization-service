@@ -47,7 +47,8 @@ USER app
 # Exec form (a JSON list): the process is started directly, without a shell
 # in between, so it receives SIGTERM from `docker stop`. docker-compose.yml
 # overrides this per service.
-CMD ["uvicorn", "authz.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "authz.main:app", "--host", "0.0.0.0", "--port", "8000", \
+     "--log-config", "src/authz/uvicorn_log_config.json"]
 
 
 FROM runtime AS tools

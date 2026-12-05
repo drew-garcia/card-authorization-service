@@ -92,6 +92,9 @@ services:
       - --port=8000
       - --workers=${API_WORKERS:-4}
       - --no-access-log
+      # JSON for uvicorn's own lines too (the supervisor's, before the app
+      # loads); the app's lifespan takes over from there (authz/logging.py).
+      - --log-config=src/authz/uvicorn_log_config.json
       # On SIGTERM, requests in flight get this long to finish.
       - --timeout-graceful-shutdown=20
     ports:
