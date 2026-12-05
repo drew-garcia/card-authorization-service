@@ -63,3 +63,7 @@ Added `uv run authz-check-invariants` (`src/authz/checker/`), which checks the 7
 ## 2026-12-04: Whole stack in Docker Compose (PR #23)
 
 Built the whole stack in Docker Compose (multi-stage Dockerfile, API with 4 workers, 2 delivery workers, hold expiry, fake receiver, simulate one-off on its own `authz_stack` DB), added `/healthz`/`/readyz`, worker heartbeats and an end-to-end delivery check, plus a `compose` CI job. The correctness core is untouched. `docker compose run --rm --build simulate` passed twice locally (all 7 rules before and after hold expiry, 966/966 events delivered once with no bad signatures), and 502 tests, ruff and pyright pass. Not sure about: plain Compose doesn't restart unhealthy containers; the fresh-clone run is only proven by CI, not locally; rule 6 is skipped locally unless `SIM_MIGRATIONS_BASE` is set.
+
+## 2026-12-05: Structured logging (PR #24)
+
+Added JSON logging with a request ID on every line. The API takes it from `X-Request-ID` or makes one, the outbox stores it in a new `outbox_events.request_id` column, and webhook deliveries send it as a header and log each attempt. One ID now follows a swipe from request to delivery, and a 50-swipe concurrency test across real processes checks this. Not sure about: a 500 response may lack the `X-Request-ID` header, and only per-attempt delivery logging was added (no sampling), which adds one line per webhook.
