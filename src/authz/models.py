@@ -54,6 +54,18 @@ class AuthorizationRow(SQLModel, table=True):
         UniqueConstraint(
             "network_request_id", name="uq_authorizations_network_request_id"
         ),
+        CheckConstraint(
+            "review_reason IN ('velocity_unchecked')",
+            name="ck_authorizations_review_reason",
+        ),
+        # The review queue: flagged authorizations, oldest first. Partial, so
+        # the index holds only the (rare) flagged rows however many
+        # authorizations pile up.
+        Index(
+            "ix_authorizations_review_created_at",
+            "created_at",
+            postgresql_where=text("review_reason IS NOT NULL"),
+        ),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)
@@ -68,6 +80,11 @@ class AuthorizationRow(SQLModel, table=True):
     amount_cents: int = Field(sa_type=BigInteger)
     decision: str = Field(sa_type=Text)
     decline_reason: str | None = Field(default=None, sa_type=Text)
+    # Set when an approval needs a human (fraud ops) to look at it. Today the
+    # only reason is velocity_unchecked: Redis was unreachable, so the swipe
+    # was approved on balance alone (design-notes/redis-failure-policy.md).
+    # NULL for everything else, including every decline.
+    review_reason: str | None = Field(default=None, sa_type=Text)
     # server_default: Postgres fills this in with now() on insert.
     # timezone=True gives TIMESTAMPTZ, which stores an absolute moment.
     created_at: datetime | None = Field(

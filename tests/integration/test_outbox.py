@@ -178,6 +178,9 @@ def test_approval_writes_approved_event(engine: Engine, make_card: MakeCard) -> 
         "merchant_category_code": "5814",
         "decision": "approved",
         "decline_reason": None,
+        # Added later (additive, schema_version stays 1); set only when Redis
+        # was down: design-notes/redis-failure-policy.md.
+        "review_reason": None,
     }
 
 

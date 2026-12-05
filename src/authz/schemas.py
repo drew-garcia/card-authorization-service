@@ -60,6 +60,8 @@ class Card(BaseModel):
 # lists the allowed strings in the response schema.
 Decision = Literal["approved", "declined"]
 DeclineReason = Literal["insufficient_funds", "card_not_found", "velocity_exceeded"]
+# Why an approval was flagged for review (authorizations.review_reason).
+ReviewReason = Literal["velocity_unchecked"]
 
 
 class AuthorizationResponse(BaseModel):
@@ -155,6 +157,10 @@ class AuthorizationDecided(BaseModel):
     merchant_category_code: str
     decision: Decision
     decline_reason: DeclineReason | None
+    # Added after schema_version 1 shipped, with a default, so it stays
+    # additive: older consumers ignore it. Set on approvals made while the
+    # velocity check couldn't run (Redis down), for fraud review.
+    review_reason: ReviewReason | None = None
 
 
 class AuthorizationCaptured(BaseModel):
