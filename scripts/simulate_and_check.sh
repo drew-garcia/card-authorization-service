@@ -32,6 +32,8 @@ set -euo pipefail
 
 seconds=10
 seed=20261204
+rate=""   # empty: the simulator's own default (Config.rate)
+cards=""  # empty: the simulator's own default (Config.cards)
 reset=0
 out="simulator-runs/check-$(date -u +%Y%m%dT%H%M%SZ)"
 port=8765
@@ -42,7 +44,8 @@ repo=""
 
 usage() {
     sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
-    echo "flags: --seconds N  --seed N  --reset  --out DIR  --port N  --migrations-base REF"
+    echo "flags: --seconds N  --seed N  --rate N  --cards N  --reset  --out DIR  --port N"
+    echo "       --migrations-base REF"
     echo "       --api-url URL  --receiver-url URL  --repo DIR"
 }
 
@@ -50,6 +53,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --seconds) seconds="$2"; shift 2 ;;
         --seed) seed="$2"; shift 2 ;;
+        --rate) rate="$2"; shift 2 ;;
+        --cards) cards="$2"; shift 2 ;;
         --reset) reset=1; shift ;;
         --out) out="$2"; shift 2 ;;
         --port) port="$2"; shift 2 ;;
@@ -124,8 +129,11 @@ else
     # setsid: the server and its workers get their own process group, so one
     # kill reaches all of them (killing only the parent can orphan workers that
     # still hold database connections).
+    # --log-config: uvicorn's own startup lines as JSON too, as in Docker
+    # Compose; without it they are plain text and break jq on the log.
     setsid uv run uvicorn authz.main:app --workers 4 --host 127.0.0.1 --port "$port" \
-        --no-access-log >"$out/uvicorn.log" 2>&1 &
+        --no-access-log --log-config src/authz/uvicorn_log_config.json \
+        >"$out/uvicorn.log" 2>&1 &
     server=$!
 
     stop_server() {
@@ -163,10 +171,14 @@ if [[ -n "$receiver_url" ]]; then
         --api-url "$base_url" --receiver-url "$receiver_url" || exit 2
 fi
 
-echo "== simulating for ${seconds}s (seed $seed)"
+# An array, so the optional flags are only passed when they were given.
+sim_args=(--base-url "$base_url" --seconds "$seconds" --seed "$seed" --out "$out/run.jsonl")
+if [[ -n "$rate" ]]; then sim_args+=(--rate "$rate"); fi
+if [[ -n "$cards" ]]; then sim_args+=(--cards "$cards"); fi
+
+echo "== simulating for ${seconds}s (seed $seed${rate:+, $rate swipes/s}${cards:+, $cards cards})"
 sim_status=0
-uv run simulator --base-url "$base_url" --seconds "$seconds" \
-    --seed "$seed" --out "$out/run.jsonl" || sim_status=$?
+uv run simulator "${sim_args[@]}" || sim_status=$?
 
 # Stop the server before checking, so no request is still in flight. (The
 # checker reads one snapshot and would be consistent anyway, but quiet is

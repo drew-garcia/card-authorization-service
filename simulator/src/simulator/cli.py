@@ -1,7 +1,8 @@
 """`uv run simulator`: command-line entry point.
 
-Exit codes: 0 when every check passed, 1 when a check found a violation,
-2 when the run couldn't start (bad flags, API down).
+Exit codes: 0 when every check passed, 1 when a check found a violation or
+the run was overloaded (under half the swipe attempts answered in time, so
+little could be checked), 2 when the run couldn't start (bad flags, API down).
 """
 
 import argparse
@@ -124,10 +125,11 @@ def print_report(report: Report) -> None:
     for w in s["warnings"][:20]:
         print(f"warning: {w}")
     answer_rate = s["swipe_answer_rate"]
-    if answer_rate is not None and answer_rate < 0.5:
+    if s["overloaded"]:
         print(
             f"OVERLOADED: only {answer_rate:.0%} of swipe attempts were answered "
-            f"within {s['timeout']}s, so the retries multiplied the load"
+            f"within {s['timeout']}s, so the retries multiplied the load and "
+            "little could be checked: the run fails"
         )
     if s["violations"]:
         print(f"VIOLATIONS ({len(s['violations'])}):")

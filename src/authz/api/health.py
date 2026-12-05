@@ -8,10 +8,10 @@ it is what the compose health check and anything routing traffic should use.
 
 from fastapi import APIRouter, Response, status
 
-from authz.api.deps import SessionDep
+from authz.api.deps import SessionClosingRoute, SessionDep
 from authz.services import health
 
-router = APIRouter(tags=["health"])
+router = APIRouter(tags=["health"], route_class=SessionClosingRoute)
 
 
 @router.get("/healthz")

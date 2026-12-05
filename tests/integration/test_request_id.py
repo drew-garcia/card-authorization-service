@@ -318,3 +318,20 @@ def test_an_unhandled_error_is_logged_with_its_traceback_and_id(
     assert failed["level"] == "ERROR"
     assert failed["status"] == 500
     assert "RuntimeError: database is on fire" in failed["exc"]
+
+
+def test_an_unhandled_error_still_echoes_the_id(broken_client: TestClient) -> None:
+    """The 500 for an unhandled error carries X-Request-ID, like every other answer.
+
+    Starlette's ServerErrorMiddleware, which sits outside ours, would send the
+    500 itself, without the header; a caller then can't find the failure in
+    our logs, which is when it needs the ID most.
+    """
+    response = broken_client.post(
+        "/authorizations",
+        json=auth_body("00000000-0000-0000-0000-000000000001"),
+        headers={"X-Request-ID": "fire-header"},
+    )
+    assert response.status_code == 500
+    assert response.headers["X-Request-ID"] == "fire-header"
+    assert response.text == "Internal Server Error"

@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
 
-from authz.api.deps import SessionDep
+from authz.api.deps import SessionClosingRoute, SessionDep
 from authz.schemas import (
     CaptureRequest,
     CaptureResponse,
@@ -15,7 +15,7 @@ from authz.schemas import (
 from authz.services import holds
 from authz.services.idempotency import IdempotencyConflict
 
-router = APIRouter(tags=["holds"])
+router = APIRouter(tags=["holds"], route_class=SessionClosingRoute)
 logger = logging.getLogger(__name__)
 
 NOT_FOUND_DETAIL = "authorization not found"

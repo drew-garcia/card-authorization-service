@@ -71,3 +71,7 @@ Added JSON logging with a request ID on every line. The API takes it from `X-Req
 ## 2026-12-05: Release v0.2 docs (PR #25)
 
 Added a Quick start (four ways in, a re-runnable first swipe, stopping the stack) and an Architecture section with two Mermaid diagrams (components; one swipe from request to webhook and settlement) to the README, plus a fix for an old `pgdata` volume missing `authz_test`. Checked by running the snippet, the native path, `docker compose run simulate` and 554 tests. Not sure about: the diagrams were syntax-checked by hand, not rendered locally, and the v0.2 tag goes on this PR's merge commit rather than #17's.
+
+## 2026-12-05: Bug bash, 10-minute simulations at rising rates (PR #26)
+
+Ran 10-minute stack simulations at 25, 35 and 50 swipes/s and fixed six bugs, all in `design-notes/bugs.md`: a burst freezing API workers (1,128 errors at 25/s), an overloaded run exiting 0, the stack published on the internet, retries taking the card lock (owner-core, needs review), the checker timing out, and the simulator's own HTTP client bottleneck. Now 25 and 35/s pass with money correct throughout; 50/s exceeds this shared 4-vCPU box. Not sure about: whether anyone logged in to the exposed Postgres, and no load shedding was added.

@@ -9,14 +9,48 @@ what keeps it from charging the card twice.
 """
 
 import asyncio
+import itertools
 import random
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
 from simulator.recorder import Kind, Recorder
+
+
+class Requester(Protocol):
+    """What Sender needs from an HTTP client: httpx.AsyncClient, or ShardedClient."""
+
+    async def request(
+        self, method: str, url: str, *, json: Any = None
+    ) -> httpx.Response: ...
+
+
+class ShardedClient:
+    """Spreads requests round-robin over several httpx.AsyncClients.
+
+    Why: httpcore's connection pool scans every connection for every queued
+    request each time a request starts or ends, so its cost grows with
+    (connections x queued requests). One client with 500 connections spent
+    29 s of a 40 s run at 50 swipes/s in that scan, the event loop fell
+    seconds behind, and attempts the server answered in milliseconds were
+    recorded as timeouts (design-notes/bugs.md, bug 6). Eight pools of a
+    eighth the size do the same work with about 1/64 of the scanning.
+    """
+
+    def __init__(self, clients: Sequence[httpx.AsyncClient]) -> None:
+        if not clients:
+            raise ValueError("ShardedClient needs at least one client")
+        # itertools.cycle repeats the list forever: a, b, c, a, b, c, ...
+        self._next = itertools.cycle(clients)
+
+    async def request(
+        self, method: str, url: str, *, json: Any = None
+    ) -> httpx.Response:
+        return await next(self._next).request(method, url, json=json)
 
 
 @dataclass(frozen=True)
@@ -60,7 +94,7 @@ class Sender:
 
     def __init__(
         self,
-        client: httpx.AsyncClient,
+        client: Requester,
         recorder: Recorder,
         policy: RetryPolicy,
         in_flight: asyncio.Semaphore,

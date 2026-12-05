@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from simulator.client import Outcome, RetryPolicy, Sender
+import pytest
+from simulator.client import Outcome, RetryPolicy, Sender, ShardedClient
 from simulator.recorder import Recorder
 
 Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
@@ -144,3 +145,44 @@ def test_a_non_json_body_is_kept_as_text(tmp_path: Path) -> None:
 
     outcome, lines, _ = _send(tmp_path, handler, max_attempts=1)
     assert outcome.body == "Bad Gateway" and lines[0]["response"] == "Bad Gateway"
+
+
+def test_a_sharded_client_spreads_requests_round_robin() -> None:
+    """Each shard gets every third request, with the method, path and body intact."""
+    seen: dict[str, list[tuple[str, str, Any]]] = {"a": [], "b": [], "c": []}
+
+    def shard(name: str) -> httpx.AsyncClient:
+        async def answer(request: httpx.Request) -> httpx.Response:
+            seen[name].append(
+                (request.method, request.url.path, json.loads(request.content))
+            )
+            return httpx.Response(200, json={"shard": name})
+
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(answer), base_url="http://test"
+        )
+
+    async def go() -> list[str]:
+        clients = [shard(n) for n in "abc"]
+        sharded = ShardedClient(clients)
+        answers = [
+            (await sharded.request("POST", "/authorizations", json={"n": i})).json()[
+                "shard"
+            ]
+            for i in range(6)
+        ]
+        for c in clients:
+            await c.aclose()
+        return answers
+
+    assert asyncio.run(go()) == ["a", "b", "c", "a", "b", "c"]
+    assert seen["a"] == [
+        ("POST", "/authorizations", {"n": 0}),
+        ("POST", "/authorizations", {"n": 3}),
+    ]
+    assert [len(v) for v in seen.values()] == [2, 2, 2]
+
+
+def test_a_sharded_client_needs_a_client() -> None:
+    with pytest.raises(ValueError):
+        ShardedClient([])

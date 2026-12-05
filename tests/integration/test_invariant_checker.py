@@ -176,6 +176,62 @@ def test_a_missing_event_breaks_rule_2_unless_legacy_rows_are_allowed(
     assert _db_findings(engine, strict=False).ok
 
 
+ONE_EVENT_CHECK = "each change has exactly one outbox event"
+# Each kind of change, the event it writes, and how the checker names it.
+EVENT_KINDS = pytest.mark.parametrize(
+    ("event_type", "kind"),
+    [
+        ("authorization.approved", "authorization"),
+        ("authorization.captured", "capture"),
+        ("authorization.reversed", "reversal"),
+        ("authorization.expired", "expired hold"),
+    ],
+)
+
+
+@EVENT_KINDS
+def test_a_missing_event_of_each_kind_breaks_rule_2(
+    every_kind_of_change: None, engine: Engine, event_type: str, kind: str
+) -> None:
+    _tamper(engine, "DELETE FROM outbox_events WHERE event_type = :t", t=event_type)
+    messages = _failed(_db_findings(engine))[ONE_EVENT_CHECK]
+    assert messages and all(m.startswith(kind) for m in messages)
+    assert all(m.endswith("has 0 events") for m in messages)
+
+
+@EVENT_KINDS
+def test_a_duplicated_event_of_each_kind_breaks_rule_2(
+    every_kind_of_change: None, engine: Engine, event_type: str, kind: str
+) -> None:
+    """Two events for one change fail even when legacy rows (0 events) are allowed."""
+    # A copy of one event under a new id, as a change committed twice would write.
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TEMP TABLE copy ON COMMIT DROP AS "
+                "SELECT * FROM outbox_events WHERE event_type = :t LIMIT 1"
+            ),
+            {"t": event_type},
+        )
+        conn.execute(text("UPDATE copy SET id = gen_random_uuid()"))
+        conn.execute(text("INSERT INTO outbox_events SELECT * FROM copy"))
+    failed = _failed(_db_findings(engine, strict=False))
+    [message] = failed["each change has at most one outbox event"]
+    assert message.startswith(kind) and message.endswith("has 2 events")
+
+
+def test_the_one_event_check_scales_linearly(engine: Engine) -> None:
+    """No correlated subquery: Postgres runs one of those per row, so with
+    thousands of expired holds the check passed its 60 s statement timeout
+    (design-notes/bugs.md, bug 5). The plan must not contain a SubPlan."""
+    [check] = [c for c in db._checks(strict=True) if c.name == ONE_EVENT_CHECK]  # pyright: ignore[reportPrivateUsage]
+    with Session(engine) as s:
+        plan = "\n".join(
+            row[0] for row in s.execute(text(f"EXPLAIN {check.sql}")).all()
+        )
+    assert "SubPlan" not in plan, plan
+
+
 def test_an_approval_without_a_hold_breaks_rule_2(
     every_kind_of_change: None, engine: Engine
 ) -> None:
