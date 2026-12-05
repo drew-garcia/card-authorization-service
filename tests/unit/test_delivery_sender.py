@@ -4,9 +4,12 @@ httpx.MockTransport answers requests with a function instead of a server,
 so these tests see exactly what the worker would send.
 """
 
+import dataclasses
 import json
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -23,6 +26,7 @@ from authz.services.signing import generate_secret, verify
 from authz.workers.delivery import event_body, make_sender
 
 URL = "http://customer.test/events"
+JsonLogs = Callable[[], list[dict[str, Any]]]
 
 
 def _endpoint() -> Endpoint:
@@ -179,3 +183,89 @@ def test_backoff_doubles_from_two_seconds() -> None:
 def test_backoff_is_capped() -> None:
     assert backoff_seconds(12, 3_600) == 3_600
     assert backoff_seconds(10_000, 60) == 60  # no overflow: Python ints are unbounded
+
+
+# --- Request ID: header and log lines ---------------------------------------
+
+
+def test_the_events_request_id_is_sent_as_a_header() -> None:
+    seen, transport = _capture()
+    message = dataclasses.replace(_message(), request_id="req-abc")
+    with _sender(transport) as client:
+        make_sender(client, "w1")(_endpoint(), message)
+    [request] = seen
+    assert request.headers["X-Request-ID"] == "req-abc"
+
+
+def test_the_header_is_not_part_of_the_signed_body() -> None:
+    """The customer-facing body is the same with or without a request ID."""
+    message = _message()
+    assert event_body(dataclasses.replace(message, request_id="r1")) == event_body(
+        message
+    )
+
+
+def test_an_event_without_a_request_id_sends_no_header() -> None:
+    """Events written before the column existed have none."""
+    seen, transport = _capture()
+    with _sender(transport) as client:
+        make_sender(client, "w1")(_endpoint(), _message())
+    [request] = seen
+    assert "X-Request-ID" not in request.headers
+
+
+def test_a_delivered_attempt_logs_one_line_with_the_events_request_id(
+    json_logs: JsonLogs,
+) -> None:
+    _, transport = _capture()
+    endpoint = _endpoint()
+    message = dataclasses.replace(_message(), request_id="req-ok", attempts=2)
+    with _sender(transport) as client:
+        make_sender(client, "w1")(endpoint, message)
+
+    [line] = [ln for ln in json_logs() if ln["logger"] == "authz.workers.delivery"]
+    assert line["msg"] == "webhook delivered"
+    assert line["level"] == "INFO"
+    assert line["request_id"] == "req-ok"
+    assert line["event_id"] == str(message.id)
+    assert line["event_type"] == "authorization.captured"
+    assert line["authorization_id"] == str(message.aggregate_id)
+    assert line["endpoint_id"] == str(endpoint.id)
+    assert line["attempt"] == 3
+    assert line["status_code"] == 204
+    assert line["duration_ms"] >= 0
+    # The endpoint URL can hold a token, so it's never logged.
+    assert URL not in json.dumps(line)
+
+
+def test_a_failed_attempt_logs_a_warning_with_the_status(json_logs: JsonLogs) -> None:
+    transport = httpx.MockTransport(lambda _r: httpx.Response(503))
+    message = dataclasses.replace(_message(), request_id="req-503")
+    with _sender(transport) as client, pytest.raises(DeliveryError):
+        make_sender(client, "w1")(_endpoint(), message)
+
+    [line] = [ln for ln in json_logs() if ln["logger"] == "authz.workers.delivery"]
+    assert line["msg"] == "webhook delivery failed"
+    assert line["level"] == "WARNING"
+    assert line["request_id"] == "req-503"
+    assert line["status_code"] == 503
+    assert line["error"] == "HTTP 503"
+
+
+def test_a_transport_error_logs_a_warning_without_a_status(
+    json_logs: JsonLogs,
+) -> None:
+    def handler(_r: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    message = dataclasses.replace(_message(), request_id="req-down")
+    with (
+        _sender(httpx.MockTransport(handler)) as client,
+        pytest.raises(DeliveryError),
+    ):
+        make_sender(client, "w1")(_endpoint(), message)
+
+    [line] = [ln for ln in json_logs() if ln["logger"] == "authz.workers.delivery"]
+    assert line["request_id"] == "req-down"
+    assert line["status_code"] is None
+    assert line["error"] == "ConnectError: refused"

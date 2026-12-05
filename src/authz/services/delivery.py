@@ -34,6 +34,7 @@ from sqlalchemy import and_, exists, func, insert, or_, text, update
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
+from authz.logging import bind_request_id
 from authz.models import (
     OutboxEventRow,
     WebhookDeliveryAttemptRow,
@@ -85,6 +86,9 @@ class OutboxMessage:
     payload: dict[str, Any]
     created_at: datetime
     attempts: int
+    # The request that wrote the event (see OutboxEventRow.request_id).
+    # Defaults to None so existing callers that build one by hand still work.
+    request_id: str | None = None
 
 
 # Sends one event to one endpoint and returns the HTTP status, or raises.
@@ -311,6 +315,7 @@ def _claim(
                 payload=dict(event.payload),
                 created_at=event.created_at,  # pyright: ignore[reportArgumentType]  # NOT NULL
                 attempts=delivery.attempts,
+                request_id=event.request_id,
             ),
         )
         for delivery, event in rows
@@ -409,13 +414,23 @@ def _send_batch(
                     "next_attempt_at": None,
                     "last_error": error,
                 }
-                logger.error(
-                    "event %s is dead for endpoint %s after %d attempts: %s",
-                    message.id,
-                    endpoint.id,
-                    n,
-                    error,
-                )
+                # Bound to the event's request ID so this line turns up when
+                # someone follows that authorization through the logs.
+                with bind_request_id(message.request_id):
+                    logger.error(
+                        "event %s is dead for endpoint %s after %d attempts: %s",
+                        message.id,
+                        endpoint.id,
+                        n,
+                        error,
+                        extra={
+                            "event_id": message.id,
+                            "event_type": message.event_type,
+                            "authorization_id": message.aggregate_id,
+                            "endpoint_id": endpoint.id,
+                            "attempts": n,
+                        },
+                    )
             else:
                 values = {
                     "attempts": n,

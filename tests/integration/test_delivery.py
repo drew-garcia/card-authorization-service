@@ -12,13 +12,16 @@ import sys
 import threading
 from collections.abc import Callable
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
-from authz.schemas import WebhookEndpointCreated
+from authz.logging import bind_request_id
+from authz.schemas import AuthorizationExpired, WebhookEndpointCreated
+from authz.services import outbox
 from authz.services.delivery import (
     FAN_OUT_LOCK_KEY,
     BatchResult,
@@ -32,6 +35,7 @@ from authz.settings import Settings
 from authz.workers.delivery import run
 
 SeedEvents = Callable[[int, int], list[UUID]]
+JsonLogs = Callable[[], list[dict[str, Any]]]
 MakeEndpoint = Callable[..., WebhookEndpointCreated]
 MAX_BACKOFF = 3_600
 
@@ -674,3 +678,72 @@ def test_worker_refuses_more_threads_than_connections(test_database_url: str) ->
     )
     assert proc.returncode == 2
     assert "larger than the connection pool" in proc.stderr
+
+
+# --- Request IDs ----------------------------------------------------------
+
+
+def _event_with_request_id(engine: Engine, request_id: str | None) -> UUID:
+    """Append one event the way a service does, inside a bound request ID."""
+    with bind_request_id(request_id), Session(engine) as s:
+        authorization_id = uuid4()
+        event_id = outbox.append_event(
+            s,
+            aggregate_type="authorization",
+            aggregate_id=authorization_id,
+            event_type="authorization.expired",
+            payload=AuthorizationExpired(
+                authorization_id=authorization_id,
+                hold_id=uuid4(),
+                card_id=uuid4(),
+                released_cents=100,
+            ),
+        )
+        s.commit()
+    return event_id
+
+
+def test_the_outbox_stores_the_bound_request_id(engine: Engine) -> None:
+    with_id = _event_with_request_id(engine, "req-stored")
+    without = _event_with_request_id(engine, None)
+    with engine.connect() as conn:
+        stored = dict(
+            conn.execute(text("SELECT id, request_id FROM outbox_events")).all()
+        )
+    assert stored == {with_id: "req-stored", without: None}
+
+
+def test_send_gets_the_events_request_id(
+    engine: Engine, endpoint: WebhookEndpointCreated
+) -> None:
+    event_id = _event_with_request_id(engine, "req-claimed")
+    got: list[OutboxMessage] = []
+
+    def send(_e: Endpoint, m: OutboxMessage) -> int:
+        got.append(m)
+        return 200
+
+    _fan_out(engine)
+    with Session(engine) as s:
+        deliver_batch(s, send, limit=50, max_backoff_seconds=MAX_BACKOFF)
+    [m] = got
+    assert (m.id, m.request_id) == (event_id, "req-claimed")
+
+
+def test_a_dead_delivery_is_logged_with_the_events_request_id(
+    engine: Engine, endpoint: WebhookEndpointCreated, json_logs: JsonLogs
+) -> None:
+    event_id = _event_with_request_id(engine, "req-dead")
+    _deliver(engine, Recorder(fail_on={event_id}), max_attempts=1)
+
+    [dead] = [line for line in json_logs() if line["level"] == "ERROR"]
+    assert dead["request_id"] == "req-dead"
+    assert dead["event_id"] == str(event_id)
+    assert dead["endpoint_id"] == str(endpoint.id)
+    assert dead["attempts"] == 1
+
+
+def test_the_request_id_column_refuses_overlong_values(engine: Engine) -> None:
+    """The database's own guard, behind the middleware's."""
+    with pytest.raises(IntegrityError, match="ck_outbox_events_request_id_length"):
+        _event_with_request_id(engine, "x" * 129)
