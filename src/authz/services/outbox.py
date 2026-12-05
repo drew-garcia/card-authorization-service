@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from sqlalchemy.dialects.postgresql import insert
 from sqlmodel import Session
 
+from authz.logging import request_id_var
 from authz.models import OutboxEventRow
 from authz.schemas import AggregateType, EventType
 
@@ -61,6 +62,10 @@ def append_events(session: Session, events: Sequence[NewEvent]) -> list[UUID]:
     # ids are made here, not by the INSERT, so they come back in input order
     # (RETURNING doesn't promise an order for a multi-row INSERT).
     ids = [uuid4() for _ in events]
+    # The request ID bound by the API middleware (or the hold expiry batch),
+    # read from its ContextVar rather than passed in, so no service has to
+    # thread it through. Only stored: it plays no part in the transaction.
+    request_id = request_id_var.get()
     session.exec(
         insert(OutboxEventRow).values(
             [
@@ -72,6 +77,7 @@ def append_events(session: Session, events: Sequence[NewEvent]) -> list[UUID]:
                     # mode="json" turns UUIDs into strings so the dict fits
                     # in JSONB.
                     "payload": e.payload.model_dump(mode="json"),
+                    "request_id": request_id,
                 }
                 for event_id, e in zip(ids, events, strict=True)
             ]
