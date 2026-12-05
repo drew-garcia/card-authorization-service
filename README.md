@@ -4,6 +4,31 @@
 
 A FastAPI and Postgres service that approves or declines card swipes in real time.
 
+## Quick start
+
+| I want to... | Needs | Run | Then |
+|---|---|---|---|
+| Try the whole system | Docker | `docker compose up -d --wait` | API on <http://localhost:8080> (docs at `/docs`), fake customer's stats on <http://localhost:9000/stats> |
+| Simulate a card network against it and check every invariant | Docker | `docker compose run --rm --build simulate` | exit code 0 = every check passed; reports in `simulator-runs/compose/` |
+| Develop | Docker, [uv](https://docs.astral.sh/uv/) | see [Running locally](#running-locally) | API on <http://localhost:8000> with reload |
+| Run the tests | Docker, uv | `docker compose up -d postgres && uv run pytest` | see [Tests](#tests) |
+
+A first swipe against the Docker stack (`jq` only pulls out the card id):
+
+```bash
+CARD=$(curl -s localhost:8080/cards -H 'content-type: application/json' \
+  -d '{"initial_balance_cents": 5000}' | jq -r .id)
+curl -s localhost:8080/authorizations -H 'content-type: application/json' -d '{
+  "network_request_id": "demo-'"$CARD"'", "card_id": "'"$CARD"'", "amount_cents": 1250,
+  "currency": "USD", "merchant_name": "Corner Cafe", "merchant_category_code": "5814"}'
+# -> {"decision": "approved", "decline_reason": null, ...}; send it again: the same answer, no second debit
+curl -s localhost:8080/cards/$CARD   # -> "available_cents": 3750
+```
+
+Stop with `docker compose down` (data is kept in the `pgdata` volume) or
+`docker compose down -v` (deletes it). `docker compose ps` shows each service's
+health and `docker compose logs -f api` follows its [JSON logs](#logs).
+
 ## Architecture
 
 ```mermaid
@@ -130,6 +155,11 @@ uv run fastapi dev            # API on http://localhost:8000, docs at /docs
 
 Data lives in the `pgdata` Docker volume, so it survives `docker compose restart`
 and `docker compose down`. `docker compose down -v` deletes it.
+
+The tests' `authz_test` database is created by `docker/initdb/` only when the volume
+is first initialised. If yours predates it (the tests fail with `database
+"authz_test" does not exist`), create it once:
+`docker compose exec postgres createdb -U authz authz_test`.
 
 ## Correctness guarantees
 
