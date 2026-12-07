@@ -28,11 +28,14 @@ from sqlmodel import Field, SQLModel
 
 class CardRow(SQLModel, table=True):
     __tablename__ = "cards"  # pyright: ignore[reportAssignmentType]
-    # CHECK constraints are a last line of defence: even buggy code can't
-    # store a negative balance. Explicit names make migrations stable.
+    # CHECK constraints are a last line of defence. Explicit names make
+    # migrations stable. available_cents has no CHECK any more: a stand-in
+    # advice records what the network already approved, even past zero
+    # (design-notes/stand-in-advices.md). Every other debit is still the
+    # conditional UPDATE ... WHERE available_cents >= :amount, and the
+    # invariant checker bounds how negative a card may go.
     __table_args__ = (
         CheckConstraint("limit_cents >= 0", name="ck_cards_limit_nonnegative"),
-        CheckConstraint("available_cents >= 0", name="ck_cards_available_nonnegative"),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)
@@ -96,9 +99,17 @@ class AuthorizationRow(SQLModel, table=True):
 
 
 # Every state a hold can be in. pending is the only one that can still change:
-# the other four are final. models.py and schemas.py both list them; the unit
-# tests check the two lists match.
-HOLD_STATUSES = ("pending", "captured", "partially_captured", "reversed", "expired")
+# the others are final. voided: a stand-in advice said the network declined a
+# swipe we had approved, so the hold was released (services/advices.py).
+# models.py and schemas.py both list them; the unit tests check they match.
+HOLD_STATUSES = (
+    "pending",
+    "captured",
+    "partially_captured",
+    "reversed",
+    "expired",
+    "voided",
+)
 
 
 class HoldRow(SQLModel, table=True):
@@ -114,14 +125,15 @@ class HoldRow(SQLModel, table=True):
         CheckConstraint("amount_cents > 0", name="ck_holds_amount_positive"),
         CheckConstraint(
             "status IN ('pending', 'captured', 'partially_captured', "
-            "'reversed', 'expired')",
+            "'reversed', 'expired', 'voided')",
             name="ck_holds_status",
         ),
         # captured_cents must agree with status, so a buggy update can't leave
         # a "captured" hold with nothing captured, or a reversed one that kept
         # money.
         CheckConstraint(
-            "(status IN ('pending', 'reversed', 'expired') AND captured_cents = 0)"
+            "(status IN ('pending', 'reversed', 'expired', 'voided')"
+            " AND captured_cents = 0)"
             " OR (status = 'captured' AND captured_cents = amount_cents)"
             " OR (status = 'partially_captured'"
             " AND captured_cents > 0 AND captured_cents < amount_cents)",
@@ -225,6 +237,99 @@ class ReversalRow(SQLModel, table=True):
     )
     authorization_id: UUID
     released_cents: int = Field(sa_type=BigInteger)
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=True), nullable=False, server_default=func.now()
+        ),
+    )
+
+
+# Stand-in advices (services/advices.py, design-notes/stand-in-advices.md).
+# models.py and schemas.py both list these; the unit tests check they match.
+ADVICE_OUTCOMES = (
+    "created",
+    "matched",
+    "approved_override",
+    "released_hold",
+    "unreconciled",
+)
+ADVICE_REVIEW_REASONS = (
+    "stand_in_overspend",
+    "stand_in_override",
+    "stand_in_unreconciled",
+)
+
+
+class AdviceRow(SQLModel, table=True):
+    """A decision the card network made for us while we were too slow.
+
+    The network "stood in": it approved or declined the swipe itself, then
+    told us with an advice. Its decision is binding, so it is recorded even
+    when it overspends the card. The authorization row keeps our own
+    decision (if we made one); this row is the network's final word, and
+    how it was reconciled with ours (outcome).
+    """
+
+    __tablename__ = "advices"  # pyright: ignore[reportAssignmentType]
+    __table_args__ = (
+        CheckConstraint("amount_cents > 0", name="ck_advices_amount_positive"),
+        CheckConstraint(
+            "overspend_cents >= 0", name="ck_advices_overspend_nonnegative"
+        ),
+        CheckConstraint(
+            "decision IN ('approved', 'declined')", name="ck_advices_decision"
+        ),
+        # Only an approval can overspend.
+        CheckConstraint(
+            "decision = 'approved' OR overspend_cents = 0",
+            name="ck_advices_overspend_needs_approval",
+        ),
+        CheckConstraint(
+            "outcome IN ('created', 'matched', 'approved_override', "
+            "'released_hold', 'unreconciled')",
+            name="ck_advices_outcome",
+        ),
+        CheckConstraint(
+            "review_reason IN ('stand_in_overspend', 'stand_in_override', "
+            "'stand_in_unreconciled')",
+            name="ck_advices_review_reason",
+        ),
+        # The idempotency key (hard rule 4).
+        UniqueConstraint("advice_id", name="uq_advices_advice_id"),
+        # One advice per swipe: the network decides a swipe once.
+        UniqueConstraint("authorization_id", name="uq_advices_authorization_id"),
+        # The review queue, like ix_authorizations_review_created_at.
+        Index(
+            "ix_advices_review_created_at",
+            "created_at",
+            postgresql_where=text("review_reason IS NOT NULL"),
+        ),
+    )
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    advice_id: str = Field(max_length=64)
+    request_hash: str = Field(max_length=64)
+    authorization_id: UUID = Field(
+        sa_column=Column(
+            Uuid,
+            ForeignKey("authorizations.id", name="fk_advices_authorization_id"),
+            nullable=False,
+        )
+    )
+    network_request_id: str = Field(max_length=64)
+    card_id: UUID = Field(
+        sa_column=Column(
+            Uuid, ForeignKey("cards.id", name="fk_advices_card_id"), nullable=False
+        )
+    )
+    amount_cents: int = Field(sa_type=BigInteger)
+    decision: str = Field(sa_type=Text)
+    outcome: str = Field(sa_type=Text)
+    # How far past zero this advice took the card: the part of the amount
+    # the balance didn't cover when it was debited. 0 for everything else.
+    overspend_cents: int = Field(default=0, sa_type=BigInteger)
+    review_reason: str | None = Field(default=None, sa_type=Text)
     created_at: datetime | None = Field(
         default=None,
         sa_column=Column(
@@ -343,6 +448,7 @@ OUTBOX_EVENT_TYPES = (
     "authorization.captured",
     "authorization.reversed",
     "authorization.expired",
+    "authorization.advised",
 )
 
 
@@ -363,7 +469,7 @@ class OutboxEventRow(SQLModel, table=True):
         CheckConstraint(
             "event_type IN ('authorization.approved', 'authorization.declined', "
             "'authorization.captured', 'authorization.reversed', "
-            "'authorization.expired')",
+            "'authorization.expired', 'authorization.advised')",
             name="ck_outbox_events_event_type",
         ),
         # Same limit as authz.logging.MAX_REQUEST_ID_LENGTH; the middleware
