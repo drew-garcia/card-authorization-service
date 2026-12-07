@@ -200,6 +200,15 @@ jobs:
           export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
           docker compose run --rm --build simulate
 
+      # Stand-in processing: Toxiproxy adds 1.5 s to every swipe, so the
+      # network approves up to $50 itself and sends advices. Every rule must
+      # still hold; overspends are reported on their own, not as failures
+      # (design-notes/stand-in-advices.md). Same images, already built.
+      - name: docker compose run --rm simulate-stand-in
+        run: |
+          export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
+          docker compose run --rm simulate-stand-in
+
       - name: Service status and logs
         if: failure()
         run: |
@@ -211,7 +220,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: compose-simulation
-          path: simulator-runs/compose/
+          path: |
+            simulator-runs/compose/
+            simulator-runs/compose-stand-in/
           if-no-files-found: ignore
 
       - name: Tear down

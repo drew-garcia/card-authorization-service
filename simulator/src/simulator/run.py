@@ -586,10 +586,11 @@ async def run(config: Config, *, handle_signals: bool = True) -> Report:
                         )
                     except toxiproxy.ToxiproxyError as e:
                         raise SetupError(str(e)) from e
-                # The latency lasts for the swipes only; the drain's
-                # settlements and advices don't go through the proxy anyway.
+                # Through the drain too: removing the toxic while swipes are
+                # still in flight would hand them their answers early.
+                # Settlements and advices don't go through the proxy anyway.
                 swipe_seconds = await sim.schedule()
-            abandoned = await sim.drain()
+                abandoned = await sim.drain()
             balances = await sim.final_balances()
             checked = sim.tracker.check_balances(balances)
             summary = {

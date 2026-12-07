@@ -20,6 +20,8 @@ docker compose up -d postgres              # just the database, for native dev a
 | hold-expiry | runtime | 1 | – | heartbeat file | migrate done |
 | receiver (fake customer) | runtime | 1 | 9000 | `GET /stats` | – |
 | simulate (one-off, profile `sim`) | tools | – | – | – | api, delivery, hold-expiry, receiver healthy |
+| toxiproxy (profile `sim`) | ghcr.io/shopify/toxiproxy:2.12.0 | 1 | – (8001 proxy, 8474 API, inside the network only) | `toxiproxy-cli list` | api healthy |
+| simulate-stand-in (one-off, profile `sim`) | tools | – | – | – | as simulate, plus toxiproxy healthy |
 
 - **Images.** One multi-stage `Dockerfile`:
   - `runtime` has the app without dev dependencies, runs as a non-root user, and uses an exec-form CMD so SIGTERM reaches the process.
@@ -55,6 +57,8 @@ The Postgres default `max_connections` is 100, which leaves no room for scaling.
 5. Expire every pending hold, then run checker pass 2 and the delivery wait again.
 
 The run log and checker reports land in `./simulator-runs/compose/` on the host. The checker reads the repository from a read-only bind mount at `/repo`.
+
+`simulate-stand-in` runs the same steps, but swipes go through Toxiproxy (`http://toxiproxy:8001`, proxy `api` in `docker/toxiproxy/proxies.json`) with a latency toxic the simulator adds and removes. Everything after `--` in `simulate_and_check.sh` is passed to the simulator. Output: `./simulator-runs/compose-stand-in/`. See `design-notes/stand-in-advices.md`.
 
 ## Edge cases
 
