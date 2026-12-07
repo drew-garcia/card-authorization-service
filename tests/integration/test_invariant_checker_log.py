@@ -58,7 +58,8 @@ def _swipe_body(card_id: str, request_id: str, cents: int = 1_000) -> dict[str, 
 
 @pytest.fixture
 def run(client: TestClient, make_card: MakeCard) -> list[Attempt]:
-    """A swipe answered twice (a retry), a capture and a reversal."""
+    """A swipe answered twice (a retry), a capture, a reversal, and a swipe
+    that timed out so the network stood in and sent an advice."""
     card = make_card(10_000)
     swipe = _swipe_body(card, "req-1")
     first = _send(client, "/authorizations", "req-1", swipe)
@@ -84,7 +85,30 @@ def run(client: TestClient, make_card: MakeCard) -> list[Attempt]:
             "authorization_id": other["response"]["authorization_id"],
         },
     )
-    return [first, retry, other, capture, reversal]
+    late = _swipe_body(card, "req-3")
+    timed_out = _attempt("/authorizations", "req-3", late, None, None)
+    stand_in = {
+        "type": "stand_in",
+        "network_id": "req-3",
+        "advice_id": "adv-3",
+        "decision": "approved",
+        "amount_cents": late["amount_cents"],
+    }
+    advice = _send(
+        client,
+        "/advices",
+        "adv-3",
+        {
+            "advice_id": "adv-3",
+            "decision": "approved",
+            "reason": "issuer_timeout",
+            "authorization": late,
+        },
+    )
+    return [first, retry, other, capture, reversal, timed_out, stand_in, advice]
+
+
+STAND_IN_CHECK = "every stand-in decision in the log was recorded as an advice"
 
 
 def _check(
@@ -213,3 +237,37 @@ def test_a_file_that_is_not_a_run_log_is_refused(
     path.write_text("not json\n")
     with pytest.raises(runlog.LogError, match="not JSON"):
         runlog.check_run_log(path, engine, Findings())
+
+
+def test_a_stand_in_decision_with_no_advice_recorded_is_caught(
+    run: list[Attempt], tmp_path: Path, engine: Engine
+) -> None:
+    run.append({**run[6], "network_id": "req-9", "advice_id": "adv-9"})
+    [message] = _failed(_check(tmp_path, engine, run))[STAND_IN_CHECK]
+    assert message == "adv-9: the network approved req-9 but no advice was recorded"
+
+
+def test_a_stand_in_decision_recorded_differently_is_caught(
+    run: list[Attempt], tmp_path: Path, engine: Engine
+) -> None:
+    run[6] = {**run[6], "decision": "declined"}
+    [message] = _failed(_check(tmp_path, engine, run))[STAND_IN_CHECK]
+    assert message.startswith("adv-3: logged")
+
+
+def test_an_advice_answer_that_contradicts_its_row_is_caught(
+    run: list[Attempt], tmp_path: Path, engine: Engine
+) -> None:
+    run[7]["response"] = {**run[7]["response"], "outcome": "matched"}
+    failed = _failed(_check(tmp_path, engine, run))
+    [message] = failed["advice_id: repeats get the original answer (vs the database)"]
+    assert message.startswith("adv-3: answer")
+
+
+def test_a_run_that_never_stood_in_skips_the_stand_in_check(
+    run: list[Attempt], tmp_path: Path, engine: Engine
+) -> None:
+    findings = _check(tmp_path, engine, run[:5])
+    assert findings.ok
+    skipped = [c.name for c in findings.checks if c.status == Status.SKIP]
+    assert STAND_IN_CHECK in skipped

@@ -194,6 +194,38 @@ def _has_balance_guard(chain: list[ast.Call]) -> bool:
     return False
 
 
+# The only functions allowed to subtract from the balance with no WHERE guard:
+# (file path ending, function name). A stand-in advice records a debit the
+# network has already approved, so it may take the card below zero
+# (design-notes/stand-in-advices.md). It must still be relative to the
+# column; only the guard is waived, and only here.
+UNGUARDED_DEBITS_ALLOWED = {("services/advices.py", "_debit")}
+
+
+def _enclosing_functions(tree: ast.AST) -> dict[int, str]:
+    """id(node) -> name of the innermost function it is in."""
+    owner: dict[int, str] = {}
+
+    def visit(node: ast.AST, current: str | None) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            current = node.name
+        if current is not None:
+            owner[id(node)] = current
+        for child in ast.iter_child_nodes(node):
+            visit(child, current)
+
+    visit(tree, None)
+    return owner
+
+
+def _unguarded_debit_allowed(filename: str, function: str | None) -> bool:
+    path = filename.replace("\\", "/")
+    return any(
+        path.endswith(suffix) and function == name
+        for suffix, name in UNGUARDED_DEBITS_ALLOWED
+    )
+
+
 # SET available_cents = :param (an absolute value computed in Python).
 RAW_ABSOLUTE_SET = re.compile(r"SET\s+available_cents\s*=\s*:\w+", re.IGNORECASE)
 
@@ -213,6 +245,7 @@ def scan_balance_writes(source: str, filename: str) -> list[str]:
     """
     tree = ast.parse(source, filename=filename)
     problems: list[str] = []
+    functions = _enclosing_functions(tree)
 
     def flag(node: ast.AST, why: str) -> None:
         problems.append(f"{filename}:{getattr(node, 'lineno', '?')}: {why}")
@@ -243,8 +276,12 @@ def scan_balance_writes(source: str, filename: str) -> list[str]:
                             call,
                             f"sets {BALANCE_COLUMN} to a value not computed from the column",
                         )
-                    elif isinstance(value.op, ast.Sub) and not _has_balance_guard(
-                        chain
+                    elif (
+                        isinstance(value.op, ast.Sub)
+                        and not _has_balance_guard(chain)
+                        and not _unguarded_debit_allowed(
+                            filename, functions.get(id(call))
+                        )
                     ):
                         flag(
                             call,

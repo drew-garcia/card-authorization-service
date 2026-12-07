@@ -11,6 +11,12 @@ network ID the database row is the ground truth:
   request it had in fact committed). A 2xx with no row means the server
   answered before (or without) committing.
 - A request whose body hashes differently must get 409, never 2xx.
+
+When the simulator stands in for a slow server, it logs a "stand_in" line
+with its decision, then sends POST /advices. Every stand-in decision must
+end up recorded as an advice, with the same decision and amount: the
+network has told the merchant, so a decision we never recorded is money (or
+a release) we don't know about.
 """
 
 import json
@@ -25,7 +31,12 @@ from sqlalchemy import Engine, text
 from authz.checker.db import snapshot_session
 from authz.checker.leaks import LEAK_PATTERNS
 from authz.checker.report import Findings
-from authz.schemas import AuthorizationRequest, CaptureRequest, ReversalRequest
+from authz.schemas import (
+    AdviceRequest,
+    AuthorizationRequest,
+    CaptureRequest,
+    ReversalRequest,
+)
 from authz.services.idempotency import request_hash
 
 # Path -> (request model, network ID field, SQL loading row facts by ID).
@@ -64,6 +75,20 @@ OPERATIONS: dict[str, tuple[type[BaseModel], str, str]] = {
                    'reversal_id', r.id, 'authorization_id', r.authorization_id,
                    'released_cents', r.released_cents, 'hold_status', h.status)
         FROM reversals r JOIN holds h ON h.id = r.hold_id
+        """,
+    ),
+    "/advices": (
+        AdviceRequest,
+        "advice_id",
+        """
+        SELECT advice_id, request_hash,
+               json_build_object(
+                   'authorization_id', authorization_id,
+                   'network_request_id', network_request_id,
+                   'decision', decision, 'outcome', outcome,
+                   'overspend_cents', overspend_cents,
+                   'review_reason', review_reason)
+        FROM advices
         """,
     ),
 }
@@ -200,6 +225,43 @@ def check_run_log(path: Path, engine: Engine, findings: Findings) -> None:
             findings.skipped(4, name, f"no {path_key} requests in the log")
             continue
         findings.ran(4, name, _idempotency_problems(ids, rows[path_key]))
+
+    stand_ins = [r for r in records if r.get("type") == "stand_in"]
+    name = "every stand-in decision in the log was recorded as an advice"
+    if not stand_ins:
+        findings.skipped(4, name, "the simulator never stood in")
+    else:
+        findings.ran(4, name, _stand_in_problems(stand_ins, _load_advices(engine)))
+
+
+def _load_advices(engine: Engine) -> dict[str, tuple[str, str, int]]:
+    """advice_id -> (network_request_id, decision, amount_cents)."""
+    with snapshot_session(engine) as session:
+        return {
+            advice_id: (network_request_id, decision, amount)
+            for advice_id, network_request_id, decision, amount in session.execute(
+                text(
+                    "SELECT advice_id, network_request_id, decision, amount_cents "
+                    "FROM advices"
+                )
+            ).all()
+        }
+
+
+def _stand_in_problems(
+    stand_ins: list[dict[str, Any]], advices: dict[str, tuple[str, str, int]]
+) -> Iterator[str]:
+    for s in stand_ins:
+        advice_id = s.get("advice_id")
+        logged = (s.get("network_id"), s.get("decision"), s.get("amount_cents"))
+        recorded = advices.get(str(advice_id))
+        if recorded is None:
+            yield (
+                f"{advice_id}: the network {s.get('decision')} "
+                f"{s.get('network_id')} but no advice was recorded"
+            )
+        elif recorded != logged:
+            yield f"{advice_id}: logged {logged}, recorded {recorded}"
 
 
 def _idempotency_problems(

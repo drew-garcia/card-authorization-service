@@ -30,7 +30,12 @@ from sqlmodel import Session, SQLModel
 import authz.models  # noqa: F401  # registers the tables on SQLModel.metadata
 from authz import invariants
 from authz.checker.leaks import LEAK_PATTERNS
-from authz.checker.report import Findings
+from authz.checker.report import (
+    MAX_CARDS_LISTED,
+    CardOverspend,
+    FallbackReport,
+    Findings,
+)
 
 # A long-running check shouldn't hang CI; a minute is far more than any of
 # these queries needs at simulator scale.
@@ -42,7 +47,7 @@ NETWORK_ID_KEYS: list[tuple[str, str | None]] = [
     ("network_request_id", "authorizations"),
     ("network_capture_id", "captures"),
     ("network_reversal_id", "reversals"),
-    ("advice_id", None),
+    ("advice_id", "advices"),
 ]
 
 DECISION_EVENTS = "('authorization.approved', 'authorization.declined')"
@@ -127,6 +132,7 @@ def _checks(strict: bool) -> list[SqlCheck]:
                             WHEN event_type = 'authorization.captured' THEN 'capture'
                             WHEN event_type = 'authorization.reversed' THEN 'reversal'
                             WHEN event_type = 'authorization.expired' THEN 'expired hold'
+                            WHEN event_type = 'authorization.advised' THEN 'advice'
                        END AS kind,
                        CASE WHEN event_type IN {DECISION_EVENTS} THEN aggregate_id::text
                             WHEN event_type = 'authorization.captured'
@@ -135,6 +141,8 @@ def _checks(strict: bool) -> list[SqlCheck]:
                                 THEN payload->>'reversal_id'
                             WHEN event_type = 'authorization.expired'
                                 THEN payload->>'hold_id'
+                            WHEN event_type = 'authorization.advised'
+                                THEN payload->>'advice_record_id'
                        END AS key,
                        COUNT(*) AS events
                 FROM outbox_events
@@ -148,6 +156,8 @@ def _checks(strict: bool) -> list[SqlCheck]:
                 SELECT 'reversal', id FROM reversals
                 UNION ALL
                 SELECT 'expired hold', id FROM holds WHERE status = 'expired'
+                UNION ALL
+                SELECT 'advice', id FROM advices
             )
             SELECT format('%s %s has %s events', ch.kind, ch.id,
                           COALESCE(n.events, 0))
@@ -171,6 +181,29 @@ def _checks(strict: bool) -> list[SqlCheck]:
                           a.id, a.created_at, h.created_at)
             FROM holds h JOIN authorizations a ON a.id = h.authorization_id
             WHERE h.created_at <> a.created_at {legacy_hold_filter}
+              -- An override's hold was placed later, by its advice (below).
+              AND NOT EXISTS (SELECT 1 FROM advices v
+                              WHERE v.authorization_id = a.id
+                                AND v.outcome = 'approved_override')
+            UNION ALL
+            SELECT format('advice %s at %s, its %s event at %s',
+                          v.id, v.created_at, o.event_type, o.created_at)
+            FROM advices v
+            JOIN outbox_events o ON o.event_type = 'authorization.advised'
+             AND o.payload->>'advice_record_id' = v.id::text
+            WHERE o.created_at <> v.created_at
+            UNION ALL
+            SELECT format('advice %s at %s created authorization %s at %s',
+                          v.id, v.created_at, a.id, a.created_at)
+            FROM advices v JOIN authorizations a ON a.id = v.authorization_id
+            WHERE v.outcome = 'created' AND a.created_at <> v.created_at
+            UNION ALL
+            SELECT format('advice %s at %s (%s), its hold %s at %s / %s',
+                          v.id, v.created_at, v.outcome, h.id, h.created_at,
+                          h.updated_at)
+            FROM advices v JOIN holds h ON h.authorization_id = v.authorization_id
+            WHERE (v.outcome = 'approved_override' AND h.created_at <> v.created_at)
+               OR (v.outcome = 'released_hold' AND h.updated_at <> v.created_at)
             UNION ALL
             SELECT format('capture %s at %s, its event at %s',
                           c.id, c.created_at, o.created_at)
@@ -218,18 +251,31 @@ def _checks(strict: bool) -> list[SqlCheck]:
         SqlCheck(
             2,
             f"an approval has {'exactly' if strict else 'at most'} one matching "
-            "hold; a decline has none",
+            "hold; a decline has none (unless an advice overrode it)",
+            # holder: who placed the hold. Our approval, or a stand-in
+            # advice that approved what we had declined.
             f"""
             SELECT format('%s authorization %s has %s hold(s)%s',
-                          a.decision, a.id, COUNT(h.id),
+                          a.holder, a.id, COUNT(h.id),
                           CASE WHEN bool_or(h.card_id <> a.card_id
                                             OR h.amount_cents <> a.amount_cents)
                                THEN ' for another card or amount' ELSE '' END)
-            FROM authorizations a
+            FROM (
+                SELECT a.id, a.card_id, a.amount_cents,
+                       CASE WHEN a.decision = 'approved' THEN 'approved'
+                            WHEN EXISTS (SELECT 1 FROM advices v
+                                         WHERE v.authorization_id = a.id
+                                           AND v.outcome = 'approved_override')
+                                THEN 'overridden'
+                            ELSE 'declined'
+                       END AS holder
+                FROM authorizations a
+            ) a
             LEFT JOIN holds h ON h.authorization_id = a.id
-            GROUP BY a.id, a.decision
-            HAVING (a.decision = 'approved' AND COUNT(h.id) {exactly_or_at_most})
-                OR (a.decision = 'declined' AND COUNT(h.id) > 0)
+            GROUP BY a.id, a.holder
+            HAVING (a.holder = 'approved' AND COUNT(h.id) {exactly_or_at_most})
+                OR (a.holder = 'overridden' AND COUNT(h.id) <> 1)
+                OR (a.holder = 'declined' AND COUNT(h.id) > 0)
                 OR COALESCE(bool_or(h.card_id <> a.card_id
                                     OR h.amount_cents <> a.amount_cents), false)
             """,
@@ -241,16 +287,22 @@ def _checks(strict: bool) -> list[SqlCheck]:
             WITH settled AS (
                 SELECT h.id, h.status,
                        (SELECT COUNT(*) FROM captures c WHERE c.hold_id = h.id) AS caps,
-                       (SELECT COUNT(*) FROM reversals r WHERE r.hold_id = h.id) AS revs
+                       (SELECT COUNT(*) FROM reversals r WHERE r.hold_id = h.id) AS revs,
+                       (SELECT COUNT(*) FROM advices v
+                        WHERE v.authorization_id = h.authorization_id
+                          AND v.outcome = 'released_hold') AS voids
                 FROM holds h
             )
-            SELECT format('hold %s is %s with %s capture(s) and %s reversal(s)',
-                          id, status, caps, revs)
+            SELECT format('hold %s is %s with %s capture(s), %s reversal(s) '
+                          'and %s releasing advice(s)', id, status, caps, revs, voids)
             FROM settled
             WHERE NOT (
-                (status IN ('captured', 'partially_captured') AND caps = 1 AND revs = 0)
-                OR (status = 'reversed' AND caps = 0 AND revs = 1)
-                OR (status IN ('pending', 'expired') AND caps = 0 AND revs = 0)
+                (status IN ('captured', 'partially_captured')
+                 AND caps = 1 AND revs = 0 AND voids = 0)
+                OR (status = 'reversed' AND caps = 0 AND revs = 1 AND voids = 0)
+                OR (status IN ('pending', 'expired')
+                    AND caps = 0 AND revs = 0 AND voids = 0)
+                OR (status = 'voided' AND caps = 0 AND revs = 0 AND voids = 1)
             )
             """,
         ),
@@ -271,6 +323,45 @@ def _checks(strict: bool) -> list[SqlCheck]:
             FROM reversals r JOIN holds h ON h.id = r.hold_id
             WHERE r.released_cents <> h.amount_cents
                OR r.authorization_id <> h.authorization_id
+            """,
+        ),
+        SqlCheck(
+            2,
+            "each advice matches its swipe, and its outcome follows from both decisions",
+            # The reconciliation table in services/advices.py, as SQL. An
+            # overspend can only come from a debit the advice made: a
+            # created approval or an override.
+            """
+            SELECT format('advice %s (%s, %s) on %s authorization %s: %s', v.id,
+                          v.decision, v.outcome, a.decision, a.id, problem)
+            FROM advices v
+            JOIN authorizations a ON a.id = v.authorization_id
+            CROSS JOIN LATERAL (VALUES
+                (v.card_id <> a.card_id OR v.amount_cents <> a.amount_cents
+                 OR v.network_request_id <> a.network_request_id,
+                 'another card, amount or network_request_id than its swipe'),
+                (NOT CASE v.outcome
+                    WHEN 'created' THEN a.decision = v.decision
+                    WHEN 'matched' THEN a.decision = v.decision
+                    WHEN 'approved_override'
+                        THEN a.decision = 'declined' AND v.decision = 'approved'
+                    ELSE a.decision = 'approved' AND v.decision = 'declined'
+                 END,
+                 'outcome does not follow from the two decisions'),
+                (v.overspend_cents > v.amount_cents
+                 OR (v.overspend_cents > 0
+                     AND NOT (v.decision = 'approved'
+                              AND v.outcome IN ('created', 'approved_override'))),
+                 'overspend without a debit, or more than the amount'),
+                (v.review_reason IS DISTINCT FROM CASE
+                    WHEN v.overspend_cents > 0 THEN 'stand_in_overspend'
+                    WHEN v.outcome IN ('approved_override', 'released_hold')
+                        THEN 'stand_in_override'
+                    WHEN v.outcome = 'unreconciled' THEN 'stand_in_unreconciled'
+                 END,
+                 format('review_reason %s', COALESCE(v.review_reason, 'missing')))
+            ) AS checks(broken, problem)
+            WHERE broken
             """,
         ),
         SqlCheck(
@@ -322,19 +413,46 @@ def _checks(strict: bool) -> list[SqlCheck]:
              AND o.payload->>'hold_id' = h.id::text
             WHERE o.payload->>'released_cents' IS DISTINCT FROM h.amount_cents::text
                OR o.payload->>'card_id' IS DISTINCT FROM h.card_id::text
+            UNION ALL
+            SELECT format('advised event %s does not match advice %s', o.id, v.id)
+            FROM advices v
+            JOIN outbox_events o ON o.event_type = 'authorization.advised'
+             AND o.payload->>'advice_record_id' = v.id::text
+            LEFT JOIN holds h ON h.authorization_id = v.authorization_id
+            WHERE o.payload->>'advice_id' IS DISTINCT FROM v.advice_id
+               OR o.payload->>'amount_cents' IS DISTINCT FROM v.amount_cents::text
+               OR o.payload->>'card_id' IS DISTINCT FROM v.card_id::text
+               OR o.payload->>'decision' IS DISTINCT FROM v.decision
+               OR o.payload->>'outcome' IS DISTINCT FROM v.outcome
+               OR o.payload->>'overspend_cents'
+                  IS DISTINCT FROM v.overspend_cents::text
+               OR o.payload->>'released_cents' IS DISTINCT FROM
+                  (CASE WHEN v.outcome = 'released_hold' THEN h.amount_cents
+                        ELSE 0 END)::text
             """,
         ),
         # Rule 3: no read-check-write. A lost update or a double release shows
-        # up as a balance outside [0, limit] or off the books (the balance
+        # up as a balance outside its bounds or off the books (the balance
         # equation, added below from authz.invariants).
+        #
+        # The lower bound is 0, except on a card that stand-in advices took
+        # below zero: no further than the sum of their overspends. Ordinary
+        # debits only succeed when the balance covers them, so they never go
+        # below zero, and each advice goes at most its own overspend further.
+        # Those overspends are reported on their own (fallback_overspends),
+        # and are not violations.
         SqlCheck(
             3,
-            "0 <= available <= limit on every card",
+            "-(stand-in overspends) <= available <= limit on every card",
             """
-            SELECT format('card %s: available %s, limit %s',
-                          id, available_cents, limit_cents)
-            FROM cards
-            WHERE available_cents < 0 OR available_cents > limit_cents
+            SELECT format('card %s: available %s, limit %s, stand-in overspends %s',
+                          c.id, c.available_cents, c.limit_cents,
+                          COALESCE(v.overspent, 0))
+            FROM cards c
+            LEFT JOIN (SELECT card_id, SUM(overspend_cents) AS overspent
+                       FROM advices GROUP BY card_id) v ON v.card_id = c.id
+            WHERE c.available_cents < -COALESCE(v.overspent, 0)
+               OR c.available_cents > c.limit_cents
             """,
         ),
         # Rule 4: idempotency keys.
@@ -350,6 +468,8 @@ def _checks(strict: bool) -> list[SqlCheck]:
                 SELECT 'capture', network_capture_id, request_hash FROM captures
                 UNION ALL
                 SELECT 'reversal', network_reversal_id, request_hash FROM reversals
+                UNION ALL
+                SELECT 'advice', advice_id, request_hash FROM advices
             ) t
             WHERE request_hash !~ '^[0-9a-f]{64}$'
             """,
@@ -489,7 +609,59 @@ def check_database(engine: Engine, findings: Findings, *, strict: bool = True) -
         for rule, name, fn in INVARIANT_CHECKS:
             findings.ran(rule, name, fn(session))
         _network_id_checks(session, findings)
+        findings.fallback = fallback_overspends(session)
         session.rollback()  # read-only: nothing to keep
+
+
+# Advice IDs listed per card in the fallback section.
+MAX_ADVICE_IDS_PER_CARD = 5
+
+
+def fallback_overspends(session: Session) -> FallbackReport:
+    """Stand-in advices and what they overspent, for the report's own section."""
+    advices, overspending, overspend_cents = session.execute(
+        text(
+            """
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE overspend_cents > 0),
+                   COALESCE(SUM(overspend_cents), 0)::bigint
+            FROM advices
+            """
+        )
+    ).one()
+    rows = session.execute(
+        text(
+            """
+            -- SUM of a bigint is numeric in Postgres; ::bigint keeps it an int.
+            SELECT v.card_id, SUM(v.overspend_cents)::bigint, c.available_cents,
+                   (array_agg(v.advice_id ORDER BY v.created_at, v.advice_id))
+                       [1:CAST(:ids AS int)],
+                   COUNT(*) OVER ()
+            FROM advices v JOIN cards c ON c.id = v.card_id
+            WHERE v.overspend_cents > 0
+            GROUP BY v.card_id, c.available_cents
+            ORDER BY SUM(v.overspend_cents) DESC, v.card_id
+            LIMIT :cards
+            """
+        ),
+        {"ids": MAX_ADVICE_IDS_PER_CARD, "cards": MAX_CARDS_LISTED},
+    ).all()
+    flagged = session.execute(
+        text(
+            "SELECT review_reason, COUNT(*) FROM advices "
+            "WHERE review_reason IS NOT NULL GROUP BY review_reason"
+        )
+    ).all()
+    return FallbackReport(
+        advices=advices,
+        overspending_advices=overspending,
+        overspend_cents=overspend_cents,
+        cards=[
+            CardOverspend(str(card_id), total, available, list(ids))
+            for card_id, total, available, ids, _ in rows
+        ],
+        cards_total=rows[0][4] if rows else 0,
+        flagged={reason: n for reason, n in flagged},
+    )
 
 
 def check_schema_version(
