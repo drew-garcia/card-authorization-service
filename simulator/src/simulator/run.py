@@ -20,8 +20,16 @@ from typing import Any
 
 import httpx
 
+from simulator import toxiproxy
 from simulator.checks import Tracker, summarize
-from simulator.client import Outcome, Requester, RetryPolicy, Sender, ShardedClient
+from simulator.client import (
+    Outcome,
+    Requester,
+    RetryPolicy,
+    RoutedClient,
+    Sender,
+    ShardedClient,
+)
 from simulator.config import Config
 from simulator.plan import CardPlan, Duplicate, Planner, Settlement, Swipe
 from simulator.recorder import Kind, Recorder
@@ -37,7 +45,8 @@ FINAL_CHECK_SECONDS = 20.0
 
 
 class SetupError(Exception):
-    """The run couldn't start: the API is down, or creating cards failed."""
+    """The run couldn't start: the API is down, creating cards failed, or
+    Toxiproxy couldn't be set up."""
 
 
 @dataclass(frozen=True)
@@ -89,6 +98,12 @@ class Simulation:
         self.tasks: set[asyncio.Task[None]] = set()
         self.swipes_sent = 0
         self.max_lag_ms = 0.0
+        # Network request IDs the network has stood in for, so it does so at
+        # most once per swipe even when a duplicate times out too.
+        self.stood_in: set[str] = set()
+        # Advice delays and duplicates. Whether a swipe times out isn't
+        # reproducible anyway, so this needn't come from the plan's seed.
+        self.rng = random.Random(seed)
 
     def spawn(self, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(coro)
@@ -220,6 +235,8 @@ class Simulation:
         body = self._swipe_body(swipe)
         self.tracker.expect(swipe.network_request_id, swipe.card_index)
 
+        stand_in = self.config.stand_in_limit_cents is not None
+
         async def one(kind: Kind) -> None:
             outcome = await self.sender.send(
                 kind=kind,
@@ -227,7 +244,19 @@ class Simulation:
                 method="POST",
                 path="/authorizations",
                 body=body,
+                # A network that stands in doesn't retry: it decides.
+                retry=not stand_in,
             )
+            if swipe.network_request_id in self.stood_in:
+                # Decided already; its advice settles the books.
+                self.tracker.late_swipe(swipe.network_request_id, outcome)
+                return
+            if stand_in and not outcome.definite:
+                # A duplicate of this swipe may have been answered already:
+                # then the network has its answer and doesn't stand in.
+                if not self.tracker.answered(swipe.network_request_id):
+                    self._stand_in(swipe, body)
+                return
             authorization_id = self.tracker.authorization(
                 swipe.network_request_id, swipe.card_index, swipe.amount_cents, outcome
             )
@@ -239,6 +268,70 @@ class Simulation:
         await self._with_duplicate(
             swipe.duplicate, one("swipe"), one("duplicate_swipe")
         )
+
+    # Stand-in processing
+
+    def _stand_in(self, swipe: Swipe, body: dict[str, Any]) -> None:
+        """No answer in time: decide the swipe ourselves, then advise the server.
+
+        Approve up to the stand-in limit, decline the rest: the network
+        can't see the balance, so it caps what it risks per swipe.
+        """
+        limit = self.config.stand_in_limit_cents
+        assert limit is not None
+        network_id = swipe.network_request_id
+        if network_id in self.stood_in:
+            return
+        self.stood_in.add(network_id)
+        decision = "approved" if swipe.amount_cents <= limit else "declined"
+        advice_id = f"{network_id}-advice"
+        self.tracker.stood_in(network_id, advice_id, swipe.card_index)
+        self.tracker.stand_ins[decision] += 1
+        self.recorder.stand_in(
+            network_id=network_id,
+            advice_id=advice_id,
+            card_index=swipe.card_index,
+            decision=decision,
+            amount_cents=swipe.amount_cents,
+        )
+        advice = {
+            "advice_id": advice_id,
+            "decision": decision,
+            "reason": "issuer_timeout",
+            "authorization": body,
+        }
+        self.spawn(self._advise(swipe, advice_id, advice, decision))
+
+    async def _advise(
+        self, swipe: Swipe, advice_id: str, body: dict[str, Any], decision: str
+    ) -> None:
+        delay = self.rng.uniform(
+            self.config.advice_delay_min, self.config.advice_delay_max
+        )
+        # Advices still go out while draining, just without waiting.
+        await self._wait(delay, self.draining)
+        duplicate: Duplicate = (
+            "concurrent" if self.rng.random() < self.config.duplicate_rate else None
+        )
+
+        async def one(kind: Kind) -> None:
+            outcome = await self.sender.send(
+                kind=kind,
+                network_id=advice_id,
+                method="POST",
+                path="/advices",
+                body=body,
+                timeout=self.config.advice_timeout,
+                max_attempts=self.config.advice_max_attempts,
+            )
+            authorization_id = self.tracker.advice(
+                advice_id, swipe.card_index, swipe.amount_cents, decision, outcome
+            )
+            # A stand-in approval is settled like any other approval.
+            if authorization_id is not None:
+                self.spawn(self._settle(swipe, authorization_id))
+
+        await self._with_duplicate(duplicate, one("advice"), one("duplicate_advice"))
 
     # Settlements
 
@@ -446,16 +539,25 @@ async def run(config: Config, *, handle_signals: bool = True) -> Report:
     )
     # AsyncExitStack closes every client it entered when the block ends.
     async with AsyncExitStack() as stack:
-        client = ShardedClient(
-            [
-                await stack.enter_async_context(
-                    httpx.AsyncClient(
-                        base_url=config.base_url, timeout=None, limits=limits
+
+        async def sharded(base_url: str) -> ShardedClient:
+            return ShardedClient(
+                [
+                    await stack.enter_async_context(
+                        httpx.AsyncClient(
+                            base_url=base_url, timeout=None, limits=limits
+                        )
                     )
-                )
-                for _ in range(CLIENT_SHARDS)
-            ]
-        )
+                    for _ in range(CLIENT_SHARDS)
+                ]
+            )
+
+        client: Requester = await sharded(config.base_url)
+        if config.auth_url is not None and config.auth_url != config.base_url:
+            # Only swipes take the other route (through Toxiproxy, say).
+            client = RoutedClient(
+                client, {"/authorizations": await sharded(config.auth_url)}
+            )
         with Recorder(path) as recorder:
             sim = Simulation(config, client, recorder, run_id=run_id, seed=seed)
             recorder.run_started(
@@ -471,7 +573,22 @@ async def run(config: Config, *, handle_signals: bool = True) -> Report:
             if handle_signals:
                 _install_stop_handlers(sim.stopping)
             await sim.setup()
-            swipe_seconds = await sim.schedule()
+            async with AsyncExitStack() as faults:
+                if config.toxiproxy_api is not None and config.toxic_latency_ms:
+                    try:
+                        await faults.enter_async_context(
+                            toxiproxy.latency(
+                                config.toxiproxy_api,
+                                config.toxiproxy_proxy,
+                                config.toxic_latency_ms,
+                                config.toxic_stream,
+                            )
+                        )
+                    except toxiproxy.ToxiproxyError as e:
+                        raise SetupError(str(e)) from e
+                # The latency lasts for the swipes only; the drain's
+                # settlements and advices don't go through the proxy anyway.
+                swipe_seconds = await sim.schedule()
             abandoned = await sim.drain()
             balances = await sim.final_balances()
             checked = sim.tracker.check_balances(balances)
@@ -489,6 +606,7 @@ async def run(config: Config, *, handle_signals: bool = True) -> Report:
                     cards_checked=checked,
                     abandoned=abandoned,
                     interrupted=sim.stopping.is_set(),
+                    stand_in=config.stand_in_limit_cents is not None,
                 ),
             }
             recorder.summary(summary)

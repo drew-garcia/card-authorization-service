@@ -185,3 +185,36 @@ def test_a_declined_advice_racing_a_settlement_never_double_releases(
     kept = settled * AMOUNT if settlement == "/captures" else 0
     assert _balance(live_server, card_id) == balance - kept
     _assert_consistent(engine, outbox_counts)
+
+
+@pytest.mark.parametrize("decision", ["declined", "approved"])
+def test_concurrent_identical_advices_on_our_decline_record_one(
+    live_server: str,
+    make_card: MakeCard,
+    engine: Engine,
+    outbox_counts: OutboxCounts,
+    decision: str,
+) -> None:
+    """A decline has no hold, so no row lock serializes these duplicates.
+
+    Regression: one of them saw the other's advice commit between its two
+    lookups and was refused with 409 "already has an advice", found by the
+    simulator's stand-in run.
+    """
+    card_id = make_card(500)
+    ours = httpx.post(f"{live_server}/authorizations", json=_swipe(card_id, 0)).json()
+    assert ours["decision"] == "declined"
+    body = _advice(card_id, 0, decision)
+
+    # Several waves: the first races to record it, the rest replay it.
+    answers: list[dict[str, Any]] = []
+    for _ in range(5):
+        responses = asyncio.run(_gather(live_server, [("/advices", body)] * 40))
+        assert [r.status_code for r in responses] == [200] * 40
+        answers.extend(r.json() for r in responses)
+    assert all(a == answers[0] for a in answers)
+    expected = "matched" if decision == "declined" else "approved_override"
+    assert answers[0]["outcome"] == expected
+    spent = AMOUNT if decision == "approved" else 0
+    assert _balance(live_server, card_id) == 500 - spent
+    _assert_consistent(engine, outbox_counts)

@@ -143,3 +143,79 @@ def test_timeouts_and_same_id_retries_never_double_charge(
     assert s["violations"] == [], s["violations"]
     # The money adds up inside the database, whatever the client saw.
     _assert_database_consistent(session, outbox_counts, engine, report.path)
+
+
+def test_stand_in_advices_keep_every_guarantee_and_report_overspends(
+    live_server: str,
+    tmp_path: Path,
+    session: Session,
+    outbox_counts: OutboxCounts,
+    engine: Engine,
+) -> None:
+    """The network stands in for every swipe slower than the timeout.
+
+    The same short-timeout trick as above makes swipes time out (the server
+    still decides them, late), with Toxiproxy's job done by the timeout. The
+    network approves up to $50 and advises; small balances make some of
+    those approvals overspend. Advices come quickly, so some reach the
+    server before their swipe and some after. A run without overspends is
+    repeated on empty tables with half the timeout, up to 3 times.
+    """
+
+    def attempt(n: int, timeout: float) -> Report:
+        out = tmp_path / f"attempt-{n}"
+        out.mkdir()
+        return _run(
+            live_server,
+            out,
+            timeout=timeout,
+            # Captures and reversals still retry at the short timeout.
+            max_attempts=6,
+            rate=20.0,
+            stand_in_limit_cents=5_000,
+            advice_delay_min=0.0,
+            advice_delay_max=0.2,
+            balance_min_cents=2_000,
+            balance_max_cents=6_000,
+        )
+
+    def overspends() -> int:
+        with engine.connect() as conn:
+            return conn.execute(
+                text("SELECT COUNT(*) FROM advices WHERE overspend_cents > 0")
+            ).scalar_one()
+
+    timeout = 0.03
+    report = attempt(0, timeout)
+    for n in (1, 2):
+        if overspends() > 0:
+            break
+        _empty_tables(engine)
+        timeout /= 2
+        report = attempt(n, timeout)
+    s = report.summary
+
+    assert s["violations"] == [], s["violations"]
+    assert not s["overloaded"], s
+    assert "advice" in s["by_kind"], s
+    assert sum(s["stand_ins"].values()) > 0, s
+    assert s["by_kind"]["swipe"].get("timeout", 0) > 0
+    # A card whose capture never got an answer, even after 6 tries at the
+    # short timeout, can't be checked from outside; the database checks
+    # below still cover it.
+    assert s["cards_checked"] + s["cards_uncertain"] == BUSY["cards"], s
+    assert s["cards_checked"] > 0, s
+    lines = [json.loads(x) for x in report.path.read_text().splitlines()]
+    assert sum(x["type"] == "stand_in" for x in lines) == sum(s["stand_ins"].values())
+    # A network that stands in never retries a swipe.
+    assert all(
+        x["attempt"] == 1
+        for x in lines
+        if x.get("kind") in ("swipe", "duplicate_swipe")
+    )
+
+    _assert_database_consistent(session, outbox_counts, engine, report.path)
+    findings = run_checks(engine, repo_root=REPO_ROOT, log=report.path)
+    assert findings.fallback is not None
+    assert findings.fallback.overspending_advices > 0, findings.render()
+    assert "fallback (stand-in) overspends" in findings.render()

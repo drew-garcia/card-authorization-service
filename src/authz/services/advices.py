@@ -229,8 +229,11 @@ def _reconcile(
     if existing is not None:
         return _replay(session, existing, hash_hex)
     if _authorization_has_advice(session, authorization_id):
-        session.rollback()
-        raise AdviceConflict(swipe.network_request_id)
+        # Usually a different advice for this swipe (409). But a decline has
+        # no hold to lock, so a concurrent duplicate of this very advice can
+        # commit between the lookup above and this one: look again by
+        # advice_id before refusing.
+        return _replay_after_conflict(session, request.advice_id, hash_hex)
 
     outcome: AdviceOutcome
     overspend_cents = 0
