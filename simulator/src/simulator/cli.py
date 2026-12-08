@@ -187,6 +187,12 @@ def print_report(report: Report) -> None:
             f"  {kind:<19} {json.dumps(counts)}  "
             f"p50 {latency.get('p50')} ms  p99 {latency.get('p99')} ms"
         )
+    if s["shed"]:
+        shed = s["shed_latency_ms"]
+        print(
+            f"  shed (503, any kind) {s['shed']}  "
+            f"p50 {shed['p50']} ms  p99 {shed['p99']} ms"
+        )
     print(
         f"cards checked {s['cards_checked']}, uncertain {s['cards_uncertain']}, "
         f"unanswered requests {s['unresolved']}, "
@@ -203,8 +209,8 @@ def print_report(report: Report) -> None:
         )
     elif s["overloaded"]:
         print(
-            f"OVERLOADED: only {answer_rate:.0%} of swipe attempts were answered "
-            f"within {s['timeout']}s, so the retries multiplied the load and "
+            f"OVERLOADED: only {answer_rate:.0%} of swipe attempts got an answer "
+            f"(not a 5xx) within {s['timeout']}s, so the retries multiplied the load and "
             "little could be checked: the run fails"
         )
     if s["violations"]:

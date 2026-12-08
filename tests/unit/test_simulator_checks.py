@@ -1,6 +1,7 @@
 """The simulator's outside-in checks: idempotency, races and money."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -222,3 +223,59 @@ def test_an_overloaded_run_fails_even_without_violations(tmp_path: Path) -> None
     assert s["overloaded"] is True
     assert s["violations"] == []
     assert not Report(path=tmp_path, summary=s).ok
+
+
+def _summary_of(tmp_path: Path, outcomes: Sequence[tuple[int | None, float]]) -> Any:
+    """A summary of swipe attempts with these (status, latency_ms); None is a timeout."""
+    t = _tracker(10_000)
+    with Recorder(tmp_path / "log.jsonl") as r:
+        for i, (status, ms) in enumerate(outcomes):
+            r.attempt(
+                kind="swipe",
+                network_id=f"req-{i}",
+                attempt=1,
+                method="POST",
+                path="/authorizations",
+                request={},
+                status=status,
+                response=None,
+                error=None if status is not None else "timeout",
+                latency_ms=ms,
+                queued_ms=0,
+            )
+        return summarize(
+            r.attempts,
+            t,
+            target_rate=50,
+            swipes_sent=len(outcomes),
+            swipe_seconds=1.0,
+            max_lag_ms=0,
+            cards_checked=0,
+            abandoned=0,
+            interrupted=False,
+        )
+
+
+def test_shed_swipes_are_not_answers(tmp_path: Path) -> None:
+    """A run where the server sheds most swipes is overloaded, however fast the
+    503s come back: a 503 decides nothing, so it can't count as answered."""
+    s = _summary_of(tmp_path, [(200, 40.0)] + [(503, 2.0)] * 3)
+    assert s["swipe_answer_rate"] == 0.25
+    assert s["overloaded"] is True
+    assert s["shed"] == 3
+
+
+def test_shed_latency_is_reported_apart_from_answers(tmp_path: Path) -> None:
+    """Fast 503s mixed in would make the accepted swipes look faster than they were."""
+    s = _summary_of(tmp_path, [(200, 40.0), (200, 40.0), (503, 2.0), (500, 900.0)])
+    assert s["latency_ms"]["swipe"] == {"p50": 40.0, "p99": 40.0}
+    assert s["shed_latency_ms"] == {"p50": 2.0, "p99": 2.0}
+    assert s["shed"] == 1  # a 500 is an error, not shedding
+    assert s["by_kind"]["swipe"] == {"200": 2, "503": 1, "500": 1}
+    assert s["swipe_answer_rate"] == 0.5
+
+
+def test_a_run_with_no_shedding_reports_none(tmp_path: Path) -> None:
+    s = _summary_of(tmp_path, [(200, 40.0)])
+    assert s["shed"] == 0
+    assert s["shed_latency_ms"] == {"p50": None, "p99": None}

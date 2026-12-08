@@ -329,3 +329,12 @@ def test_an_unreachable_toxiproxy_is_an_error() -> None:
 
     with pytest.raises(ToxiproxyError, match="can't reach Toxiproxy"):
         asyncio.run(go())
+
+
+def test_with_stand_in_shed_advices_are_an_overload() -> None:
+    """A 503 to an advice settles nothing, so it doesn't count as answered."""
+    attempts = [_attempt("swipe", 503)] * 10 + [_attempt("advice", 503)] * 10
+    summary = _summary(attempts, stand_in=True)
+    assert summary["overloaded"] is True
+    assert summary["advice_answer_rate"] == 0
+    assert summary["shed"] == 20

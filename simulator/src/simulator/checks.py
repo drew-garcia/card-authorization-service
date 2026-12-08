@@ -225,6 +225,16 @@ def _percentile(values: list[float], pct: int) -> float | None:
     return round(statistics.quantiles(values, n=100, method="inclusive")[pct - 1], 1)
 
 
+# What the API answers when it sheds load (api/load_shedding.py): nothing was
+# read or written, so the network can retry with the same ID or stand in.
+SHED_STATUS = 503
+
+
+def _definite(a: AttemptRecord) -> bool:
+    """The server answered, and the answer means something (not a 5xx)."""
+    return a.status is not None and a.status < 500
+
+
 def summarize(
     attempts: list[AttemptRecord],
     tracker: Tracker,
@@ -240,16 +250,19 @@ def summarize(
 ) -> dict[str, Any]:
     by_kind: dict[str, Counter[str]] = {}
     latencies: dict[str, list[float]] = {}
+    shed_latencies: list[float] = []
     for a in attempts:
         outcome = str(a.status) if a.status is not None else (a.error or "error")
         by_kind.setdefault(a.kind, Counter())[outcome] += 1
-        if a.status is not None:
+        if _definite(a):
             latencies.setdefault(a.kind, []).append(a.latency_ms)
+        elif a.status == SHED_STATUS:
+            shed_latencies.append(a.latency_ms)
     swipe_attempts = [a for a in attempts if a.kind == "swipe"]
-    answered = sum(1 for a in swipe_attempts if a.status is not None)
+    answered = sum(1 for a in swipe_attempts if _definite(a))
     answer_rate = round(answered / len(swipe_attempts), 3) if swipe_attempts else None
     advice_attempts = [a for a in attempts if a.kind == "advice"]
-    advice_answered = sum(1 for a in advice_attempts if a.status is not None)
+    advice_answered = sum(1 for a in advice_attempts if _definite(a))
     advice_rate = (
         round(advice_answered / len(advice_attempts), 3) if advice_attempts else None
     )
@@ -270,14 +283,24 @@ def summarize(
         "retries": sum(1 for a in attempts if a.attempt > 1),
         "timeouts": sum(1 for a in attempts if a.error == "timeout"),
         "by_kind": {k: dict(v) for k, v in sorted(by_kind.items())},
+        # Definite answers only (below 500), so a fast 503 doesn't make the
+        # server look quicker than it is; the 503s have their own entry.
         "latency_ms": {
             k: {"p50": _percentile(v, 50), "p99": _percentile(v, 99)}
             for k, v in sorted(latencies.items())
         },
+        # Attempts the server shed (503: too busy, nothing done), all kinds.
+        "shed": len(shed_latencies),
+        "shed_latency_ms": {
+            "p50": _percentile(shed_latencies, 50),
+            "p99": _percentile(shed_latencies, 99),
+        },
         "decisions": dict(tracker.decisions),
         "unresolved": tracker.unresolved(),
-        # Share of swipe attempts (retries included) that got any answer
-        # before the timeout. Low means the server was overloaded.
+        # Share of swipe attempts (retries included) that got a definite
+        # answer (below 500) before the timeout. A 503 from load shedding is
+        # quick but isn't an answer: counting it would let a run that shed
+        # most of its swipes look healthy. Low means the server was overloaded.
         "swipe_answer_rate": answer_rate,
         "stand_in": stand_in,
         "stand_ins": dict(tracker.stand_ins),
