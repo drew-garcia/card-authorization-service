@@ -26,6 +26,8 @@ import asyncio
 import os
 import random
 from collections import Counter
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from uuid import UUID
 
@@ -37,7 +39,27 @@ from pydantic import BaseModel, Field, ValidationError
 from authz.services.signing import InvalidSignature, verify
 from authz.tracing import configure_tracing, shutdown_tracing
 
-app = FastAPI(title="Fake customer")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Tracing, when OTEL_EXPORTER_OTLP_ENDPOINT is set; flushed at shutdown.
+
+    Read straight from the environment, like the rest of this app's config:
+    it doesn't get the service's DATABASE_URL, so it can't build Settings.
+    In the lifespan rather than main(), so `uvicorn authz.simulator.customer:app`
+    (as the tests run it) traces too.
+    """
+    configure_tracing(
+        os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"),
+        os.environ.get("OTEL_SERVICE_NAME") or "fake-customer",
+    )
+    try:
+        yield
+    finally:
+        shutdown_tracing()
+
+
+app = FastAPI(title="Fake customer", lifespan=lifespan)
 # A server span per delivery, continuing the trace from the delivery's
 # traceparent header: what a customer with its own tracing would see, and
 # the proof that the context really crosses the wire.
@@ -200,17 +222,7 @@ def bind_address() -> tuple[str, int]:
 def main() -> None:
     """Entry point: one process (see the module docstring), on bind_address()."""
     host, port = bind_address()
-    # Read straight from the environment, like the rest of this app's
-    # config: it doesn't need (or get) the service's DATABASE_URL, so it
-    # can't build Settings. Unset: no tracing.
-    configure_tracing(
-        os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"),
-        os.environ.get("OTEL_SERVICE_NAME") or "fake-customer",
-    )
-    try:
-        uvicorn.run(app, host=host, port=port)
-    finally:
-        shutdown_tracing()
+    uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":

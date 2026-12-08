@@ -233,9 +233,17 @@ def _redact_url_hook(span: Span, request: RequestInfo) -> None:
             span.set_attribute(key, redacted)
 
 
-def instrument_httpx_client(client: httpx.Client) -> None:
-    """Trace this client's requests and send W3C traceparent with each one."""
-    HTTPXClientInstrumentor.instrument_client(client, request_hook=_redact_url_hook)
+def instrument_httpx_client(
+    client: httpx.Client, tracer_provider: trace.TracerProvider | None = None
+) -> None:
+    """Trace this client's requests and send W3C traceparent with each one.
+
+    tracer_provider: the global one (configure_tracing's) unless a test
+    passes its own.
+    """
+    HTTPXClientInstrumentor.instrument_client(
+        client, tracer_provider=tracer_provider, request_hook=_redact_url_hook
+    )
 
 
 def inject_trace_context() -> tuple[str | None, str | None]:

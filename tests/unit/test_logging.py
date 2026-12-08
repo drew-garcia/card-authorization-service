@@ -164,3 +164,34 @@ def test_clean_request_id_accepts_safe_values(value: str) -> None:
 )
 def test_clean_request_id_refuses_unsafe_values(value: str | None) -> None:
     assert clean_request_id(value) is None
+
+
+def test_lines_inside_a_sampled_span_carry_its_trace_and_span_ids(
+    json_logs: JsonLogs,
+) -> None:
+    """So a log line leads straight to its trace in Jaeger, and back."""
+    from opentelemetry.sdk.trace import TracerProvider
+
+    provider = TracerProvider()
+    with provider.get_tracer("test").start_as_current_span("request") as span:
+        logger.info("inside")
+    logger.info("outside")
+
+    inside, outside = json_logs()
+    ctx = span.get_span_context()
+    assert inside["trace_id"] == format(ctx.trace_id, "032x")
+    assert inside["span_id"] == format(ctx.span_id, "016x")
+    assert "trace_id" not in outside
+    assert "span_id" not in outside
+
+
+def test_an_unsampled_span_adds_no_trace_id(json_logs: JsonLogs) -> None:
+    """It won't be in Jaeger, so a trace_id would point at nothing."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+
+    provider = TracerProvider(sampler=ALWAYS_OFF)
+    with provider.get_tracer("test").start_as_current_span("request"):
+        logger.info("inside")
+    [line] = json_logs()
+    assert "trace_id" not in line

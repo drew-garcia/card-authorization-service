@@ -14,6 +14,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanContext, SpanKind, StatusCode
 from standardwebhooks.webhooks import Webhook
 
 from authz.services.delivery import (
@@ -23,10 +26,18 @@ from authz.services.delivery import (
     backoff_seconds,
 )
 from authz.services.signing import generate_secret, verify
+from authz.tracing import instrument_httpx_client
 from authz.workers.delivery import event_body, make_sender
 
 URL = "http://customer.test/events"
 JsonLogs = Callable[[], list[dict[str, Any]]]
+
+
+def _ctx(span: ReadableSpan) -> SpanContext:
+    """A finished span's context (Optional in the SDK's types, never None here)."""
+    ctx = span.context
+    assert ctx is not None
+    return ctx
 
 
 def _endpoint() -> Endpoint:
@@ -269,3 +280,105 @@ def test_a_transport_error_logs_a_warning_without_a_status(
     assert line["request_id"] == "req-down"
     assert line["status_code"] is None
     assert line["error"] == "ConnectError: refused"
+
+
+# --- Tracing ------------------------------------------------------------------
+
+TRACEPARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+TRACE_ID = 0x0AF7651916CD43DD8448EB211C80319C
+
+
+def _traced_message(**changes: Any) -> OutboxMessage:
+    return dataclasses.replace(_message(), **{"traceparent": TRACEPARENT, **changes})
+
+
+def test_the_delivery_span_joins_the_trace_stored_on_the_event(
+    spans: InMemorySpanExporter,
+) -> None:
+    seen, transport = _capture()
+    endpoint, message = _endpoint(), _traced_message(attempts=2, request_id="req-7")
+    with _sender(transport) as client:
+        instrument_httpx_client(client)
+        make_sender(client, "w1")(endpoint, message)
+
+    by_name = {s.name: s for s in spans.get_finished_spans()}
+    deliver = by_name["webhook.deliver authorization.captured"]
+    assert deliver.kind == SpanKind.CONSUMER
+    assert _ctx(deliver).trace_id == TRACE_ID
+    assert deliver.parent is not None
+    assert deliver.parent.span_id == 0xB7AD6B7169203331
+    attributes = dict(deliver.attributes or {})
+    assert attributes["authz.event_id"] == str(message.id)
+    assert attributes["authz.endpoint_id"] == str(endpoint.id)
+    assert attributes["authz.delivery_attempt"] == 3
+    assert attributes["authz.request_id"] == "req-7"
+    assert attributes["authz.webhook_status_code"] == 204
+    assert deliver.status.status_code == StatusCode.UNSET
+
+    # The HTTP POST is its child, and tells the customer about the trace.
+    [http] = [s for s in spans.get_finished_spans() if s.kind == SpanKind.CLIENT]
+    assert http.parent is not None and http.parent.span_id == _ctx(deliver).span_id
+    _version, trace_id, span_id, _flags = seen[0].headers["traceparent"].split("-")
+    assert int(trace_id, 16) == TRACE_ID
+    assert int(span_id, 16) == _ctx(http).span_id
+
+
+def test_traceparent_is_sent_but_not_signed() -> None:
+    """The signed body is the customer contract; the header rides alongside."""
+    seen, transport = _capture()
+    endpoint, message = _endpoint(), _traced_message()
+    with _sender(transport) as client:
+        make_sender(client, "w1")(endpoint, message)
+    [request] = seen
+    assert request.content == event_body(message)
+    verify(endpoint.secret, dict(request.headers), request.content)
+
+
+def test_a_failed_delivery_marks_its_span_as_an_error(
+    spans: InMemorySpanExporter,
+) -> None:
+    transport = httpx.MockTransport(lambda _request: httpx.Response(503))
+    with _sender(transport) as client, pytest.raises(DeliveryError):
+        make_sender(client, "w1")(_endpoint(), _traced_message())
+    [deliver] = spans.get_finished_spans()
+    assert deliver.status.status_code == StatusCode.ERROR
+    assert dict(deliver.attributes or {})["authz.webhook_status_code"] == 503
+
+
+def test_a_transport_error_marks_its_span_as_an_error(
+    spans: InMemorySpanExporter,
+) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    with _sender(httpx.MockTransport(refuse)) as client, pytest.raises(DeliveryError):
+        make_sender(client, "w1")(_endpoint(), _traced_message())
+    [deliver] = spans.get_finished_spans()
+    assert deliver.status.status_code == StatusCode.ERROR
+    assert "authz.webhook_status_code" not in dict(deliver.attributes or {})
+
+
+def test_an_event_without_trace_context_starts_its_own_trace(
+    spans: InMemorySpanExporter,
+) -> None:
+    """Events written before tracing (or with it off) are still delivered."""
+    _seen, transport = _capture()
+    with _sender(transport) as client:
+        make_sender(client, "w1")(_endpoint(), _message())
+    [deliver] = spans.get_finished_spans()
+    assert deliver.parent is None
+    assert _ctx(deliver).trace_id != TRACE_ID
+
+
+def test_an_unsampled_authorization_leaves_its_delivery_unsampled(
+    spans: InMemorySpanExporter,
+) -> None:
+    seen, transport = _capture()
+    with _sender(transport) as client:
+        instrument_httpx_client(client)
+        make_sender(client, "w1")(
+            _endpoint(), _traced_message(traceparent=TRACEPARENT[:-2] + "00")
+        )
+    assert spans.get_finished_spans() == ()
+    # The customer still gets the (unsampled) context, as W3C intends.
+    assert seen[0].headers["traceparent"].endswith("-00")

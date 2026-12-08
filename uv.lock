@@ -100,6 +100,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "card-network-simulator" },
+    { name = "opentelemetry-proto" },
     { name = "pyright" },
     { name = "pytest" },
     { name = "pytest-repeat" },
@@ -128,6 +129,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "card-network-simulator", editable = "simulator" },
+    { name = "opentelemetry-proto", specifier = ">=1.45.2" },
     { name = "pyright", specifier = ">=1.1.414" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-repeat", specifier = ">=0.9.4" },
