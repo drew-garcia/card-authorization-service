@@ -6,6 +6,8 @@ easy to read back a line at a time (`jq`, pandas, or a loop over the file).
 Line types, told apart by "type":
 - "run": the first line. Run id, seed, base URL and the whole config.
 - "attempt": one HTTP request and its response, or the error instead.
+- "stand_in": the network deciding a swipe by itself because the server
+  didn't answer in time; its advice follows as "advice" attempts.
 - "summary": the last line, the same numbers the simulator prints.
 
 Only the event loop thread writes, one whole line per call, so lines never
@@ -23,10 +25,13 @@ from typing import Any, Literal, Self
 # Request kinds, as they appear in the log.
 # swipe/capture/reversal: the network's original request (and its retries).
 # duplicate_*: the network sending the same request again on purpose.
+# advice: the network's stand-in decision, sent after it stood in.
 # health, card, balance: the simulator's own setup and final checks.
 Kind = Literal[
     "swipe",
     "duplicate_swipe",
+    "advice",
+    "duplicate_advice",
     "capture",
     "duplicate_capture",
     "reversal",
@@ -110,6 +115,30 @@ class Recorder:
                 error=error,
                 latency_ms=latency_ms,
             )
+        )
+
+    def stand_in(
+        self,
+        *,
+        network_id: str,
+        advice_id: str,
+        card_index: int,
+        decision: str,
+        amount_cents: int,
+    ) -> None:
+        """The network decided this swipe itself. The invariant checker
+        (authz-check-invariants --log) checks each one was recorded."""
+        self._write(
+            {
+                "type": "stand_in",
+                "ts": datetime.now(UTC).isoformat(),
+                "elapsed_ms": round(self.elapsed_ms(), 1),
+                "network_id": network_id,
+                "advice_id": advice_id,
+                "card_index": card_index,
+                "decision": decision,
+                "amount_cents": amount_cents,
+            }
         )
 
     def summary(self, summary: dict[str, Any]) -> None:

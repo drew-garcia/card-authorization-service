@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from authz.api import authorizations, cards, health, holds, webhooks
+from authz.api import advices, authorizations, cards, health, holds, webhooks
 from authz.api.middleware import RequestIdMiddleware
 from authz.logging import configure_logging
 from authz.settings import get_settings
@@ -28,5 +28,6 @@ app.add_middleware(RequestIdMiddleware)
 app.include_router(cards.router)
 app.include_router(authorizations.router)
 app.include_router(holds.router)
+app.include_router(advices.router)
 app.include_router(webhooks.router)
 app.include_router(health.router)

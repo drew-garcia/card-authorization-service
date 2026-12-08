@@ -7,6 +7,10 @@
 - A capture or reversal of a fresh pending hold is accepted.
 - Money: each card ends at initial - approved + released, counting each
   network ID once however many times it was sent.
+- Stand-in: when the network decided a swipe itself, its decision is final,
+  whatever the server had decided: the card is debited only if the network
+  approved, once its advice is answered. The server must accept every
+  advice; refusing one is a violation.
 
 A card is only balance-checked when every request touching it got a
 definite answer. After a timeout with no successful retry we don't know
@@ -52,6 +56,9 @@ class Tracker:
     # balance. Reported, but not failures of the service's guarantees.
     warnings: list[str] = field(default_factory=list[str])
     decisions: Counter[str] = field(default_factory=Counter[str])
+    # Stand-in decisions by decision, and how the server reconciled them.
+    stand_ins: Counter[str] = field(default_factory=Counter[str])
+    advice_outcomes: Counter[str] = field(default_factory=Counter[str])
     # Network ID -> the card it touches, registered before the first send.
     _card_of: dict[str, int] = field(default_factory=dict[str, int])
     # Network ID -> its first 2xx body. Later 2xx bodies must equal it.
@@ -91,6 +98,59 @@ class Tracker:
                 f"({self._first_ok[network_id]!r} then {outcome.body!r})"
             )
         return False
+
+    def answered(self, network_id: str) -> bool:
+        """True once any copy of this request got a definite answer."""
+        return network_id in self._resolved
+
+    def stood_in(self, network_id: str, advice_id: str, card_index: int) -> None:
+        """The network decided this swipe itself; its advice now settles it.
+
+        The swipe's own answer no longer matters for the money (a late
+        answer is still checked for idempotency, see late_swipe), so the
+        card's certainty now rests on the advice getting an answer.
+        """
+        self._card_of.pop(network_id, None)
+        self.expect(advice_id, card_index)
+
+    def late_swipe(self, network_id: str, outcome: Outcome) -> None:
+        """An answer to a swipe the network has already stood in for.
+
+        Checked like any answer (a repeat must get the original response),
+        but it moves no money in the books: the advice does.
+        """
+        self._observe(network_id, outcome)
+
+    def advice(
+        self,
+        advice_id: str,
+        card_index: int,
+        amount_cents: int,
+        decision: str,
+        outcome: Outcome,
+    ) -> str | None:
+        """Record an advice's answer. Returns the authorization id the first
+        time a stand-in approval is accepted, which is when to settle it."""
+        first = self._observe(advice_id, outcome)
+        if outcome.definite and outcome.status != 200:
+            self.violations.append(
+                f"{advice_id}: the server refused a stand-in advice "
+                f"({outcome.status} {outcome.body!r})"
+            )
+            return None
+        if not first:
+            return None
+        body: dict[str, Any] = outcome.body
+        if body.get("decision") != decision:
+            self.violations.append(
+                f"{advice_id}: advised {decision}, recorded {body.get('decision')}"
+            )
+            return None
+        self.advice_outcomes[body.get("outcome", "?")] += 1
+        if decision != "approved":
+            return None
+        self.books[card_index].debited_cents += amount_cents
+        return str(body["authorization_id"])
 
     def authorization(
         self, network_id: str, card_index: int, amount_cents: int, outcome: Outcome
@@ -176,6 +236,7 @@ def summarize(
     cards_checked: int,
     abandoned: int,
     interrupted: bool,
+    stand_in: bool = False,
 ) -> dict[str, Any]:
     by_kind: dict[str, Counter[str]] = {}
     latencies: dict[str, list[float]] = {}
@@ -187,6 +248,19 @@ def summarize(
     swipe_attempts = [a for a in attempts if a.kind == "swipe"]
     answered = sum(1 for a in swipe_attempts if a.status is not None)
     answer_rate = round(answered / len(swipe_attempts), 3) if swipe_attempts else None
+    advice_attempts = [a for a in attempts if a.kind == "advice"]
+    advice_answered = sum(1 for a in advice_attempts if a.status is not None)
+    advice_rate = (
+        round(advice_answered / len(advice_attempts), 3) if advice_attempts else None
+    )
+    # With stand-in on, unanswered swipes are the point: the network decides
+    # and the advices carry the decisions. The run is overloaded only if
+    # too few of those got through. A swipe answered in time needs no
+    # advice, so a run with no advices at all is fine.
+    if stand_in:
+        overloaded = advice_rate is not None and advice_rate < OVERLOAD_ANSWER_RATE
+    else:
+        overloaded = answer_rate is not None and answer_rate < OVERLOAD_ANSWER_RATE
     return {
         "target_rate": target_rate,
         # New swipes only (bursts included), per second of the swipe phase.
@@ -205,7 +279,11 @@ def summarize(
         # Share of swipe attempts (retries included) that got any answer
         # before the timeout. Low means the server was overloaded.
         "swipe_answer_rate": answer_rate,
-        "overloaded": answer_rate is not None and answer_rate < OVERLOAD_ANSWER_RATE,
+        "stand_in": stand_in,
+        "stand_ins": dict(tracker.stand_ins),
+        "advice_outcomes": dict(tracker.advice_outcomes),
+        "advice_answer_rate": advice_rate,
+        "overloaded": overloaded,
         "cards": len(tracker.cards),
         "cards_checked": cards_checked,
         "cards_uncertain": len(tracker.uncertain_cards()),

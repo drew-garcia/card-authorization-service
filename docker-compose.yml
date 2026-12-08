@@ -263,6 +263,84 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # Fault injection for the stand-in run (profile sim). A TCP proxy in front
+  # of the API: proxy "api" listens on 8001 (docker/toxiproxy/proxies.json),
+  # and its control API on 8474 is how the simulator adds and removes the
+  # latency toxic. Nothing is published to the host: only the simulator,
+  # inside the compose network, talks to it.
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    profiles: [sim]
+    command: ["-host=0.0.0.0", "-config=/config/proxies.json"]
+    volumes:
+      - ./docker/toxiproxy:/config:ro
+    healthcheck:
+      # The image has no shell; its own CLI lists the proxies over the API.
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: "no"
+
+  # One-off: `docker compose run --rm simulate-stand-in`. The same as
+  # simulate, but swipes go through Toxiproxy with 1.5 s of latency, longer
+  # than the network's 1 s timeout, so the network stands in: it approves up
+  # to $50 itself and sends POST /advices. Small balances ($10-$150) make
+  # some of those approvals overspend, which the checker reports in its own
+  # section, and leave room for every other reconciliation outcome too.
+  # design-notes/stand-in-advices.md. It EMPTIES authz_stack first.
+  simulate-stand-in:
+    image: card-authorization-service:tools
+    build:
+      context: .
+      target: tools
+    profiles: [sim]
+    environment:
+      <<: *app-env
+      SIM_SECONDS: ${SIM_SECONDS:-10}
+      SIM_SEED: ${SIM_SEED:-20261204}
+      SIM_RATE: ${SIM_RATE:-20}
+      SIM_CARDS: ${SIM_CARDS:-50}
+      SIM_LATENCY_MS: ${SIM_LATENCY_MS:-1500}
+      # downstream: the server decides on time and the network hears late.
+      # upstream: the swipe itself arrives late, often after its advice.
+      SIM_TOXIC_STREAM: ${SIM_TOXIC_STREAM:-downstream}
+      HOST_UID: ${HOST_UID:-1000}
+      HOST_GID: ${HOST_GID:-1000}
+    volumes:
+      - .:/repo:ro
+      - ./simulator-runs:/app/simulator-runs
+    command:
+      - bash
+      - -c
+      - >-
+        scripts/simulate_and_check.sh --reset
+        --api-url http://api:8000 --receiver-url http://receiver:9000 --repo /repo
+        --seconds "$$SIM_SECONDS" --seed "$$SIM_SEED" --out simulator-runs/compose-stand-in
+        --rate "$$SIM_RATE" --cards "$$SIM_CARDS"
+        --
+        --auth-url http://toxiproxy:8001 --stand-in-limit-cents 5000
+        --toxiproxy-api http://toxiproxy:8474 --toxic-latency-ms "$$SIM_LATENCY_MS"
+        --toxic-stream "$$SIM_TOXIC_STREAM" --balance 1000 15000;
+        status=$$?;
+        chown -R "$$HOST_UID:$$HOST_GID" simulator-runs/compose-stand-in 2>/dev/null;
+        exit $$status
+    depends_on:
+      api:
+        condition: service_healthy
+      delivery:
+        condition: service_healthy
+      hold-expiry:
+        condition: service_healthy
+      receiver:
+        condition: service_healthy
+      toxiproxy:
+        condition: service_healthy
+    restart: "no"
+
 volumes:
   pgdata:
   redisdata:

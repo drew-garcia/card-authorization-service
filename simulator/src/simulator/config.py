@@ -10,6 +10,10 @@ from pathlib import Path
 @dataclass(frozen=True, kw_only=True)
 class Config:
     base_url: str = "http://127.0.0.1:8000"
+    # Where swipes (POST /authorizations) go, if not base_url: for example a
+    # Toxiproxy in front of the API that slows only the live swipe path.
+    # Captures, reversals, advices and setup always use base_url.
+    auth_url: str | None = None
     cards: int = 100
     # Average new swipes per second (duplicates, retries, captures and
     # reversals come on top of this).
@@ -49,6 +53,29 @@ class Config:
     # Starting balance range of each card, in cents.
     balance_min_cents: int = 20_000
     balance_max_cents: int = 200_000
+
+    # Stand-in processing. None: off, a swipe with no answer is retried as
+    # above. Set: a swipe with no answer within `timeout` is never retried;
+    # the network decides by itself, approving amounts up to this limit and
+    # declining the rest, then tells the server with POST /advices.
+    stand_in_limit_cents: int | None = None
+    # Seconds from standing in to sending the advice.
+    advice_delay_min: float = 0.5
+    advice_delay_max: float = 2.0
+    # An advice is binding, so the network keeps sending it until it gets an
+    # answer: more attempts than a swipe, each with a longer timeout.
+    advice_timeout: float = 5.0
+    advice_max_attempts: int = 10
+
+    # Toxiproxy (https://github.com/Shopify/toxiproxy): if toxiproxy_api is
+    # set, a latency toxic is added to its `toxiproxy_proxy` proxy for the
+    # swipe phase and removed afterwards. downstream delays the answers (the
+    # server decides on time, the network hears late); upstream delays the
+    # requests (an advice can reach the server before its swipe).
+    toxiproxy_api: str | None = None
+    toxiproxy_proxy: str = "api"
+    toxic_latency_ms: int = 0
+    toxic_stream: str = "downstream"
 
     # Requests in flight at once. Past this, new requests queue in the
     # simulator (the wait is recorded as queued_ms, outside the timeout).
@@ -93,5 +120,19 @@ class Config:
             problems.append("capture, reversal and race shares must sum to <= 1")
         if not 1 <= self.balance_min_cents <= self.balance_max_cents:
             problems.append("balances need 1 <= min <= max")
+        if self.stand_in_limit_cents is not None and self.stand_in_limit_cents < 0:
+            problems.append("--stand-in-limit-cents can't be negative")
+        if not 0 <= self.advice_delay_min <= self.advice_delay_max:
+            problems.append("advice delays need 0 <= min <= max")
+        if self.advice_timeout <= 0:
+            problems.append("--advice-timeout must be positive")
+        if self.advice_max_attempts < 1:
+            problems.append("--advice-max-attempts must be at least 1")
+        if self.toxic_latency_ms < 0:
+            problems.append("--toxic-latency-ms can't be negative")
+        if self.toxic_stream not in ("downstream", "upstream"):
+            problems.append("--toxic-stream must be downstream or upstream")
+        if self.toxic_latency_ms and self.toxiproxy_api is None:
+            problems.append("--toxic-latency-ms needs --toxiproxy-api")
         if problems:
             raise ValueError("; ".join(problems))

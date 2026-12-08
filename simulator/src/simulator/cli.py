@@ -29,6 +29,11 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--base-url", default=defaults.base_url)
+    p.add_argument(
+        "--auth-url",
+        default=None,
+        help="send swipes here instead of --base-url (e.g. through Toxiproxy)",
+    )
     p.add_argument("--cards", type=int, default=defaults.cards)
     p.add_argument(
         "--rate", type=float, default=defaults.rate, help="new swipes per second"
@@ -65,6 +70,54 @@ def build_parser() -> argparse.ArgumentParser:
         default=(defaults.settle_delay_min, defaults.settle_delay_max),
         help="seconds from approval to capture or reversal",
     )
+    p.add_argument(
+        "--balance",
+        type=int,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        default=(defaults.balance_min_cents, defaults.balance_max_cents),
+        help="starting balance range of each card, in cents",
+    )
+    stand_in = p.add_argument_group(
+        "stand-in processing",
+        "When a swipe gets no answer within --timeout, the network decides "
+        "itself (approve up to the limit, decline the rest) and later sends "
+        "POST /advices. Off unless --stand-in-limit-cents is set.",
+    )
+    stand_in.add_argument(
+        "--stand-in-limit-cents", type=int, default=defaults.stand_in_limit_cents
+    )
+    stand_in.add_argument(
+        "--advice-delay",
+        type=float,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        default=(defaults.advice_delay_min, defaults.advice_delay_max),
+        help="seconds from standing in to sending the advice",
+    )
+    stand_in.add_argument(
+        "--advice-timeout", type=float, default=defaults.advice_timeout
+    )
+    stand_in.add_argument(
+        "--advice-max-attempts", type=int, default=defaults.advice_max_attempts
+    )
+    faults = p.add_argument_group(
+        "Toxiproxy",
+        "Add a latency toxic to a Toxiproxy proxy while swipes are sent.",
+    )
+    faults.add_argument(
+        "--toxiproxy-api", default=None, help="e.g. http://toxiproxy:8474"
+    )
+    faults.add_argument("--toxiproxy-proxy", default=defaults.toxiproxy_proxy)
+    faults.add_argument(
+        "--toxic-latency-ms", type=int, default=defaults.toxic_latency_ms
+    )
+    faults.add_argument(
+        "--toxic-stream",
+        choices=("downstream", "upstream"),
+        default=defaults.toxic_stream,
+        help="downstream delays answers, upstream delays requests",
+    )
     p.add_argument("--max-in-flight", type=int, default=defaults.max_in_flight)
     p.add_argument(
         "--drain-seconds",
@@ -85,6 +138,7 @@ def config_from_args(argv: list[str] | None = None) -> Config:
     args = build_parser().parse_args(argv)
     return Config(
         base_url=args.base_url,
+        auth_url=args.auth_url,
         cards=args.cards,
         rate=args.rate,
         seconds=args.seconds,
@@ -96,6 +150,17 @@ def config_from_args(argv: list[str] | None = None) -> Config:
         burst_chance=args.burst_chance,
         settle_delay_min=args.settle_delay[0],
         settle_delay_max=args.settle_delay[1],
+        balance_min_cents=args.balance[0],
+        balance_max_cents=args.balance[1],
+        stand_in_limit_cents=args.stand_in_limit_cents,
+        advice_delay_min=args.advice_delay[0],
+        advice_delay_max=args.advice_delay[1],
+        advice_timeout=args.advice_timeout,
+        advice_max_attempts=args.advice_max_attempts,
+        toxiproxy_api=args.toxiproxy_api,
+        toxiproxy_proxy=args.toxiproxy_proxy,
+        toxic_latency_ms=args.toxic_latency_ms,
+        toxic_stream=args.toxic_stream,
         max_in_flight=args.max_in_flight,
         drain_seconds=args.drain_seconds,
         out=args.out,
@@ -110,6 +175,12 @@ def print_report(report: Report) -> None:
         f"requests {s['requests']}, retries {s['retries']}, timeouts {s['timeouts']}"
     )
     print(f"decisions {json.dumps(s['decisions'])}")
+    if s["stand_in"]:
+        print(
+            f"stand-in {json.dumps(s['stand_ins'])}, advices answered "
+            f"{s['advice_answer_rate']}, server reconciled them as "
+            f"{json.dumps(s['advice_outcomes'])}"
+        )
     for kind, counts in s["by_kind"].items():
         latency = s["latency_ms"].get(kind, {})
         print(
@@ -125,7 +196,12 @@ def print_report(report: Report) -> None:
     for w in s["warnings"][:20]:
         print(f"warning: {w}")
     answer_rate = s["swipe_answer_rate"]
-    if s["overloaded"]:
+    if s["overloaded"] and s["stand_in"]:
+        print(
+            f"OVERLOADED: only {s['advice_answer_rate']:.0%} of advice attempts "
+            "were answered: the run fails"
+        )
+    elif s["overloaded"]:
         print(
             f"OVERLOADED: only {answer_rate:.0%} of swipe attempts were answered "
             f"within {s['timeout']}s, so the retries multiplied the load and "

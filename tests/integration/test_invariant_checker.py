@@ -7,6 +7,7 @@ checker reports exactly the rule that was broken.
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -22,28 +23,54 @@ MakeCard = Callable[[int], str]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _swipe_body(card_id: str, request_id: str, cents: int) -> dict[str, Any]:
+    return {
+        "network_request_id": request_id,
+        "card_id": card_id,
+        "amount_cents": cents,
+        "currency": "USD",
+        "merchant_name": "Corner Coffee",
+        "merchant_category_code": "5814",
+    }
+
+
 def _swipe(client: TestClient, card_id: str, request_id: str, cents: int) -> str:
     response = client.post(
-        "/authorizations",
-        json={
-            "network_request_id": request_id,
-            "card_id": card_id,
-            "amount_cents": cents,
-            "currency": "USD",
-            "merchant_name": "Corner Coffee",
-            "merchant_category_code": "5814",
-        },
+        "/authorizations", json=_swipe_body(card_id, request_id, cents)
     )
     assert response.status_code == 200
     return response.json()["authorization_id"]
+
+
+def _advise(
+    client: TestClient,
+    advice_id: str,
+    decision: str,
+    card_id: str,
+    request_id: str,
+    cents: int,
+) -> str:
+    """Send a stand-in advice; returns its outcome."""
+    response = client.post(
+        "/advices",
+        json={
+            "advice_id": advice_id,
+            "decision": decision,
+            "reason": "issuer_timeout",
+            "authorization": _swipe_body(card_id, request_id, cents),
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["outcome"]
 
 
 @pytest.fixture
 def every_kind_of_change(
     client: TestClient, engine: Engine, make_card: MakeCard
 ) -> None:
-    """Approvals, declines, full and partial captures, a reversal, an expiry
-    and a hold left pending: one of every row the checker looks at."""
+    """Approvals, declines, full and partial captures, a reversal, an expiry,
+    a hold left pending, and a stand-in advice of every outcome (two of them
+    overspending a card): one of every row the checker looks at."""
     card = make_card(10_000)
     to_expire = _swipe(client, card, "req-expire", 500)
     with Session(engine) as s:
@@ -75,6 +102,32 @@ def every_kind_of_change(
     ]:
         assert client.post(path, json=body).status_code == 200
 
+    # Stand-in advices, mostly on a card of their own that ends up negative.
+    low = make_card(1_000)
+    assert _advise(client, "adv-over", "approved", low, "req-adv-over", 3_000) == (
+        "created"
+    )
+    assert _advise(client, "adv-no", "declined", low, "req-adv-no", 100) == "created"
+    _swipe(client, low, "req-adv-override", 200)  # declined: the card is negative
+    assert (
+        _advise(client, "adv-override", "approved", low, "req-adv-override", 200)
+        == "approved_override"
+    )
+    _swipe(client, card, "req-adv-match", 300)
+    assert (
+        _advise(client, "adv-match", "approved", card, "req-adv-match", 300)
+        == "matched"
+    )
+    _swipe(client, card, "req-adv-release", 300)
+    assert (
+        _advise(client, "adv-release", "declined", card, "req-adv-release", 300)
+        == "released_hold"
+    )
+    assert (
+        _advise(client, "adv-unreconciled", "declined", card, "req-full", 2_000)
+        == "unreconciled"
+    )
+
 
 def _db_findings(engine: Engine, *, strict: bool = True) -> Findings:
     findings = Findings()
@@ -101,9 +154,9 @@ def test_every_rule_holds_after_every_kind_of_change(
 ) -> None:
     findings = _db_findings(engine)
     assert findings.ok, findings.render()
-    # Every database check ran; only advice_id (not built yet) is skipped.
+    # Every database check ran, advice_id's included.
     skipped = [c.name for c in findings.checks if c.status == Status.SKIP]
-    assert skipped == ["advice_id is a unique key"]
+    assert skipped == []
 
 
 def test_the_checker_is_read_only(every_kind_of_change: None, engine: Engine) -> None:
@@ -185,6 +238,7 @@ EVENT_KINDS = pytest.mark.parametrize(
         ("authorization.captured", "capture"),
         ("authorization.reversed", "reversal"),
         ("authorization.expired", "expired hold"),
+        ("authorization.advised", "advice"),
     ],
 )
 
@@ -232,13 +286,37 @@ def test_the_one_event_check_scales_linearly(engine: Engine) -> None:
     assert "SubPlan" not in plan, plan
 
 
+HOLD_CHECK = (
+    "an approval has exactly one matching hold; a decline has none "
+    "(unless an advice overrode it)"
+)
+# The hold of req-pending, the one swipe left pending with no advice.
+PENDING_HOLD_SQL = (
+    "{action} WHERE authorization_id = (SELECT id FROM authorizations "
+    "WHERE network_request_id = 'req-pending')"
+)
+
+
 def test_an_approval_without_a_hold_breaks_rule_2(
     every_kind_of_change: None, engine: Engine
 ) -> None:
-    _tamper(engine, "DELETE FROM holds WHERE status = 'pending'")
+    _tamper(engine, PENDING_HOLD_SQL.format(action="DELETE FROM holds"))
     failed = _failed(_db_findings(engine))
-    [message] = failed["an approval has exactly one matching hold; a decline has none"]
+    [message] = failed[HOLD_CHECK]
     assert message.startswith("approved authorization") and "0 hold(s)" in message
+
+
+def test_an_override_without_its_hold_breaks_rule_2(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    _tamper(
+        engine,
+        "DELETE FROM holds WHERE authorization_id = (SELECT authorization_id "
+        "FROM advices WHERE advice_id = 'adv-override')",
+    )
+    failed = _failed(_db_findings(engine))
+    [message] = failed[HOLD_CHECK]
+    assert message.startswith("overridden authorization") and "0 hold(s)" in message
 
 
 def test_a_captured_hold_without_a_capture_breaks_rule_2(
@@ -246,12 +324,93 @@ def test_a_captured_hold_without_a_capture_breaks_rule_2(
 ) -> None:
     _tamper(
         engine,
-        "UPDATE holds SET status = 'captured', captured_cents = amount_cents "
-        "WHERE status = 'pending'",
+        PENDING_HOLD_SQL.format(
+            action="UPDATE holds SET status = 'captured', captured_cents = amount_cents"
+        ),
     )
     failed = _failed(_db_findings(engine))
-    [message] = failed["a hold's status matches its captures and reversals"]
+    [message] = failed[HOLD_STATUS_CHECK]
     assert "is captured with 0 capture(s)" in message
+
+
+def test_a_voided_hold_without_a_releasing_advice_breaks_rule_2(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    _tamper(
+        engine, PENDING_HOLD_SQL.format(action="UPDATE holds SET status = 'voided'")
+    )
+    failed = _failed(_db_findings(engine))
+    messages = failed[HOLD_STATUS_CHECK]
+    assert any("is voided with" in m and "0 releasing advice(s)" in m for m in messages)
+
+
+HOLD_STATUS_CHECK = "a hold's status matches its captures and reversals"
+ADVICE_CHECK = (
+    "each advice matches its swipe, and its outcome follows from both decisions"
+)
+
+
+@pytest.mark.parametrize(
+    ("sql", "problem"),
+    [
+        (
+            "UPDATE advices SET outcome = 'matched' WHERE advice_id = 'adv-override'",
+            "outcome does not follow",
+        ),
+        (
+            (
+                "UPDATE advices SET amount_cents = amount_cents + 1 "
+                "WHERE advice_id = 'adv-match'"
+            ),
+            "another card, amount",
+        ),
+        (
+            (
+                "UPDATE advices SET overspend_cents = 1, review_reason = "
+                "'stand_in_overspend' WHERE advice_id = 'adv-match'"
+            ),
+            "overspend without a debit",
+        ),
+        (
+            "UPDATE advices SET review_reason = NULL WHERE advice_id = 'adv-over'",
+            "review_reason missing",
+        ),
+    ],
+)
+def test_an_advice_that_contradicts_its_swipe_breaks_rule_2(
+    every_kind_of_change: None, engine: Engine, sql: str, problem: str
+) -> None:
+    _tamper(engine, sql)
+    failed = _failed(_db_findings(engine))
+    assert any(problem in m for m in failed[ADVICE_CHECK]), failed
+
+
+def test_an_advised_event_that_misstates_its_advice_breaks_rule_2(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    _tamper(
+        engine,
+        "UPDATE outbox_events SET payload = jsonb_set(payload, '{overspend_cents}', "
+        "'0') WHERE event_type = 'authorization.advised' "
+        "AND payload->>'advice_id' = 'adv-over'",
+    )
+    failed = _failed(_db_findings(engine))
+    [message] = failed["event payloads match the rows they describe"]
+    assert message.startswith("advised event")
+
+
+def test_an_override_hold_from_another_transaction_breaks_rule_2(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    _tamper(
+        engine,
+        "UPDATE holds SET created_at = created_at + interval '1 second' "
+        "WHERE authorization_id = (SELECT authorization_id FROM advices "
+        "WHERE advice_id = 'adv-override')",
+    )
+    failed = _failed(_db_findings(engine))
+    messages = failed["each change and its writes share one transaction (equal now())"]
+    assert any("approved_override" in m for m in messages)
 
 
 def test_an_event_that_misstates_its_change_breaks_rule_2(
@@ -276,7 +435,78 @@ def test_a_balance_above_the_limit_breaks_rule_3(
     _tamper(engine, "UPDATE cards SET available_cents = limit_cents + 1")
     findings = _db_findings(engine)
     assert _failed_rules(findings) == {3}
-    assert "0 <= available <= limit on every card" in _failed(findings)
+    assert BOUNDS_CHECK in _failed(findings)
+
+
+BOUNDS_CHECK = "-(stand-in overspends) <= available <= limit on every card"
+
+
+def test_a_card_below_zero_is_fine_within_its_stand_in_overspends(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    with engine.connect() as conn:
+        [(available, overspent)] = conn.execute(
+            text(
+                "SELECT c.available_cents, SUM(v.overspend_cents) FROM cards c "
+                "JOIN advices v ON v.card_id = c.id WHERE v.overspend_cents > 0 "
+                "GROUP BY c.id"
+            )
+        ).all()
+    # 1,000 - 3,000 - 200: exactly as far below zero as its overspends.
+    assert available == -2_200 and overspent == 2_200
+    assert _db_findings(engine).ok
+
+
+def test_a_card_further_below_zero_than_its_overspends_breaks_rule_3(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    _tamper(
+        engine,
+        "UPDATE cards SET available_cents = available_cents - 1 "
+        "WHERE id IN (SELECT card_id FROM advices WHERE overspend_cents > 0)",
+    )
+    findings = _db_findings(engine)
+    assert _failed_rules(findings) == {3}
+    [message] = _failed(findings)[BOUNDS_CHECK]
+    assert "available -2201" in message and "stand-in overspends 2200" in message
+
+
+def test_a_negative_card_with_no_overspend_breaks_rule_3(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    """The main card has advices too, but none that overspent: its floor is 0."""
+    _tamper(
+        engine,
+        "UPDATE cards SET available_cents = -1 WHERE id NOT IN "
+        "(SELECT card_id FROM advices WHERE overspend_cents > 0)",
+    )
+    assert BOUNDS_CHECK in _failed(_db_findings(engine))
+
+
+# Fallback (stand-in) overspends: reported on their own, never a failure.
+
+
+def test_fallback_overspends_are_reported_separately(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    findings = _db_findings(engine)
+    fallback = findings.fallback
+    assert fallback is not None
+    assert (fallback.advices, fallback.overspending_advices) == (6, 2)
+    assert fallback.overspend_cents == 2_200
+    [card] = fallback.cards
+    assert card.overspend_cents == 2_200 and card.available_cents == -2_200
+    assert card.advice_ids == ["adv-over", "adv-override"]
+    assert fallback.flagged == {
+        "stand_in_overspend": 2,
+        "stand_in_override": 1,
+        "stand_in_unreconciled": 1,
+    }
+    assert findings.ok
+    text_report = findings.render()
+    assert "fallback (stand-in) overspends: 2 of 6 advice(s), 2200 cents" in text_report
+    assert text_report.endswith("all rules hold")
+    assert findings.to_json()["fallback_overspends"]["overspend_cents"] == 2_200
 
 
 # Rule 4

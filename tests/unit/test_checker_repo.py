@@ -260,6 +260,31 @@ def test_atomic_balance_updates_are_not_flagged(source: str) -> None:
     assert repo.scan_balance_writes(source, "ok.py") == []
 
 
+UNGUARDED_DEBIT = (
+    "def {name}():\n"
+    "    update(CardRow).where(CardRow.id == i)"
+    ".values(available_cents=col(CardRow.available_cents) - a)\n"
+)
+
+
+def test_only_the_stand_in_debit_may_skip_the_balance_guard() -> None:
+    allowed = UNGUARDED_DEBIT.format(name="_debit")
+    assert repo.scan_balance_writes(allowed, "src/authz/services/advices.py") == []
+    # The same code anywhere else, or in another function, is still flagged.
+    for source, filename in [
+        (allowed, "src/authz/services/authorizations.py"),
+        (UNGUARDED_DEBIT.format(name="_other"), "src/authz/services/advices.py"),
+    ]:
+        [problem] = repo.scan_balance_writes(source, filename)
+        assert "no WHERE guard" in problem
+
+
+def test_the_stand_in_debit_must_still_be_relative_to_the_column() -> None:
+    source = "def _debit():\n    update(CardRow).values(available_cents=balance - a)\n"
+    [problem] = repo.scan_balance_writes(source, "src/authz/services/advices.py")
+    assert "not computed from the column" in problem
+
+
 def test_the_service_code_passes_the_scan() -> None:
     findings = Findings()
     repo.check_balance_writes(REPO_ROOT / "src" / "authz", findings)

@@ -28,6 +28,13 @@
 #   the reset, and after each checker pass wait until delivery workers have
 #   sent it every event (python -m authz.simulator.stack). Needs running
 #   delivery workers. --repo: the repository the checker reads (default .).
+#
+# Anything after -- goes to the simulator as is, for example the stand-in
+# run (docker compose run --rm simulate-stand-in):
+#
+#   scripts/simulate_and_check.sh --reset ... -- --auth-url http://toxiproxy:8001 \
+#     --stand-in-limit-cents 5000 --toxiproxy-api http://toxiproxy:8474 \
+#     --toxic-latency-ms 1500
 
 set -euo pipefail
 
@@ -42,12 +49,14 @@ base=""
 api_url=""
 receiver_url=""
 repo=""
+extra_sim_args=()
 
 usage() {
-    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
     echo "flags: --seconds N  --seed N  --rate N  --cards N  --reset  --out DIR  --port N"
     echo "       --migrations-base REF"
     echo "       --api-url URL  --receiver-url URL  --repo DIR"
+    echo "       -- SIMULATOR FLAGS..."
 }
 
 while [[ $# -gt 0 ]]; do
@@ -63,6 +72,7 @@ while [[ $# -gt 0 ]]; do
         --api-url) api_url="${2%/}"; shift 2 ;;
         --receiver-url) receiver_url="${2%/}"; shift 2 ;;
         --repo) repo="$2"; shift 2 ;;
+        --) shift; extra_sim_args=("$@"); break ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -198,6 +208,8 @@ fi
 sim_args=(--base-url "$base_url" --seconds "$seconds" --seed "$seed" --out "$out/run.jsonl")
 if [[ -n "$rate" ]]; then sim_args+=(--rate "$rate"); fi
 if [[ -n "$cards" ]]; then sim_args+=(--cards "$cards"); fi
+# ${a[@]+"${a[@]}"}: an empty array under set -u, on older bash too.
+sim_args+=(${extra_sim_args[@]+"${extra_sim_args[@]}"})
 
 echo "== simulating for ${seconds}s (seed $seed${rate:+, $rate swipes/s}${cards:+, $cards cards})"
 sim_status=0

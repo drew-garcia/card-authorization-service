@@ -59,7 +59,14 @@ class Card(BaseModel):
 # Literal types give a closed set of values: pyright flags typos, and /docs
 # lists the allowed strings in the response schema.
 Decision = Literal["approved", "declined"]
-DeclineReason = Literal["insufficient_funds", "card_not_found", "velocity_exceeded"]
+DeclineReason = Literal[
+    "insufficient_funds",
+    "card_not_found",
+    "velocity_exceeded",
+    # Not ours: the network declined it while standing in for us, and the
+    # advice reached us before (or instead of) the swipe itself.
+    "stand_in_declined",
+]
 # Why an approval was flagged for review (authorizations.review_reason).
 ReviewReason = Literal["velocity_unchecked"]
 
@@ -79,7 +86,9 @@ class AuthorizationResponse(BaseModel):
 
 
 # A hold's state. Only pending can change; the other four are final.
-HoldStatus = Literal["pending", "captured", "partially_captured", "reversed", "expired"]
+HoldStatus = Literal[
+    "pending", "captured", "partially_captured", "reversed", "expired", "voided"
+]
 
 
 class CaptureRequest(BaseModel):
@@ -136,6 +145,7 @@ EventType = Literal[
     "authorization.captured",
     "authorization.reversed",
     "authorization.expired",
+    "authorization.advised",
 ]
 
 # Event bodies are a contract with consumers: change one by adding a new
@@ -200,6 +210,79 @@ class AuthorizationExpired(BaseModel):
     authorization_id: UUID
     hold_id: UUID
     card_id: UUID
+    released_cents: int
+
+
+# Stand-in advices. AdviceOutcome and AdviceReviewReason mirror ADVICE_OUTCOMES
+# and ADVICE_REVIEW_REASONS in models.py; the unit tests check they match.
+#
+# How an advice was reconciled with what we had (design-notes/stand-in-advices.md):
+#   created            we had no record of the swipe; the advice created it
+#   matched            we had decided the same way; nothing moved
+#   approved_override  we had declined, the network approved: debited now
+#   released_hold      we had approved, the network declined: hold voided
+#   unreconciled       the network declined, but our hold was already
+#                      settled, so nothing could be undone automatically
+AdviceOutcome = Literal[
+    "created", "matched", "approved_override", "released_hold", "unreconciled"
+]
+AdviceReviewReason = Literal[
+    "stand_in_overspend", "stand_in_override", "stand_in_unreconciled"
+]
+
+
+class AdviceRequest(BaseModel):
+    """The card network telling us what it decided while standing in for us.
+
+    authorization is the swipe exactly as the network sent it to us (or
+    tried to), so an advice and the swipe it is about hash the same way.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, frozen=True)
+
+    # Idempotency key from the network (hard rule 4).
+    advice_id: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+    decision: Decision
+    # Why the network stood in. Only one reason today: we didn't answer in time.
+    reason: Literal["issuer_timeout"]
+    authorization: AuthorizationRequest
+
+
+class AdviceResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    advice_id: str
+    authorization_id: UUID
+    network_request_id: str
+    card_id: UUID
+    amount_cents: int
+    decision: Decision
+    outcome: AdviceOutcome
+    # How far past zero this advice took the card's balance.
+    overspend_cents: int
+    review_reason: AdviceReviewReason | None
+
+
+class AuthorizationAdvised(BaseModel):
+    """Payload of authorization.advised: the network's stand-in decision, recorded."""
+
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: Literal[1] = 1
+    authorization_id: UUID
+    # Our id for the advice row; advice_id is the network's.
+    advice_record_id: UUID
+    advice_id: str
+    network_request_id: str
+    card_id: UUID
+    amount_cents: int
+    decision: Decision
+    outcome: AdviceOutcome
+    overspend_cents: int
+    review_reason: AdviceReviewReason | None
+    # Set when outcome is released_hold: the hold that was voided and the
+    # cents given back to the card.
+    hold_id: UUID | None
     released_cents: int
 
 

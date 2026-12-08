@@ -48,6 +48,77 @@ class CheckResult:
         return Status.FAIL if self.violation_count else Status.PASS
 
 
+# Cards listed in full in the fallback section; the totals cover all of them.
+MAX_CARDS_LISTED = 20
+
+
+@dataclass(frozen=True)
+class CardOverspend:
+    card_id: str
+    overspend_cents: int
+    available_cents: int
+    advice_ids: list[str]
+
+
+@dataclass
+class FallbackReport:
+    """Stand-in (fallback) advices: money the network spent that we didn't have.
+
+    Not a rule. The network's stand-in decision is binding, so an overspend
+    is expected under issuer timeouts; it is reported, separately, so a
+    human can review it, and never fails the check. Rule 3 still bounds
+    every negative balance by these overspends.
+    """
+
+    advices: int = 0
+    overspending_advices: int = 0
+    overspend_cents: int = 0
+    # Worst first, at most MAX_CARDS_LISTED of them.
+    cards: list[CardOverspend] = field(default_factory=list[CardOverspend])
+    cards_total: int = 0
+    # Every advice flagged for review, by reason (overspends included).
+    flagged: dict[str, int] = field(default_factory=dict[str, int])
+
+    def render(self) -> list[str]:
+        header = (
+            f"fallback (stand-in) overspends: {self.overspending_advices} of "
+            f"{self.advices} advice(s), {self.overspend_cents} cents on "
+            f"{self.cards_total} card(s)  [reported, not a rule]"
+        )
+        lines = [header]
+        for c in self.cards:
+            ids = ", ".join(c.advice_ids)
+            lines.append(
+                f"    card {c.card_id}: overspent {c.overspend_cents}, "
+                f"available now {c.available_cents} ({ids})"
+            )
+        hidden = self.cards_total - len(self.cards)
+        if hidden > 0:
+            lines.append(f"    ... and {hidden} more card(s)")
+        if self.flagged:
+            reasons = ", ".join(f"{r} {n}" for r, n in sorted(self.flagged.items()))
+            lines.append(f"    flagged for review: {reasons}")
+        return lines
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "advices": self.advices,
+            "overspending_advices": self.overspending_advices,
+            "overspend_cents": self.overspend_cents,
+            "cards_total": self.cards_total,
+            "cards": [
+                {
+                    "card_id": c.card_id,
+                    "overspend_cents": c.overspend_cents,
+                    "available_cents": c.available_cents,
+                    "advice_ids": c.advice_ids,
+                }
+                for c in self.cards
+            ],
+            "flagged": self.flagged,
+        }
+
+
 @dataclass
 class Findings:
     """Every check that ran, was skipped, or failed, in the order they ran."""
@@ -55,6 +126,8 @@ class Findings:
     checks: list[CheckResult] = field(default_factory=list[CheckResult])
     # Things worth saying that aren't violations, such as an unfinished log.
     notes: list[str] = field(default_factory=list[str])
+    # Stand-in advices, reported on their own. None until the database is read.
+    fallback: FallbackReport | None = None
 
     def ran(self, rule: int, name: str, violations: Iterable[str]) -> None:
         """Record a check that ran. An empty `violations` means it passed."""
@@ -101,6 +174,8 @@ class Findings:
                 hidden = c.violation_count - len(c.messages)
                 if hidden > 0:
                     lines.append(f"            ... and {hidden} more")
+        if self.fallback is not None:
+            lines.extend(self.fallback.render())
         for note in self.notes:
             lines.append(f"note: {note}")
         failed = [r for r in RULES if self.rule_status(r) == Status.FAIL]
@@ -131,6 +206,9 @@ class Findings:
                 }
                 for rule, title in RULES.items()
             },
+            "fallback_overspends": (
+                None if self.fallback is None else self.fallback.to_json()
+            ),
             "notes": self.notes,
         }
 

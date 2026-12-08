@@ -53,6 +53,24 @@ class ShardedClient:
         return await next(self._next).request(method, url, json=json)
 
 
+class RoutedClient:
+    """Sends requests for some paths through another client.
+
+    Used to put only the swipe path (POST /authorizations) behind Toxiproxy,
+    while captures, reversals, advices and setup go straight to the API.
+    """
+
+    def __init__(self, default: Requester, routes: dict[str, Requester]) -> None:
+        self._default = default
+        self._routes = routes
+
+    async def request(
+        self, method: str, url: str, *, json: Any = None
+    ) -> httpx.Response:
+        client = self._routes.get(url, self._default)
+        return await client.request(method, url, json=json)
+
+
 @dataclass(frozen=True)
 class Outcome:
     """How a request ended, after any retries."""
@@ -117,6 +135,7 @@ class Sender:
         body: Any = None,
         retry: bool = True,
         timeout: float | None = None,
+        max_attempts: int | None = None,
         log_response: bool = True,
     ) -> Outcome:
         """Send until a definite answer, or until the attempts run out.
@@ -129,7 +148,7 @@ class Sender:
         """
         policy = self._policy
         limit = timeout if timeout is not None else policy.timeout
-        attempts = policy.max_attempts if retry else 1
+        attempts = (max_attempts or policy.max_attempts) if retry else 1
         status: int | None = None
         payload: Any = None
         for attempt in range(1, attempts + 1):

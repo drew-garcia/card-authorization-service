@@ -18,7 +18,8 @@ The rules:
    change, and every event points to a change that exists. Each
    authorization has at most one approved/declined event, matching its
    decision; each capture and reversal at most one event; each hold at most
-   one expired event, and only if it is expired. "At most", not "exactly":
+   one expired event, and only if it is expired; each stand-in advice at
+   most one advised event, on its authorization. "At most", not "exactly":
    rows written before the outbox existed have no event (there was no
    backfill). The tests start from an empty database, so they also check
    the counts are equal.
@@ -193,6 +194,17 @@ _OUTBOX_CHECKS = [
     ),
     (
         """
+        SELECT v.id, COUNT(o.id)
+        FROM advices v
+        JOIN outbox_events o ON o.event_type = 'authorization.advised'
+         AND o.payload->>'advice_record_id' = v.id::text
+        GROUP BY v.id, v.authorization_id
+        HAVING COUNT(o.id) > 1 OR bool_or(o.aggregate_id <> v.authorization_id)
+        """,
+        "advice {id} has {count} advised events, or one on another authorization",
+    ),
+    (
+        """
         SELECT o.id, 1
         FROM outbox_events o
         WHERE NOT CASE o.event_type
@@ -202,6 +214,9 @@ _OUTBOX_CHECKS = [
                 (SELECT 1 FROM reversals r WHERE r.id::text = o.payload->>'reversal_id')
             WHEN 'authorization.expired' THEN EXISTS
                 (SELECT 1 FROM holds h WHERE h.id::text = o.payload->>'hold_id')
+            WHEN 'authorization.advised' THEN EXISTS
+                (SELECT 1 FROM advices v
+                 WHERE v.id::text = o.payload->>'advice_record_id')
             ELSE EXISTS
                 (SELECT 1 FROM authorizations a WHERE a.id = o.aggregate_id)
         END

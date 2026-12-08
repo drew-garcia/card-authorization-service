@@ -315,7 +315,8 @@ def outbox_counts(engine: Engine) -> OutboxCounts:
                       ('authorization.captured', (SELECT COUNT(*) FROM captures)),
                       ('authorization.reversed', (SELECT COUNT(*) FROM reversals)),
                       ('authorization.expired',
-                       (SELECT COUNT(*) FROM holds WHERE status = 'expired'))
+                       (SELECT COUNT(*) FROM holds WHERE status = 'expired')),
+                      ('authorization.advised', (SELECT COUNT(*) FROM advices))
                     ) AS t(event_type, changes)
                     """
                 )
