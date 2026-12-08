@@ -1,0 +1,25 @@
+# Prometheus for the Compose stack (design-notes/metrics.md).
+#
+# Every 5 s it scrapes the API's /metrics (one target: the api container
+# sums its uvicorn workers itself, in prometheus_client's multiprocess mode)
+# and each delivery worker's metrics port. Delivery runs as several
+# replicas; Docker's DNS answers the service name with one address per
+# replica, so dns_sd_configs finds them all, and a scale up or down shows up
+# within the refresh interval.
+global:
+  scrape_interval: 5s
+  # Shorter than the interval, so one slow scrape can't overlap the next.
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ["api:8000"]
+
+  - job_name: delivery
+    dns_sd_configs:
+      - names: ["delivery"]
+        type: A
+        port: 9100
+        refresh_interval: 5s

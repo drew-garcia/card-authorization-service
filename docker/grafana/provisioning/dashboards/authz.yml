@@ -1,0 +1,11 @@
+# Loads every dashboard JSON in /var/lib/grafana/dashboards (the committed
+# docker/grafana/dashboards, mounted read-only). Edits in the UI can't be
+# saved over it: change the JSON in the repository instead.
+apiVersion: 1
+providers:
+  - name: authz
+    folder: Card authorization
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

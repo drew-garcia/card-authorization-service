@@ -1,12 +1,15 @@
 """FastAPI application entry point."""
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
+from authz import metrics
 from authz.api import advices, authorizations, cards, health, holds, webhooks
+from authz.api import metrics as metrics_route
 from authz.api.load_shedding import LoadShedMiddleware
 from authz.api.middleware import RequestIdMiddleware
 from authz.logging import configure_logging
@@ -25,6 +28,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     Tracing too: each worker process needs its own exporter thread, and
     with `--workers` the lifespan runs in each one. After `yield` (shutdown)
     the spans still queued are flushed before the process exits.
+
+    Metrics: on a clean shutdown the process drops its live gauges (the
+    circuit breaker state), so a stopped worker doesn't linger on the
+    dashboard as a breaker stuck in its last state. Its counters stay in
+    the totals (design-notes/metrics.md).
     """
     settings = get_settings()
     configure_logging(settings.log_level)
@@ -33,6 +41,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         shutdown_tracing()
+        metrics.mark_process_dead(os.getpid())
 
 
 app = FastAPI(title="Card authorization service", lifespan=lifespan)
@@ -60,3 +69,4 @@ app.include_router(holds.router)
 app.include_router(advices.router)
 app.include_router(webhooks.router)
 app.include_router(health.router)
+app.include_router(metrics_route.router)

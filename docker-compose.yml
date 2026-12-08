@@ -1,6 +1,7 @@
 # The whole stack: Postgres, Redis, migrations, the API (4 workers), 2 delivery
 # workers, the hold expiry worker, the fake customer that receives webhooks,
-# and Jaeger, which collects their traces (UI on http://localhost:16686).
+# Jaeger, which collects their traces (UI on http://localhost:16686), and
+# Prometheus and Grafana for metrics (dashboard on http://localhost:3000).
 # Spec and edge cases: design-notes/compose-stack.md.
 #
 #   docker compose run --rm --build simulate   # everything, then simulate and check (exit 0 = pass)
@@ -128,6 +129,62 @@ services:
       retries: 10
     restart: unless-stopped
 
+  # Metrics: Prometheus scrapes the API's /metrics (all 4 workers, summed)
+  # and each delivery replica's :9100 every 5 s (docker/prometheus/
+  # prometheus.yml). UI on http://localhost:9090. Like Jaeger, nothing waits
+  # for it: if it's down, the stack runs on and the dashboard has a gap.
+  # Short retention and no volume: a dev stack's metrics are worth a day.
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-1d}
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
+    healthcheck:
+      # The image is busybox-based and has wget.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # The dashboard: http://localhost:3000, "Card authorization" (also the home
+  # page). The data source and the dashboard are provisioned from
+  # docker/grafana, so a fresh container needs no clicking; edit the
+  # committed JSON (docker/grafana/dashboards/authz.json), not the UI.
+  # Anonymous visitors can view; the admin login is for this machine only,
+  # like the Postgres password, and only needed to explore or edit.
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/authz.json
+      # No phoning home from a dev stack.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+      start_interval: 1s
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
   # One-off: create authz_stack if it's missing. docker/initdb only runs on a
   # brand-new volume, so an existing pgdata volume never got it from there.
   stack-db:
@@ -159,6 +216,16 @@ services:
 
   api:
     <<: *app
+    environment:
+      <<: *app-env
+      # Metrics (design-notes/metrics.md). The 4 uvicorn workers are separate
+      # processes; prometheus_client's multiprocess mode has each one write
+      # its values to files here, and GET /metrics adds them up. A tmpfs is
+      # empty every time the container starts, so a restart never mixes in
+      # an old run's files (the docs require a clean directory at startup).
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus
+    tmpfs:
+      - /tmp/prometheus:mode=1777,size=64m
     command:
       - uvicorn
       - authz.main:app
@@ -199,6 +266,9 @@ services:
     environment:
       <<: *app-env
       HEARTBEAT_FILE: /tmp/heartbeat
+      # Its own /metrics on this port, inside the compose network only;
+      # Prometheus finds every replica through Docker's DNS.
+      METRICS_PORT: "9100"
     deploy:
       replicas: ${DELIVERY_REPLICAS:-2}
     # On SIGTERM a worker finishes the batch in hand before it exits; a batch

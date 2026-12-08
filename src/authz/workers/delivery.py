@@ -24,6 +24,7 @@ import socket
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from types import FrameType
 
 import httpx
@@ -31,6 +32,7 @@ from opentelemetry.trace import Span, SpanKind
 from sqlalchemy import Engine
 from sqlmodel import Session
 
+from authz import metrics
 from authz.db import get_engine
 from authz.logging import bind_request_id, configure_logging
 from authz.services.delivery import (
@@ -51,6 +53,7 @@ from authz.tracing import (
     tracer,
 )
 from authz.workers.heartbeat import supervise
+from authz.workers.metrics import serve_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +148,9 @@ def make_sender(client: httpx.Client, worker_id: str) -> Send:
                 status = response.status_code
             span.set_attribute("authz.webhook_status_code", status)
         except httpx.HTTPError as exc:
+            metrics.WEBHOOK_ATTEMPTS.labels(
+                outcome="failed", status_class="error"
+            ).inc()
             _log_attempt(
                 logging.WARNING,
                 "webhook delivery failed",
@@ -155,6 +161,9 @@ def make_sender(client: httpx.Client, worker_id: str) -> Send:
             )
             raise DeliveryError(f"{type(exc).__name__}: {exc}") from exc
         if not 200 <= status < 300:
+            metrics.WEBHOOK_ATTEMPTS.labels(
+                outcome="failed", status_class=metrics.status_class(status)
+            ).inc()
             _log_attempt(
                 logging.WARNING,
                 "webhook delivery failed",
@@ -164,12 +173,28 @@ def make_sender(client: httpx.Client, worker_id: str) -> Send:
                 error=f"HTTP {status}",
             )
             raise DeliveryError(f"HTTP {status}", status_code=status)
+        metrics.WEBHOOK_ATTEMPTS.labels(
+            outcome="delivered", status_class=metrics.status_class(status)
+        ).inc()
+        metrics.WEBHOOK_EVENT_LAG.observe(event_lag_seconds(message))
         _log_attempt(
             logging.INFO, "webhook delivered", fields, started, status_code=status
         )
         return status
 
     return send
+
+
+def event_lag_seconds(message: OutboxMessage, now: datetime | None = None) -> float:
+    """Seconds from the event being written to now (its delivery), never negative.
+
+    created_at comes from Postgres's clock and now from this machine's; in
+    Compose they are the same clock, but a skewed worker could read a fresh
+    event as written in the future, so the result is clamped at 0. (The
+    oldest-waiting gauge avoids the question by computing ages in SQL.)
+    """
+    now = now if now is not None else datetime.now(UTC)
+    return max((now - message.created_at).total_seconds(), 0.0)
 
 
 def _log_attempt(
@@ -224,6 +249,8 @@ def run(engine: Engine, settings: Settings, send: Send, stop: threading.Event) -
             stop.wait(settings.delivery_poll_interval_seconds)
             continue
         total += result.delivered
+        if result.dead:
+            metrics.WEBHOOK_DEAD.inc(result.dead)
         if result.delivered:
             logger.info("delivered %d events", result.delivered)
         if result.failed and not result.dead:
@@ -271,6 +298,9 @@ def main() -> None:
         settings.delivery_batch_size,
     )
     engine = get_engine()
+    if settings.metrics_port is not None:
+        # A daemon thread: it never holds up shutdown.
+        serve_metrics(settings.metrics_port, engine)
     totals = [0] * settings.delivery_concurrency
     # One client for the whole process, shared by the threads (httpx.Client
     # is thread-safe), so connections are kept alive and reused.

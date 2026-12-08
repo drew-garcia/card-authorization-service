@@ -1,0 +1,15 @@
+# Provisioned at startup, so a fresh Grafana needs no clicking. The fixed uid
+# is what the committed dashboard refers to.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      # Matches Prometheus's scrape_interval, so $__rate_interval spans at
+      # least four scrapes.
+      timeInterval: 5s

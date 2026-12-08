@@ -53,9 +53,10 @@ logger = logging.getLogger(__name__)
 # tracer is fine.
 tracer = trace.get_tracer("authz")
 
-# Health checks every few seconds would each be a trace; nobody wants those.
-# A comma-separated list of regexes, as the FastAPI instrumentation expects.
-EXCLUDED_URLS = "/healthz,/readyz"
+# Health checks and Prometheus scrapes every few seconds would each be a
+# trace; nobody wants those. A comma-separated list of regexes, as the
+# FastAPI instrumentation expects.
+EXCLUDED_URLS = "/healthz,/readyz,/metrics"
 
 # Database guards on outbox_events (see the migration). traceparent is 55
 # characters in version 00 of the W3C format; later versions may append
