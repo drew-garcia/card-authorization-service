@@ -95,7 +95,13 @@ async def _flood(
         ) -> tuple[int | str, float, Any]:
             started = time.perf_counter()
             try:
-                response = await client.post("/authorizations", json=body)
+                # The network ID as the request ID, so the test can pick its
+                # own lines out of the server log (see _server_durations).
+                response = await client.post(
+                    "/authorizations",
+                    json=body,
+                    headers={"X-Request-ID": body["network_request_id"]},
+                )
             except httpx.HTTPError as exc:
                 return type(exc).__name__, time.perf_counter() - started, None
             return response.status_code, time.perf_counter() - started, response.json()
@@ -116,8 +122,14 @@ async def _flood(
             await client.aclose()
 
 
-def _server_durations(log_path: Path, status: int) -> list[float]:
-    """duration_ms of each POST /authorizations the server logged with `status`."""
+def _server_durations(
+    log_path: Path, status: int, request_ids: set[str]
+) -> list[float]:
+    """duration_ms of this flood's POST /authorizations logged with `status`.
+
+    Only the lines for `request_ids`: the server, and so its log, is shared
+    by the whole module, and CI runs each test 10 times (--count 10).
+    """
     durations: list[float] = []
     for line in log_path.read_text().splitlines():
         try:
@@ -128,6 +140,7 @@ def _server_durations(log_path: Path, status: int) -> list[float]:
             entry.get("msg") == "request completed"
             and entry.get("path") == "/authorizations"
             and entry.get("status") == status
+            and entry.get("request_id") in request_ids
         ):
             durations.append(entry["duration_ms"])
     return durations
@@ -156,9 +169,10 @@ def test_a_flood_is_answered_fast_and_shed_swipes_have_no_effect(
     # On the server, as its middleware measured: a 503 costs well under a
     # millisecond, and an accepted swipe waits behind at most a few others
     # instead of behind the whole flood.
-    server_shed = _server_durations(log_path, 503)
-    server_accepted = _server_durations(log_path, 200)
+    server_shed = _server_durations(log_path, 503, set(ids))
+    server_accepted = _server_durations(log_path, 200, set(ids))
     assert len(server_shed) == statuses[503]
+    assert len(server_accepted) == statuses[200]
     assert max(server_shed) < 50, f"slowest 503 took {max(server_shed)} ms"
     assert _p99(server_accepted) < 1000, f"accepted p99 {_p99(server_accepted)} ms"
     # As the client saw it, the server's queue and the network round trip
