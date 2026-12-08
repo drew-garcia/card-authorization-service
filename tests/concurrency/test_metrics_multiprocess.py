@@ -47,6 +47,19 @@ def _samples(text: str, name: str) -> list[tuple[dict[str, str], float]]:
     ]
 
 
+def _totals(text: str) -> tuple[float, float]:
+    """(card_not_found decisions, timed decisions) in one scrape; 0 if absent."""
+    decisions = sum(
+        value
+        for labels, value in _samples(text, "authz_decisions_total")
+        if labels == {"decision": "declined", "decline_reason": "card_not_found"}
+    )
+    timed = sum(
+        value for _, value in _samples(text, "authz_decision_duration_seconds_count")
+    )
+    return decisions, timed
+
+
 async def _swipe_concurrently(base_url: str) -> None:
     # Unknown cards: a decline (card_not_found) with no card to set up, and
     # still a full trip through authorize() and the database.
@@ -56,7 +69,7 @@ async def _swipe_concurrently(base_url: str) -> None:
                 client.post(
                     "/authorizations",
                     json={
-                        "network_request_id": f"net-metrics-{i}",
+                        "network_request_id": f"net-metrics-{uuid4().hex[:12]}-{i}",
                         "card_id": str(uuid4()),
                         "amount_cents": 100,
                         "currency": "USD",
@@ -73,20 +86,25 @@ async def _swipe_concurrently(base_url: str) -> None:
 def test_every_scrape_shows_the_sum_over_all_workers(
     metrics_server: str, multiproc_dir: Path
 ) -> None:
-    asyncio.run(_swipe_concurrently(metrics_server))
-
-    # Each worker that served a swipe wrote its own files.
-    assert len(list(multiproc_dir.glob("counter_*.db"))) >= 2
-
+    # The server and its metrics directory live for the whole module, and CI
+    # repeats each concurrency test (--count 10), so the totals keep growing
+    # from one repeat to the next. Compare with a scrape taken just before.
     with httpx.Client(base_url=metrics_server, timeout=10) as client:
+        before = _totals(client.get("/metrics").text)
+
+        asyncio.run(_swipe_concurrently(metrics_server))
+
+        # Each worker that served a swipe wrote its own files.
+        assert len(list(multiproc_dir.glob("counter_*.db"))) >= 2
+
         for _ in range(SCRAPES):
             text = client.get("/metrics").text
-            decisions = _samples(text, "authz_decisions_total")
-            assert decisions == [
-                ({"decision": "declined", "decline_reason": "card_not_found"}, SWIPES)
-            ]
-            [(_, timed)] = _samples(text, "authz_decision_duration_seconds_count")
-            assert timed == SWIPES
+            decisions, timed = _totals(text)
+            # Exactly SWIPES more on every scrape, whichever worker answers:
+            # without multiprocess mode this would be about SWIPES / WORKERS,
+            # different each time.
+            assert decisions - before[0] == SWIPES
+            assert timed - before[1] == SWIPES
 
             # One breaker gauge per worker that built its limiter, each
             # labelled with its pid ("liveall"), all closed (Redis is up).
