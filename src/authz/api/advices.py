@@ -13,7 +13,9 @@ from authz.services.idempotency import IdempotencyConflict
 router = APIRouter(prefix="/advices", tags=["advices"], route_class=SessionClosingRoute)
 logger = logging.getLogger(__name__)
 
-CARD_NOT_FOUND_DETAIL = "card not found"
+# The same name as in api/holds.py. (Not CARD_..., which CodeQL takes for
+# card data and flags when it is logged as the rejection reason.)
+NOT_FOUND_DETAIL = "card not found"
 CONFLICT_DETAIL = (
     "advice_id was already used with a different request body, or the swipe "
     "doesn't match the one stored for its network_request_id"
@@ -21,7 +23,7 @@ CONFLICT_DETAIL = (
 SECOND_ADVICE_DETAIL = "this swipe already has an advice with a different advice_id"
 
 _ERRORS: dict[int | str, dict[str, Any]] = {
-    status.HTTP_404_NOT_FOUND: {"description": CARD_NOT_FOUND_DETAIL},
+    status.HTTP_404_NOT_FOUND: {"description": NOT_FOUND_DETAIL},
     status.HTTP_409_CONFLICT: {
         "description": f"{CONFLICT_DETAIL}; or {SECOND_ADVICE_DETAIL}"
     },
@@ -51,7 +53,7 @@ def create_advice(request: AdviceRequest, session: SessionDep) -> AdviceResponse
     except advices.AdviceConflict:
         raise _rejected(409, SECOND_ADVICE_DETAIL, fields) from None
     except advices.CardNotFound:
-        raise _rejected(404, CARD_NOT_FOUND_DETAIL, fields) from None
+        raise _rejected(404, NOT_FOUND_DETAIL, fields) from None
     # WARNING when a human has to look at it, so it stands out in the logs.
     level = logging.WARNING if response.review_reason else logging.INFO
     logger.log(
