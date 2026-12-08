@@ -18,6 +18,7 @@ from sqlmodel import Session
 from authz.logging import request_id_var
 from authz.models import OutboxEventRow
 from authz.schemas import AggregateType, EventType
+from authz.tracing import inject_trace_context
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,9 @@ def append_events(session: Session, events: Sequence[NewEvent]) -> list[UUID]:
     # read from its ContextVar rather than passed in, so no service has to
     # thread it through. Only stored: it plays no part in the transaction.
     request_id = request_id_var.get()
+    # Likewise the current trace span's W3C context (None, None when tracing
+    # is off), so the delivery worker's webhook POST joins this trace.
+    traceparent, tracestate = inject_trace_context()
     session.exec(
         insert(OutboxEventRow).values(
             [
@@ -78,6 +82,8 @@ def append_events(session: Session, events: Sequence[NewEvent]) -> list[UUID]:
                     # in JSONB.
                     "payload": e.payload.model_dump(mode="json"),
                     "request_id": request_id,
+                    "traceparent": traceparent,
+                    "tracestate": tracestate,
                 }
                 for event_id, e in zip(ids, events, strict=True)
             ]

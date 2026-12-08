@@ -478,6 +478,16 @@ class OutboxEventRow(SQLModel, table=True):
             "length(request_id) <= 128",
             name="ck_outbox_events_request_id_length",
         ),
+        # Same limits as authz.tracing.MAX_TRACEPARENT_LENGTH and
+        # MAX_TRACESTATE_LENGTH (512 is the W3C cap on tracestate).
+        CheckConstraint(
+            "length(traceparent) <= 128",
+            name="ck_outbox_events_traceparent_length",
+        ),
+        CheckConstraint(
+            "length(tracestate) <= 512",
+            name="ck_outbox_events_tracestate_length",
+        ),
         # A partial index: only unpublished rows are in it, so the fan-out
         # query stays fast however many published rows pile up.
         Index(
@@ -509,6 +519,12 @@ class OutboxEventRow(SQLModel, table=True):
     # matched with the request that caused it. NULL for events written
     # before it existed, or outside any request.
     request_id: str | None = Field(default=None, sa_type=Text, nullable=True)
+    # The W3C trace context of the span that wrote this event (the API
+    # request's, or the hold expiry batch's), so the delivery worker can put
+    # its webhook POST in the same trace (authz/tracing.py). NULL when
+    # tracing was off, outside any span, or for events written before it.
+    traceparent: str | None = Field(default=None, sa_type=Text, nullable=True)
+    tracestate: str | None = Field(default=None, sa_type=Text, nullable=True)
     # NULL until the delivery worker has fanned the event out: copied it into
     # one webhook_deliveries row per endpoint. Retry state lives on those rows.
     published_at: datetime | None = Field(

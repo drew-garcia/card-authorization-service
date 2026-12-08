@@ -89,6 +89,10 @@ class OutboxMessage:
     # The request that wrote the event (see OutboxEventRow.request_id).
     # Defaults to None so existing callers that build one by hand still work.
     request_id: str | None = None
+    # The W3C trace context of the span that wrote the event (see
+    # OutboxEventRow.traceparent); the sender parents its span on it.
+    traceparent: str | None = None
+    tracestate: str | None = None
 
 
 # Sends one event to one endpoint and returns the HTTP status, or raises.
@@ -316,6 +320,8 @@ def _claim(
                 created_at=event.created_at,  # pyright: ignore[reportArgumentType]  # NOT NULL
                 attempts=delivery.attempts,
                 request_id=event.request_id,
+                traceparent=event.traceparent,
+                tracestate=event.tracestate,
             ),
         )
         for delivery, event in rows

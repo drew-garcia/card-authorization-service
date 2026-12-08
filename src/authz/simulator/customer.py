@@ -31,11 +31,17 @@ from uuid import UUID
 
 import uvicorn
 from fastapi import FastAPI, Header, Request, Response
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from pydantic import BaseModel, Field, ValidationError
 
 from authz.services.signing import InvalidSignature, verify
+from authz.tracing import configure_tracing, shutdown_tracing
 
 app = FastAPI(title="Fake customer")
+# A server span per delivery, continuing the trace from the delivery's
+# traceparent header: what a customer with its own tracing would see, and
+# the proof that the context really crosses the wire.
+FastAPIInstrumentor.instrument_app(app, excluded_urls="/stats,/config")
 
 
 def _env_secret() -> str | None:
@@ -194,7 +200,17 @@ def bind_address() -> tuple[str, int]:
 def main() -> None:
     """Entry point: one process (see the module docstring), on bind_address()."""
     host, port = bind_address()
-    uvicorn.run(app, host=host, port=port)
+    # Read straight from the environment, like the rest of this app's
+    # config: it doesn't need (or get) the service's DATABASE_URL, so it
+    # can't build Settings. Unset: no tracing.
+    configure_tracing(
+        os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"),
+        os.environ.get("OTEL_SERVICE_NAME") or "fake-customer",
+    )
+    try:
+        uvicorn.run(app, host=host, port=port)
+    finally:
+        shutdown_tracing()
 
 
 if __name__ == "__main__":

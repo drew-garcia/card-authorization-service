@@ -22,6 +22,7 @@ from authz.db import get_engine
 from authz.logging import bind_request_id, configure_logging, new_request_id
 from authz.services.holds import expire_holds
 from authz.settings import Settings, get_settings
+from authz.tracing import configure_tracing_from, shutdown_tracing, tracer
 from authz.workers.heartbeat import supervise
 
 logger = logging.getLogger(__name__)
@@ -39,13 +40,22 @@ def run_once(engine: Engine, settings: Settings) -> int:
     while True:
         # No HTTP request here, so each batch gets its own ID: its expired
         # events store it, and the log line about the batch carries it.
-        with bind_request_id(f"expiry-{new_request_id()}"):
+        # The same for the trace: one root span per batch. The expired
+        # events store its context, so their webhooks join this trace.
+        request_id = f"expiry-{new_request_id()}"
+        with (
+            bind_request_id(request_id),
+            tracer.start_as_current_span(
+                "hold_expiry.batch", attributes={"authz.request_id": request_id}
+            ) as span,
+        ):
             with Session(engine) as session:
                 count = expire_holds(
                     session,
                     older_than_seconds=settings.hold_expiry_seconds,
                     limit=settings.hold_expiry_batch_size,
                 )
+            span.set_attribute("authz.holds_expired", count)
             if count:
                 logger.info("expired %d holds", count, extra={"expired": count})
         total += count
@@ -74,6 +84,7 @@ def main() -> None:
     """Entry point: run the worker until SIGTERM or SIGINT."""
     settings = get_settings()
     configure_logging(settings.log_level)
+    configure_tracing_from(settings, "authz-hold-expiry")
     stop = threading.Event()
 
     def _request_stop(signum: int, _frame: FrameType | None) -> None:
@@ -96,6 +107,7 @@ def main() -> None:
     )
     worker.start()
     supervise([worker], settings.heartbeat_file)
+    shutdown_tracing()
 
 
 # `python -m authz.workers.hold_expiry` runs the module as __main__.
