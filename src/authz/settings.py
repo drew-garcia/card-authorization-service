@@ -112,6 +112,20 @@ class Settings(BaseSettings):
     max_in_flight_requests: int = Field(default=8, gt=0)
     load_shed_reserved_slots: int = Field(default=2, ge=0)
 
+    # Tracing (authz/tracing.py, design-notes/tracing.md). The OTLP/HTTP
+    # collector's base URL, e.g. http://localhost:4318 (Jaeger); spans go to
+    # its /v1/traces. The standard OpenTelemetry variable name, with the
+    # standard meaning. None, the default: tracing is off and nothing is
+    # exported. It names a collector and holds no credential.
+    otel_exporter_otlp_endpoint: str | None = None
+    # service.name on every span. None: each process names itself
+    # (authz-api, authz-delivery, authz-hold-expiry, fake-customer).
+    otel_service_name: str | None = None
+    # Share of new traces kept, 0 to 1. Only roots are sampled: a webhook
+    # delivery follows its authorization's decision, so a trace is never
+    # half there. Lower it if span export costs too much under load.
+    tracing_sample_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+
     # Log level for the API and the workers (see authz/logging.py). A
     # Literal, so a typo like LOG_LEVEL=INFOO fails at startup instead of
     # silently logging at the wrong level. Upper case, as logging expects.

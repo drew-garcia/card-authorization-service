@@ -9,6 +9,7 @@ dependencies and the threadpool the sync routes run in.
 import logging
 import time
 
+from opentelemetry import trace
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -46,6 +47,10 @@ class RequestIdMiddleware:
                 incoming = value.decode("latin-1")
                 break
         request_id = clean_request_id(incoming) or new_request_id()
+        # The FastAPI instrumentation's server span is open around this
+        # middleware. Tagging it lets Jaeger find a trace by request ID
+        # (search by tag authz.request_id=...). A no-op when tracing is off.
+        trace.get_current_span().set_attribute("authz.request_id", request_id)
         # A one-item list so the nested function can update it (assigning a
         # plain variable inside send_with_id would make a new local one).
         # None until the response has started.
