@@ -2,9 +2,9 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -95,10 +95,35 @@ class Settings(BaseSettings):
     velocity_breaker_window_seconds: float = Field(default=10.0, gt=0)
     velocity_breaker_reset_seconds: float = Field(default=5.0, gt=0)
 
+    # Load shedding (api/load_shedding.py, design-notes/load-shedding.md).
+    # At most max_in_flight_requests requests run at once in each API
+    # process; past that a request gets a 503 at once instead of queueing
+    # past the network's 1 s timeout. 24, by Little's law: a request costs
+    # about 20 ms of CPU (design-notes/bugs.md), so 24 in flight is about
+    # 0.5 s of waiting at worst, half the network's timeout. It also stays
+    # under the 40 threadpool threads, so an accepted request never waits
+    # for a thread. New swipes and other ordinary requests get all but
+    # load_shed_reserved_slots; advices, captures and reversals can use those
+    # too, because they settle money the network has already moved.
+    load_shedding_enabled: bool = True
+    max_in_flight_requests: int = Field(default=24, gt=0)
+    load_shed_reserved_slots: int = Field(default=4, ge=0)
+
     # Log level for the API and the workers (see authz/logging.py). A
     # Literal, so a typo like LOG_LEVEL=INFOO fails at startup instead of
     # silently logging at the wrong level. Upper case, as logging expects.
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+
+    # A model_validator runs after the fields are parsed, so it can compare
+    # two of them; mode="after" hands it the built Settings.
+    @model_validator(mode="after")
+    def _reserve_leaves_room(self) -> Self:
+        if self.load_shed_reserved_slots >= self.max_in_flight_requests:
+            raise ValueError(
+                "load_shed_reserved_slots must be less than max_in_flight_requests, "
+                "or every new swipe would be shed"
+            )
+        return self
 
 
 @lru_cache

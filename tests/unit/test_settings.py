@@ -29,6 +29,9 @@ def _no_worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "VELOCITY_DAILY_LIMIT_CENTS",
         "VELOCITY_DAILY_WINDOW_SECONDS",
         "REDIS_TIMEOUT_SECONDS",
+        "LOAD_SHEDDING_ENABLED",
+        "MAX_IN_FLIGHT_REQUESTS",
+        "LOAD_SHED_RESERVED_SLOTS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -143,3 +146,38 @@ def test_velocity_settings_must_be_positive(
     monkeypatch.setenv(name, "0")
     with pytest.raises(ValidationError):
         Settings(database_url=DUMMY_URL, redis_url=DUMMY_REDIS_URL, _env_file=None)  # pyright: ignore[reportCallIssue]
+
+
+def _settings() -> Settings:
+    return Settings(database_url=DUMMY_URL, redis_url=DUMMY_REDIS_URL, _env_file=None)  # pyright: ignore[reportCallIssue]
+
+
+def test_load_shedding_defaults() -> None:
+    s = _settings()
+    assert s.load_shedding_enabled is True
+    assert s.max_in_flight_requests == 24
+    assert s.load_shed_reserved_slots == 4
+
+
+def test_load_shedding_comes_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAX_IN_FLIGHT_REQUESTS", "8")
+    monkeypatch.setenv("LOAD_SHED_RESERVED_SLOTS", "0")
+    monkeypatch.setenv("LOAD_SHEDDING_ENABLED", "false")
+    s = _settings()
+    assert (s.max_in_flight_requests, s.load_shed_reserved_slots) == (8, 0)
+    assert s.load_shedding_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("cap", "reserved"), [("0", "0"), ("-1", "0"), ("4", "-1"), ("4", "4"), ("4", "5")]
+)
+def test_load_shedding_limits_are_refused_when_nonsense(
+    monkeypatch: pytest.MonkeyPatch, cap: str, reserved: str
+) -> None:
+    """A reserve as big as the cap would shed every new swipe."""
+    monkeypatch.setenv("MAX_IN_FLIGHT_REQUESTS", cap)
+    monkeypatch.setenv("LOAD_SHED_RESERVED_SLOTS", reserved)
+    with pytest.raises(ValidationError):
+        _settings()
