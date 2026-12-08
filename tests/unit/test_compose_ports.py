@@ -45,7 +45,8 @@ def test_the_scan_finds_ports_lists() -> None:
 
 def test_every_published_port_is_local_only_by_default() -> None:
     ports = published_ports(COMPOSE_FILE.read_text())
-    assert len(ports) == 6  # postgres, redis, api, receiver, jaeger UI and OTLP
+    # postgres, redis, api, receiver, jaeger UI and OTLP, prometheus, grafana
+    assert len(ports) == 8
     exposed = [p for p in ports if not p.startswith(LOCAL_ONLY)]
     assert not exposed, f"published on every interface: {exposed}"
     # Sanity check on the pattern: host address, host port, container port.
