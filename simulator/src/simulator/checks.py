@@ -23,7 +23,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-from simulator.client import Outcome
+from simulator.client import SHED_STATUS, Outcome
 from simulator.plan import CardPlan
 from simulator.recorder import AttemptRecord
 
@@ -223,11 +223,6 @@ def _percentile(values: list[float], pct: int) -> float | None:
         return round(values[0], 1)
     # quantiles(n=100) gives the 99 cut points between percentiles 1..99.
     return round(statistics.quantiles(values, n=100, method="inclusive")[pct - 1], 1)
-
-
-# What the API answers when it sheds load (api/load_shedding.py): nothing was
-# read or written, so the network can retry with the same ID or stand in.
-SHED_STATUS = 503
 
 
 def _definite(a: AttemptRecord) -> bool:
