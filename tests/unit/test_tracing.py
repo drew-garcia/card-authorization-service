@@ -210,7 +210,14 @@ def test_the_http_client_span_never_records_the_webhook_path_or_query(
     assert all(
         "s3cr3t" not in str(v) and "abc" not in str(v) for v in attributes.values()
     )
-    assert "http://customer.test" in attributes.values()
+    # The URL attribute itself is exactly the redacted form. Old semantic
+    # conventions call it http.url, new ones url.full
+    # (OTEL_SEMCONV_STABILITY_OPT_IN); whichever was recorded must match.
+    url_attributes = {
+        k: v for k, v in attributes.items() if k in ("http.url", "url.full")
+    }
+    assert url_attributes
+    assert set(url_attributes.values()) == {"http://customer.test"}
     # And the request carried the trace on to the customer.
     assert seen[0].headers["traceparent"].split("-")[1] == format(
         _ctx(http_span).trace_id, "032x"
