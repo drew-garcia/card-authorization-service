@@ -329,7 +329,7 @@ def test_collector_yields_nothing_when_the_database_is_down(
     """The scrape still succeeds (the worker's counters are served); these
     series are just missing, rather than stale."""
     unreachable = create_engine(
-        "postgresql+psycopg://nobody:nothing@127.0.0.1:1/none",
+        "postgresql+psycopg://nobody@127.0.0.1:1/none",
         connect_args={"connect_timeout": 1},
     )
     assert list(BacklogCollector(unreachable).collect()) == []
