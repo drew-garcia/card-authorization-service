@@ -625,6 +625,15 @@ class WebhookDeliveryRow(SQLModel, table=True):
             "event_id",
             postgresql_where=text("status = 'pending'"),
         ),
+        # Dead deliveries, for the metrics scrape's count (services/backlog.py)
+        # and for finding what to replay. Partial: dead rows are few, while
+        # delivered ones pile up forever, so the index stays tiny and the
+        # count never scans the table.
+        Index(
+            "ix_webhook_deliveries_dead",
+            "event_created_at",
+            postgresql_where=text("status = 'dead'"),
+        ),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)

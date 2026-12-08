@@ -67,6 +67,13 @@ class Settings(BaseSettings):
     # workers/heartbeat.py). None, the default: no file is written.
     heartbeat_file: Path | None = None
 
+    # Prometheus metrics for the delivery worker (workers/metrics.py,
+    # design-notes/metrics.md): its /metrics on this port, all interfaces.
+    # None, the default: no metrics server (tests, or two native workers on
+    # one machine, which would fight over the port). The API serves its own
+    # metrics at GET /metrics on its normal port instead.
+    metrics_port: int | None = Field(default=None, ge=1, le=65535)
+
     # Velocity limits (services/velocity.py, design-notes/velocity-limits.md).
     # A sliding window per card in Redis: at most velocity_max_authorizations
     # approvals in any velocity_window_seconds, and at most
