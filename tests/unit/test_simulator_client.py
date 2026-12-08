@@ -186,3 +186,61 @@ def test_a_sharded_client_spreads_requests_round_robin() -> None:
 def test_a_sharded_client_needs_a_client() -> None:
     with pytest.raises(ValueError):
         ShardedClient([])
+
+
+def _send_until_admitted(
+    tmp_path: Path, handler: Handler, *, shed_attempts: int = 5
+) -> tuple[Outcome, list[bytes]]:
+    received: list[bytes] = []
+
+    async def recording(request: httpx.Request) -> httpx.Response:
+        received.append(request.content)
+        return await handler(request)
+
+    async def go() -> Outcome:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(recording), base_url="http://test"
+        ) as client:
+            with Recorder(tmp_path / "log.jsonl") as recorder:
+                sender = Sender(
+                    client,
+                    recorder,
+                    RetryPolicy(timeout=0.05, max_attempts=3, backoff_base=0),
+                    asyncio.Semaphore(10),
+                )
+                return await sender.send_until_admitted(
+                    kind="card",
+                    network_id=None,
+                    method="POST",
+                    path="/cards",
+                    body={"initial_balance_cents": 100},
+                    shed_attempts=shed_attempts,
+                    backoff_base=0,
+                )
+
+    return asyncio.run(go()), received
+
+
+def test_a_shed_request_is_sent_again_until_admitted(tmp_path: Path) -> None:
+    """A 503 means the server never read the request, so even POST /cards is resent."""
+    outcome, received = _send_until_admitted(tmp_path, _sequence(503, 503, 201))
+    assert outcome.status == 201
+    assert len(received) == 3 and len(set(received)) == 1
+
+
+def test_shedding_gives_up_after_its_attempts(tmp_path: Path) -> None:
+    outcome, received = _send_until_admitted(
+        tmp_path, _sequence(503, 503, 503), shed_attempts=3
+    )
+    assert outcome.status == 503
+    assert len(received) == 3
+
+
+@pytest.mark.parametrize("step", ["slow", 500])
+def test_a_timeout_or_other_error_is_not_resent(
+    tmp_path: Path, step: int | str
+) -> None:
+    """Unlike a 503, a timeout or a 500 may have created the card: send once only."""
+    outcome, received = _send_until_admitted(tmp_path, _sequence(step, 201))
+    assert outcome.status != 201
+    assert len(received) == 1

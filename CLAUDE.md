@@ -9,6 +9,7 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - SQLModel on Postgres 17 (SQLAlchemy underneath), migrations with Alembic
 - pytest, ruff, pyright
 - Redis 7.4 (velocity limits: `src/authz/services/velocity.py`, `design-notes/velocity-limits.md`)
+- Load shedding: a cap on requests in flight per API process, 503 past it (`src/authz/api/load_shedding.py`, `design-notes/load-shedding.md`)
 - Coming later: OpenTelemetry, Prometheus and Grafana, k6, Terraform
 
 ## Commands

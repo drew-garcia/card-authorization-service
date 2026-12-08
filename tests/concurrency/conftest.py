@@ -160,6 +160,11 @@ def run_server(
         env={
             **os.environ,
             "DATABASE_URL": database_url,
+            # Off by default here: the race tests fire hundreds of requests at
+            # once on purpose, and shedding would turn some into 503s and so
+            # lower the concurrency they exist to test. The load shedding
+            # tests (test_load_shedding_flood.py) turn it on in `env`.
+            "LOAD_SHEDDING_ENABLED": "false",
             **(base_env or {}),
             **(env or {}),
         },

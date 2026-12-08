@@ -107,6 +107,12 @@ def _parse(response: httpx.Response) -> Any:
         return response.text
 
 
+# What the API answers when it sheds load (src/authz/api/load_shedding.py).
+# It sends it before reading the request, so nothing was done: even a request
+# that is unsafe to repeat, such as POST /cards, can be sent again.
+SHED_STATUS = 503
+
+
 class Sender:
     """Sends requests with one shared policy, recording every attempt."""
 
@@ -194,3 +200,29 @@ class Sender:
                 backoff = policy.backoff_base * 2 ** (attempt - 1)
                 await asyncio.sleep(backoff * (0.5 + self._rng.random()))
         return Outcome(status=status, body=payload, attempts=attempts)
+
+    async def send_until_admitted(
+        self,
+        *,
+        shed_attempts: int,
+        backoff_base: float = 0.05,
+        backoff_cap: float = 1.0,
+        **kwargs: Any,
+    ) -> Outcome:
+        """send(retry=False), but sent again while the server sheds it (503).
+
+        For requests that aren't safe to repeat after a timeout (POST /cards
+        has no idempotency key) or that aren't part of the simulated traffic
+        (setup, final balance reads): a timeout is still final, but a 503
+        means the server never looked at the request, so trying again can't
+        do anything twice. Up to shed_attempts sends in all, with capped
+        exponential backoff and jitter in between.
+        """
+        outcome = await self.send(retry=False, **kwargs)
+        for n in range(1, shed_attempts):
+            if outcome.status != SHED_STATUS:
+                break
+            backoff = min(backoff_cap, backoff_base * 2 ** (n - 1))
+            await asyncio.sleep(backoff * (0.5 + self._rng.random()))
+            outcome = await self.send(retry=False, **kwargs)
+        return outcome

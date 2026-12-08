@@ -26,6 +26,12 @@ x-app: &app
     # Velocity limits (src/authz/services/velocity.py). Database 0 is the
     # stack's; the tests use 15 on the host's Redis.
     REDIS_URL: redis://redis:6379/0
+    # Load shedding in each API worker (src/authz/api/load_shedding.py).
+    # The defaults are settings.py's; set LOAD_SHEDDING_ENABLED=false to
+    # compare a flood with and without it (design-notes/load-shedding.md).
+    LOAD_SHEDDING_ENABLED: ${LOAD_SHEDDING_ENABLED:-true}
+    MAX_IN_FLIGHT_REQUESTS: ${MAX_IN_FLIGHT_REQUESTS:-8}
+    LOAD_SHED_RESERVED_SLOTS: ${LOAD_SHED_RESERVED_SLOTS:-2}
   # A tiny init process as PID 1: forwards signals and reaps zombie processes.
   init: true
   restart: unless-stopped

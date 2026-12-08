@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from authz.api import advices, authorizations, cards, health, holds, webhooks
+from authz.api.load_shedding import LoadShedMiddleware
 from authz.api.middleware import RequestIdMiddleware
 from authz.logging import configure_logging
 from authz.settings import get_settings
@@ -24,6 +25,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Card authorization service", lifespan=lifespan)
+# The middleware added last is the outermost. Load shedding goes first, so it
+# runs inside RequestIdMiddleware: a shed 503 still gets an X-Request-ID and
+# a "request completed" log line.
+app.add_middleware(LoadShedMiddleware)
 app.add_middleware(RequestIdMiddleware)
 app.include_router(cards.router)
 app.include_router(authorizations.router)

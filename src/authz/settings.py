@@ -2,9 +2,9 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -95,10 +95,38 @@ class Settings(BaseSettings):
     velocity_breaker_window_seconds: float = Field(default=10.0, gt=0)
     velocity_breaker_reset_seconds: float = Field(default=5.0, gt=0)
 
+    # Load shedding (api/load_shedding.py, design-notes/load-shedding.md).
+    # At most max_in_flight_requests requests run at once in each API
+    # process; past that a request gets a 503 at once instead of queueing
+    # past the network's 1 s timeout. Little's law: the time a request
+    # spends in the server is about (requests in flight) x (time each one
+    # needs). On the 4-vCPU box the simulator runs on, each in-flight slot
+    # cost 35-40 ms under load, so 8 keeps an accepted swipe's p99 around
+    # 0.8 s in a 50/s flood. 24 let it reach 1.5 s, and 12 about 1 s; a
+    # smaller cap sheds more swipes at loads the box could have served.
+    # The table is in the design note. Retune it for other hardware.
+    # New swipes and other ordinary requests get all but
+    # load_shed_reserved_slots; advices, captures and reversals can use those
+    # too, because they settle money the network has already moved.
+    load_shedding_enabled: bool = True
+    max_in_flight_requests: int = Field(default=8, gt=0)
+    load_shed_reserved_slots: int = Field(default=2, ge=0)
+
     # Log level for the API and the workers (see authz/logging.py). A
     # Literal, so a typo like LOG_LEVEL=INFOO fails at startup instead of
     # silently logging at the wrong level. Upper case, as logging expects.
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+
+    # A model_validator runs after the fields are parsed, so it can compare
+    # two of them; mode="after" hands it the built Settings.
+    @model_validator(mode="after")
+    def _reserve_leaves_room(self) -> Self:
+        if self.load_shed_reserved_slots >= self.max_in_flight_requests:
+            raise ValueError(
+                "load_shed_reserved_slots must be less than max_in_flight_requests, "
+                "or every new swipe would be shed"
+            )
+        return self
 
 
 @lru_cache

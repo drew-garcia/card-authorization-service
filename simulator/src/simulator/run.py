@@ -38,6 +38,9 @@ from simulator.recorder import Kind, Recorder
 # generous timeout of their own instead of the network's 1 second.
 SETUP_TIMEOUT_SECONDS = 10.0
 SETUP_CONCURRENCY = 20
+# Sends of a setup or final-check request the server sheds (503) before
+# giving up: with capped backoff, about 20 s of waiting for room.
+SETUP_SHED_ATTEMPTS = 25
 # httpx clients the requests are spread over (see ShardedClient).
 CLIENT_SHARDS = 8
 # All final balance reads together must finish within this.
@@ -129,12 +132,12 @@ class Simulation:
 
     async def setup(self) -> None:
         # Sender turns a refused connection or a timeout into status None.
-        outcome = await self.sender.send(
+        outcome = await self.sender.send_until_admitted(
             kind="health",
             network_id=None,
             method="GET",
             path="/openapi.json",
-            retry=False,
+            shed_attempts=SETUP_SHED_ATTEMPTS,
             timeout=SETUP_TIMEOUT_SECONDS,
             log_response=False,
         )
@@ -150,14 +153,15 @@ class Simulation:
         async def create(plan: CardPlan) -> str:
             async with gate:
                 # POST /cards has no idempotency key, so a retry after a
-                # timeout could open a second card. Never retry it.
-                outcome = await self.sender.send(
+                # timeout could open a second card: never retry that. A shed
+                # 503 is different: the server never read the request.
+                outcome = await self.sender.send_until_admitted(
                     kind="card",
                     network_id=None,
                     method="POST",
                     path="/cards",
                     body={"initial_balance_cents": plan.initial_balance_cents},
-                    retry=False,
+                    shed_attempts=SETUP_SHED_ATTEMPTS,
                     timeout=SETUP_TIMEOUT_SECONDS,
                 )
             if outcome.status != 201:
@@ -477,12 +481,12 @@ class Simulation:
 
         async def fetch(index: int, card_id: str) -> None:
             async with gate:
-                outcome = await self.sender.send(
+                outcome = await self.sender.send_until_admitted(
                     kind="balance",
                     network_id=None,
                     method="GET",
                     path=f"/cards/{card_id}",
-                    retry=False,
+                    shed_attempts=SETUP_SHED_ATTEMPTS,
                     timeout=SETUP_TIMEOUT_SECONDS,
                 )
             if outcome.status == 200:
