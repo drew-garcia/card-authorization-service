@@ -48,7 +48,12 @@ app.add_middleware(RequestIdMiddleware)
 # instrumentation wraps the whole middleware stack, so the span is open
 # around RequestIdMiddleware (which tags it with the request ID) and a shed
 # 503 is traced too.
-FastAPIInstrumentor.instrument_app(app, excluded_urls=EXCLUDED_URLS)
+# exclude_spans: no extra span per ASGI message ("http receive", two "http
+# send"s per response). They add nothing the server span doesn't show and
+# would more than double the spans a request exports.
+FastAPIInstrumentor.instrument_app(
+    app, excluded_urls=EXCLUDED_URLS, exclude_spans=["receive", "send"]
+)
 app.include_router(cards.router)
 app.include_router(authorizations.router)
 app.include_router(holds.router)

@@ -63,7 +63,9 @@ app = FastAPI(title="Fake customer", lifespan=lifespan)
 # A server span per delivery, continuing the trace from the delivery's
 # traceparent header: what a customer with its own tracing would see, and
 # the proof that the context really crosses the wire.
-FastAPIInstrumentor.instrument_app(app, excluded_urls="/stats,/config")
+FastAPIInstrumentor.instrument_app(
+    app, excluded_urls="/stats,/config", exclude_spans=["receive", "send"]
+)
 
 
 def _env_secret() -> str | None:

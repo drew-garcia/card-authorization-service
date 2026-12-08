@@ -328,6 +328,11 @@ def test_one_trace_links_each_authorization_to_its_webhook(
         ]
         assert received.parent_span_id == post.span_id
 
+        # No per-ASGI-message spans (exclude_spans in main.py and customer.py).
+        assert not [
+            s for s in trace if s.name.endswith((" http send", " http receive"))
+        ]
+
         # Isolation: nothing from another swipe ended up in this trace.
         assert {
             s.attributes["authz.request_id"]
