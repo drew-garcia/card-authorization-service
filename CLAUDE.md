@@ -10,7 +10,8 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - pytest, ruff, pyright
 - Redis 7.4 (velocity limits: `src/authz/services/velocity.py`, `design-notes/velocity-limits.md`)
 - Load shedding: a cap on requests in flight per API process, 503 past it (`src/authz/api/load_shedding.py`, `design-notes/load-shedding.md`)
-- Coming later: OpenTelemetry, Prometheus and Grafana, k6, Terraform
+- Tracing: OpenTelemetry (FastAPI, SQLAlchemy, httpx, Redis) to Jaeger; trace context is stored on each outbox event so webhooks join the swipe's trace (`src/authz/tracing.py`, `design-notes/tracing.md`)
+- Coming later: Prometheus and Grafana, k6, Terraform
 
 ## Commands
 
@@ -25,6 +26,7 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Stand-in run (Toxiproxy adds 1.5 s to swipes, the network approves up to $50 and sends advices): `docker compose run --rm --build simulate-stand-in` (`SIM_LATENCY_MS`, `SIM_TOXIC_STREAM=upstream|downstream`; `design-notes/stand-in-advices.md`)
 - New migration: `uv run alembic revision --autogenerate -m "<what changed>"`
 - Logs: JSON lines with a `request_id` (`src/authz/logging.py`); follow one swipe with `docker compose logs --no-log-prefix api delivery | jq -c 'select(.request_id=="<id>")'`
+- Traces: Jaeger UI at http://localhost:16686 with the stack up (find a swipe by tag `authz.request_id=<id>`); native runs trace when `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`
 - Invariant checker: `uv run authz-check-invariants` (add `--log <run.jsonl>` after a simulator run); simulate and check end to end: `scripts/simulate_and_check.sh --reset` on a throwaway database (`--seconds`, `--rate`, `--cards`)
 
 ## Layout

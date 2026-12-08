@@ -19,6 +19,7 @@ docker compose up -d postgres              # just the database, for native dev a
 | delivery | runtime | 2 | – | heartbeat file under 15 s old | migrate done, receiver healthy |
 | hold-expiry | runtime | 1 | – | heartbeat file | migrate done |
 | receiver (fake customer) | runtime | 1 | 9000 | `GET /stats` | – |
+| jaeger | jaegertracing/jaeger:2.23.0 | 1 | 16686 (UI), 4318 (OTLP/HTTP) | collector `/status` on 13133 | – (nothing waits for it; `design-notes/tracing.md`) |
 | simulate (one-off, profile `sim`) | tools | – | – | – | api, delivery, hold-expiry, receiver healthy |
 | toxiproxy (profile `sim`) | ghcr.io/shopify/toxiproxy:2.12.0 | 1 | – (8001 proxy, 8474 API, inside the network only) | `toxiproxy-cli list` | api healthy |
 | simulate-stand-in (one-off, profile `sim`) | tools | – | – | – | as simulate, plus toxiproxy healthy |
@@ -30,6 +31,7 @@ docker compose up -d postgres              # just the database, for native dev a
 - **Configuration.**
   - The containers get `DATABASE_URL` from `environment:` in the compose file, not from `.env`. The host `.env` points at `localhost:5433`, and a fresh clone has none.
   - Every compose variable has a default, so `.env` is optional. `.env.example` lists them.
+  - Likewise the services' `OTEL_EXPORTER_OTLP_ENDPOINT` comes from `STACK_OTLP_ENDPOINT` (default `http://jaeger:4318`), so a native-dev value in `.env` can't leak in.
 - **Ports.** The API is on 8080, so 8000 stays free for `uv run fastapi dev`. Postgres stays on 5433.
 
 ## Connection budget
