@@ -19,9 +19,10 @@ REQUEST_ID_HEADER = "X-Request-ID"
 
 logger = logging.getLogger(__name__)
 
-# Container health checks call these every few seconds; logging each one at
-# INFO would bury the real traffic. A failing probe still logs at INFO.
-QUIET_PATHS = frozenset({"/healthz", "/readyz"})
+# Container health checks and Prometheus call these every few seconds;
+# logging each one at INFO would bury the real traffic. A failing one still
+# logs at INFO.
+QUIET_PATHS = frozenset({"/healthz", "/readyz", "/metrics"})
 
 
 class RequestIdMiddleware:

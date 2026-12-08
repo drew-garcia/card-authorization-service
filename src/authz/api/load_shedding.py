@@ -28,10 +28,13 @@ from enum import Enum
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from authz import metrics
 from authz.settings import get_settings
 
 # Never shed, never counted (see the module docstring).
-EXEMPT_PATHS = frozenset({"/healthz", "/readyz"})
+# /metrics too: a scrape that got shed would blind the dashboard exactly
+# while the API is overloaded, which is when it matters most.
+EXEMPT_PATHS = frozenset({"/healthz", "/readyz", "/metrics"})
 # (method, path) pairs that may use the reserved slots.
 CRITICAL_ROUTES = frozenset(
     {("POST", "/advices"), ("POST", "/captures"), ("POST", "/reversals")}
@@ -97,8 +100,8 @@ class LoadShedMiddleware:
         # other request can run in between. (The routes themselves run in a
         # threadpool, but this code never does.)
         self.in_flight = 0
-        # Requests answered with 503 since the process started, for tests and,
-        # later, a metric.
+        # Requests answered with 503 since the process started, for tests;
+        # the authz_load_shed_total metric counts them too.
         self.shed_count = 0
 
     def _load_limits(self) -> None:
@@ -131,6 +134,7 @@ class LoadShedMiddleware:
             limit -= self._reserved_slots
         if self.in_flight >= limit:
             self.shed_count += 1
+            metrics.LOAD_SHED.labels(tier=tier.value).inc()
             await _send_503(send)
             return
 

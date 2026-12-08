@@ -16,6 +16,12 @@ state, so with 4 workers up to 4 * threshold calls fail before all are open.
 That's fine: the point is to stop paying timeouts on every call, not to be
 exact.
 
+Each state change is also a metric (authz/metrics.py): the
+authz_circuit_breaker_state gauge (0 closed, 1 half-open, 2 open) and a
+transition counter. The open -> half-open change happens when the next caller
+asks allow() after reset_seconds, not on a timer, so with no traffic the
+gauge keeps showing open; nothing would be decided differently meanwhile.
+
 Thread-safe: FastAPI runs sync routes in a thread pool, so many requests in
 one process call allow() and record_*() at once. Every state change happens
 under one lock, and none of them do I/O, so the lock is held for microseconds.
@@ -27,6 +33,8 @@ import time
 from collections import deque
 from collections.abc import Callable
 from typing import Literal
+
+from authz import metrics
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +67,10 @@ class CircuitBreaker:
         self._opened_at = 0.0
         self._probe_in_flight = False
         self._probe_started_at = 0.0
+        # Publish "closed" now, so the series exists before the first
+        # failure (a gauge that only appears once it is open can't be told
+        # apart from a process that isn't reporting).
+        self._publish(self._state)
 
     @property
     def state(self) -> State:
@@ -76,7 +88,7 @@ class CircuitBreaker:
             if self._state == "open":
                 if not self._reset_elapsed():
                     return False
-                self._state = "half_open"
+                self._set_state("half_open")
                 self._probe_in_flight = False
             # half_open: one probe at a time; everyone else keeps skipping.
             # A probe whose caller never reported back (it died, or forgot)
@@ -95,7 +107,7 @@ class CircuitBreaker:
     def record_success(self) -> None:
         with self._lock:
             if self._state == "half_open":
-                self._state = "closed"
+                self._set_state("closed")
                 self._probe_in_flight = False
                 self._failures.clear()
                 logger.info("circuit closed", extra={"circuit": self.name})
@@ -120,7 +132,7 @@ class CircuitBreaker:
                 self._open(now, f"{len(self._failures)} failures")
 
     def _open(self, now: float, why: str) -> None:
-        self._state = "open"
+        self._set_state("open")
         self._opened_at = now
         self._probe_in_flight = False
         self._failures.clear()
@@ -131,6 +143,17 @@ class CircuitBreaker:
                 "reason": why,
                 "retry_after_seconds": self.reset_seconds,
             },
+        )
+
+    def _set_state(self, state: State) -> None:
+        """Change state (under the lock) and record the transition."""
+        self._state = state
+        metrics.BREAKER_TRANSITIONS.labels(circuit=self.name, state=state).inc()
+        self._publish(state)
+
+    def _publish(self, state: State) -> None:
+        metrics.BREAKER_STATE.labels(circuit=self.name).set(
+            metrics.BREAKER_STATE_VALUES[state]
         )
 
     def _reset_elapsed(self) -> bool:

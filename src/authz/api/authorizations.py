@@ -1,10 +1,12 @@
 """Routes for card authorizations."""
 
 import logging
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from authz import metrics
 from authz.api.deps import SessionClosingRoute, SessionDep
 from authz.schemas import AuthorizationRequest, AuthorizationResponse
 from authz.services.authorizations import IdempotencyConflict, authorize
@@ -38,6 +40,9 @@ def create_authorization(
     approvals per 10 minutes, $500 per 24 hours by default) it is a decline
     with reason velocity_exceeded.
     """
+    # perf_counter: a monotonic clock for durations (it never jumps when the
+    # wall clock is adjusted).
+    started = time.perf_counter()
     try:
         response = authorize(session, request, limiter=limiter)
     except IdempotencyConflict:
@@ -50,6 +55,14 @@ def create_authorization(
         )
         # The service doesn't know about HTTP; the route maps its error.
         raise HTTPException(status.HTTP_409_CONFLICT, detail=CONFLICT_DETAIL) from None
+    # Only answers are measured: a 409 or an exception (a 500) isn't a
+    # decision, and the request logs already show those.
+    metrics.DECISION_DURATION.labels(decision=response.decision).observe(
+        time.perf_counter() - started
+    )
+    metrics.DECISIONS.labels(
+        decision=response.decision, decline_reason=response.decline_reason or ""
+    ).inc()
     # Logged here, not in the service, so the correctness core stays free of
     # logging. A repeat logs this too, with its own request ID and the
     # original authorization_id, which is how a retry is linked to the first.
