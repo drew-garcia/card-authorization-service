@@ -20,6 +20,8 @@ docker compose up -d postgres              # just the database, for native dev a
 | hold-expiry | runtime | 1 | – | heartbeat file | migrate done |
 | receiver (fake customer) | runtime | 1 | 9000 | `GET /stats` | – |
 | jaeger | jaegertracing/jaeger:2.23.0 | 1 | 16686 (UI), 4318 (OTLP/HTTP) | collector `/status` on 13133 | – (nothing waits for it; `design-notes/tracing.md`) |
+| prometheus | prom/prometheus:v3.16.0 | 1 | 9090 | `/-/ready` | – (nothing waits for it; `design-notes/metrics.md`) |
+| grafana | grafana/grafana:13.3.3 | 1 | 3000 | `/api/health` | – (starts after prometheus) |
 | simulate (one-off, profile `sim`) | tools | – | – | – | api, delivery, hold-expiry, receiver healthy |
 | toxiproxy (profile `sim`) | ghcr.io/shopify/toxiproxy:2.12.0 | 1 | – (8001 proxy, 8474 API, inside the network only) | `toxiproxy-cli list` | api healthy |
 | simulate-stand-in (one-off, profile `sim`) | tools | – | – | – | as simulate, plus toxiproxy healthy |
