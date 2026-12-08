@@ -155,8 +155,8 @@ def _settings() -> Settings:
 def test_load_shedding_defaults() -> None:
     s = _settings()
     assert s.load_shedding_enabled is True
-    assert s.max_in_flight_requests == 24
-    assert s.load_shed_reserved_slots == 4
+    assert s.max_in_flight_requests == 8
+    assert s.load_shed_reserved_slots == 2
 
 
 def test_load_shedding_comes_from_the_environment(
