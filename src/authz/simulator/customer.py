@@ -26,16 +26,46 @@ import asyncio
 import os
 import random
 from collections import Counter
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from uuid import UUID
 
 import uvicorn
 from fastapi import FastAPI, Header, Request, Response
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from pydantic import BaseModel, Field, ValidationError
 
 from authz.services.signing import InvalidSignature, verify
+from authz.tracing import configure_tracing, shutdown_tracing
 
-app = FastAPI(title="Fake customer")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Tracing, when OTEL_EXPORTER_OTLP_ENDPOINT is set; flushed at shutdown.
+
+    Read straight from the environment, like the rest of this app's config:
+    it doesn't get the service's DATABASE_URL, so it can't build Settings.
+    In the lifespan rather than main(), so `uvicorn authz.simulator.customer:app`
+    (as the tests run it) traces too.
+    """
+    configure_tracing(
+        os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"),
+        os.environ.get("OTEL_SERVICE_NAME") or "fake-customer",
+    )
+    try:
+        yield
+    finally:
+        shutdown_tracing()
+
+
+app = FastAPI(title="Fake customer", lifespan=lifespan)
+# A server span per delivery, continuing the trace from the delivery's
+# traceparent header: what a customer with its own tracing would see, and
+# the proof that the context really crosses the wire.
+FastAPIInstrumentor.instrument_app(
+    app, excluded_urls="/stats,/config", exclude_spans=["receive", "send"]
+)
 
 
 def _env_secret() -> str | None:

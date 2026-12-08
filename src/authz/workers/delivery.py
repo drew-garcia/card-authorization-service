@@ -27,6 +27,7 @@ import time
 from types import FrameType
 
 import httpx
+from opentelemetry.trace import Span, SpanKind
 from sqlalchemy import Engine
 from sqlmodel import Session
 
@@ -42,6 +43,13 @@ from authz.services.delivery import (
 )
 from authz.services.signing import webhook_headers
 from authz.settings import Settings, get_settings
+from authz.tracing import (
+    configure_tracing_from,
+    extract_trace_context,
+    instrument_httpx_client,
+    shutdown_tracing,
+    tracer,
+)
 from authz.workers.heartbeat import supervise
 
 logger = logging.getLogger(__name__)
@@ -82,9 +90,31 @@ def make_sender(client: httpx.Client, worker_id: str) -> Send:
         # Everything logged while sending this event carries the request ID
         # of the API request that wrote it.
         with bind_request_id(message.request_id):
-            return _send(endpoint, message)
+            # And the span joins that request's trace: its parent is the
+            # context stored on the event, not anything current in this
+            # thread. CONSUMER: it processes a message another process
+            # produced. Each attempt is its own span, so retries show up in
+            # the trace as repeated deliveries, minutes apart.
+            parent = extract_trace_context(message.traceparent, message.tracestate)
+            with tracer.start_as_current_span(
+                f"webhook.deliver {message.event_type}",
+                context=parent,
+                kind=SpanKind.CONSUMER,
+                attributes={
+                    "authz.event_id": str(message.id),
+                    "authz.event_type": message.event_type,
+                    "authz.authorization_id": str(message.aggregate_id),
+                    # The endpoint by id, never by URL (it can hold a token).
+                    "authz.endpoint_id": str(endpoint.id),
+                    "authz.delivery_attempt": message.attempts + 1,
+                    "authz.request_id": message.request_id or "",
+                },
+            ) as span:
+                # An exception leaving the `with` (DeliveryError) marks the
+                # span as an error and records the exception on it.
+                return _send(endpoint, message, span)
 
-    def _send(endpoint: Endpoint, message: OutboxMessage) -> int:
+    def _send(endpoint: Endpoint, message: OutboxMessage, span: Span) -> int:
         body = event_body(message)
         headers = {
             # webhook-id (the dedupe key), webhook-timestamp, webhook-signature.
@@ -113,6 +143,7 @@ def make_sender(client: httpx.Client, worker_id: str) -> Send:
                 "POST", endpoint.url, content=body, headers=headers
             ) as response:
                 status = response.status_code
+            span.set_attribute("authz.webhook_status_code", status)
         except httpx.HTTPError as exc:
             _log_attempt(
                 logging.WARNING,
@@ -207,6 +238,7 @@ def main() -> None:
     settings = get_settings()
     # JSON lines, like the API; it also quiets httpx's per-request lines.
     configure_logging(settings.log_level)
+    configure_tracing_from(settings, "authz-delivery")
     pool = settings.db_pool_size + settings.db_max_overflow
     if settings.delivery_concurrency > pool:
         # Each thread holds a connection while it sends; more threads than
@@ -243,6 +275,9 @@ def main() -> None:
     # One client for the whole process, shared by the threads (httpx.Client
     # is thread-safe), so connections are kept alive and reused.
     with httpx.Client(timeout=settings.delivery_timeout_seconds) as client:
+        # Each POST becomes a child span of webhook.deliver and carries a
+        # traceparent header, so the customer can continue the trace.
+        instrument_httpx_client(client)
         send = make_sender(client, worker_id)
 
         def _loop(i: int) -> None:
@@ -259,6 +294,8 @@ def main() -> None:
         # them are alive.
         supervise(threads, settings.heartbeat_file)
     logger.info("delivery worker %s stopped after %d events", worker_id, sum(totals))
+    # Every thread has finished its batch, so their spans are queued: send them.
+    shutdown_tracing()
 
 
 # `python -m authz.workers.delivery` runs the module as __main__.

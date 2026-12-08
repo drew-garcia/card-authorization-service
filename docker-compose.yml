@@ -1,5 +1,6 @@
-# The whole stack: Postgres, migrations, the API (4 workers), 2 delivery
-# workers, the hold expiry worker and the fake customer that receives webhooks.
+# The whole stack: Postgres, Redis, migrations, the API (4 workers), 2 delivery
+# workers, the hold expiry worker, the fake customer that receives webhooks,
+# and Jaeger, which collects their traces (UI on http://localhost:16686).
 # Spec and edge cases: design-notes/compose-stack.md.
 #
 #   docker compose run --rm --build simulate   # everything, then simulate and check (exit 0 = pass)
@@ -32,6 +33,16 @@ x-app: &app
     LOAD_SHEDDING_ENABLED: ${LOAD_SHEDDING_ENABLED:-true}
     MAX_IN_FLIGHT_REQUESTS: ${MAX_IN_FLIGHT_REQUESTS:-8}
     LOAD_SHED_RESERVED_SLOTS: ${LOAD_SHED_RESERVED_SLOTS:-2}
+    # Tracing (src/authz/tracing.py, design-notes/tracing.md): spans go to
+    # Jaeger over OTLP/HTTP. Each process names itself (authz-api,
+    # authz-delivery, authz-hold-expiry); OTEL_SERVICE_NAME overrides that.
+    # Its own variable, STACK_OTLP_ENDPOINT, not OTEL_EXPORTER_OTLP_ENDPOINT:
+    # the host's .env may set that one to localhost:4318 for native dev,
+    # which inside a container points nowhere (as with DATABASE_URL above).
+    # `-` rather than `:-`: STACK_OTLP_ENDPOINT= (set but empty) turns
+    # tracing off, to compare a load run with and without it.
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${STACK_OTLP_ENDPOINT-http://jaeger:4318}
+    TRACING_SAMPLE_RATIO: ${TRACING_SAMPLE_RATIO:-1.0}
   # A tiny init process as PID 1: forwards signals and reaps zombie processes.
   init: true
   restart: unless-stopped
@@ -91,6 +102,30 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+    restart: unless-stopped
+
+  # Tracing: Jaeger v2 receives OTLP (4318 HTTP) from every service and
+  # serves its UI on 16686: http://localhost:16686, service authz-api,
+  # operation "POST /authorizations". One trace shows the swipe, its SQL and
+  # Redis calls, the webhook delivery and the customer receiving it.
+  # In-memory storage: traces are lost on restart, which is fine for a dev
+  # stack. max_traces bounds its memory (a traced swipe is ~20 spans).
+  # Nothing waits for it to be healthy: if Jaeger is down, spans are dropped
+  # and swipes go on as before (design-notes/tracing.md).
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    command:
+      - --set=extensions.jaeger_storage.backends.some_store.memory.max_traces=${JAEGER_MAX_TRACES:-50000}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${JAEGER_UI_PORT:-16686}:16686"
+      # OTLP/HTTP, for native dev: OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+      - "${BIND_ADDRESS:-127.0.0.1}:${OTLP_HTTP_PORT:-4318}:4318"
+    healthcheck:
+      # The collector's health check extension; the image has wget.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:13133/status"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   # One-off: create authz_stack if it's missing. docker/initdb only runs on a
@@ -204,6 +239,9 @@ services:
     environment:
       FAKE_CUSTOMER_HOST: 0.0.0.0
       FAKE_CUSTOMER_PORT: "9000"
+      # Its server span continues each delivery's trace (traceparent header),
+      # so a trace in Jaeger ends at the customer.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${STACK_OTLP_ENDPOINT-http://jaeger:4318}
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${RECEIVER_PORT:-9000}:9000"
     healthcheck:

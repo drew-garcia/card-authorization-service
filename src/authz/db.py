@@ -7,6 +7,7 @@ from sqlalchemy import Engine
 from sqlmodel import Session, create_engine
 
 from authz.settings import get_settings
+from authz.tracing import instrument_engine
 
 _engine: Engine | None = None
 _engine_lock = threading.Lock()
@@ -42,6 +43,9 @@ def get_engine() -> Engine:
                     pool_size=settings.db_pool_size,
                     max_overflow=settings.db_max_overflow,
                 )
+                # A span per SQL statement. Listeners on this engine only;
+                # they cost nothing while tracing is off (no provider).
+                instrument_engine(_engine)
     return _engine
 
 

@@ -217,6 +217,26 @@ def customer_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     FAKE_CUSTOMER_SECRET makes it verify every signature, also after a
     POST /config that doesn't mention the secret.
     """
+    with run_customer(tmp_path_factory) as base_url:
+        yield base_url
+
+
+# start_customer's type: call it (optionally with env=) inside a `with`.
+StartCustomer = Callable[..., AbstractContextManager[str]]
+
+
+@pytest.fixture
+def start_customer(tmp_path_factory: pytest.TempPathFactory) -> StartCustomer:
+    """run_customer for a test's own fake customer, with its own environment
+    (test_trace_propagation.py points it at a span collector)."""
+    return functools.partial(run_customer, tmp_path_factory)
+
+
+@contextmanager
+def run_customer(
+    tmp_path_factory: pytest.TempPathFactory, *, env: dict[str, str] | None = None
+) -> Iterator[str]:
+    """Run the fake customer (see customer_url); yield its base URL."""
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     log_path = tmp_path_factory.mktemp("customer") / "customer.log"
@@ -234,7 +254,7 @@ def customer_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
                 # A log line per request would only slow it down.
                 "--no-access-log",
             ],
-            env={**os.environ, "FAKE_CUSTOMER_SECRET": CUSTOMER_SECRET},
+            env={**os.environ, "FAKE_CUSTOMER_SECRET": CUSTOMER_SECRET, **(env or {})},
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=True,

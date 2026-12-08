@@ -374,6 +374,23 @@ Things to know:
   first line via `--log-config src/authz/uvicorn_log_config.json`; under
   `uv run fastapi dev` its own startup lines stay plain text until the app loads.
 - Secrets aren't logged: endpoints appear by id, never by URL or secret.
+- While a trace span is active, lines also carry `trace_id` and `span_id` (see Traces).
+
+## Traces
+
+With the Compose stack up, Jaeger is at <http://localhost:16686>. Pick service
+`authz-api`, operation `POST /authorizations`, or search by tag
+`authz.request_id=<X-Request-ID>`. One trace shows the whole swipe: the request,
+its SQL and Redis calls, and then, from the delivery worker, `webhook.deliver`,
+its POST and the fake customer receiving it. The trace context (W3C
+`traceparent`) is stored on each outbox event in the same transaction, so the
+worker resumes the trace later in another process. The webhook POST carries
+`traceparent` too.
+
+Tracing is off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set (the stack sets it
+to Jaeger; `STACK_OTLP_ENDPOINT=` turns it off). `TRACING_SAMPLE_RATIO` keeps a
+share of new traces, and a webhook always follows its swipe's decision. Design and
+edge cases: `design-notes/tracing.md`.
 
 ## Network simulator
 

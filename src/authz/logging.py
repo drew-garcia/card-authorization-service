@@ -14,6 +14,9 @@ request is handled (route, service, SQLAlchemy) picks it up without passing
 it around. The outbox stores it on each event, so the delivery worker can set
 it again when it sends that event: one ID follows a swipe end to end.
 
+While a trace span is active (authz/tracing.py), each line also gets its
+trace_id and span_id, so a log line leads straight to its trace in Jaeger.
+
 The module is named authz.logging; that doesn't shadow the standard library's
 `logging` because every import in this project is absolute (`import logging`
 always means the stdlib one).
@@ -29,6 +32,8 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, TextIO
 from uuid import uuid4
+
+from opentelemetry import trace
 
 # None outside a request (a worker's own start-up lines, for example).
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
@@ -95,6 +100,12 @@ class JsonFormatter(logging.Formatter):
             "request_id": getattr(record, "request_id", request_id_var.get()),
             "thread": record.threadName,
         }
+        # Only on lines written inside a span: absent rather than null, so
+        # existing lines and queries stay as they were.
+        trace_id = getattr(record, "trace_id", None)
+        if trace_id is not None:
+            entry["trace_id"] = trace_id
+            entry["span_id"] = getattr(record, "span_id", None)
         for key, value in record.__dict__.items():
             if key not in _STANDARD_ATTRS and key not in entry:
                 entry[key] = value
@@ -121,6 +132,13 @@ def _record_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
     """
     record = _base_factory(*args, **kwargs)
     record.request_id = request_id_var.get()
+    # The current span lives in a ContextVar too, so the same reasoning
+    # holds. Hex, the form Jaeger shows and searches by. A span that isn't
+    # sampled has a valid context but won't be in Jaeger, so it's left out.
+    span_context = trace.get_current_span().get_span_context()
+    if span_context.is_valid and span_context.trace_flags.sampled:
+        record.trace_id = format(span_context.trace_id, "032x")
+        record.span_id = format(span_context.span_id, "016x")
     return record
 
 

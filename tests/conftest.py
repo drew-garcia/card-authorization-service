@@ -22,6 +22,10 @@ import pytest
 import redis
 from alembic import command
 from alembic.config import Config
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy import Engine, insert, make_url, text
 from sqlmodel import Session, SQLModel, create_engine
 
@@ -39,6 +43,7 @@ from authz.services.circuit_breaker import CircuitBreaker
 from authz.services.velocity import VelocityLimiter, VelocityLimits, make_client
 from authz.services.webhooks import create_endpoint
 from authz.settings import get_settings
+from authz.tracing import make_sampler
 
 # Creates a card with the given balance in cents and returns its id.
 MakeCard = Callable[[int], str]
@@ -412,3 +417,28 @@ def json_logs() -> Iterator[JsonLogs]:
     root.setLevel(saved_level)
     logging.setLogRecordFactory(saved_factory)
     access.disabled = saved_access_disabled
+
+
+# One per test session: OpenTelemetry lets the global TracerProvider be set
+# only once per process, so it is installed the first time a test asks for
+# `spans` and stays. Until then (and in tests that never ask) there is no
+# provider and tracing is the usual no-op.
+_span_exporter: InMemorySpanExporter | None = None
+
+
+@pytest.fixture
+def spans() -> Iterator[InMemorySpanExporter]:
+    """Every span finished during the test, in memory, sampled as in production.
+
+    SimpleSpanProcessor exports each span as it ends (no background batch),
+    so a test can read them straight away with get_finished_spans().
+    """
+    global _span_exporter
+    if _span_exporter is None:
+        _span_exporter = InMemorySpanExporter()
+        provider = TracerProvider(sampler=make_sampler(1.0))
+        provider.add_span_processor(SimpleSpanProcessor(_span_exporter))
+        trace.set_tracer_provider(provider)
+    _span_exporter.clear()
+    yield _span_exporter
+    _span_exporter.clear()
