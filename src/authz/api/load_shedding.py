@@ -67,6 +67,11 @@ def classify(method: str, path: str) -> Tier:
     return Tier.SHEDDABLE
 
 
+def is_decision(method: str, path: str) -> bool:
+    """A swipe: shedding it costs the decision SLO (design-notes/slos.md)."""
+    return method == "POST" and path == "/authorizations"
+
+
 class LoadShedMiddleware:
     """Answer 503 at once when this process already has too many requests in flight.
 
@@ -135,6 +140,8 @@ class LoadShedMiddleware:
         if self.in_flight >= limit:
             self.shed_count += 1
             metrics.LOAD_SHED.labels(tier=tier.value).inc()
+            if is_decision(scope["method"], scope["path"]):
+                metrics.DECISIONS_SHED.inc()
             await _send_503(send)
             return
 

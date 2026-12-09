@@ -22,6 +22,7 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session, create_engine
 
 from authz.api.load_shedding import LoadShedMiddleware
+from authz.db import get_metrics_session
 from authz.main import app
 from authz.schemas import WebhookEndpointCreated
 from authz.services.backlog import Backlog, read_backlog
@@ -174,6 +175,73 @@ def test_metrics_are_served_when_the_process_is_full_and_count_the_shed(
     assert scrape.status_code == 200
     assert sample("authz_load_shed_total", {"tier": "sheddable"}) == before + 1
     assert 'authz_load_shed_total{tier="sheddable"}' in scrape.text
+
+
+def test_a_shed_swipe_counts_against_the_decision_slo_and_other_routes_dont(
+    client: TestClient, full_process: LoadShedMiddleware, make_card: MakeCard
+) -> None:
+    """authz_decisions_shed_total is the decision SLO's shed count
+    (docker/prometheus/rules/slo.yml): swipes only, not a shed card setup."""
+    card_id = make_card(5_000)
+    before = sample("authz_decisions_shed_total")
+
+    assert client.post("/authorizations", json=_swipe(card_id)).status_code == 503
+    assert client.post("/cards", json={"initial_balance_cents": 100}).status_code == 503
+
+    assert sample("authz_decisions_shed_total") == before + 1
+
+
+# --- the backlog on the API's own /metrics ------------------------------------
+
+
+def _scraped(text: str) -> dict[str, list[tuple[dict[str, str], float]]]:
+    families: dict[str, list[tuple[dict[str, str], float]]] = {}
+    for family in text_string_to_metric_families(text):
+        for s in family.samples:
+            families.setdefault(s.name, []).append((s.labels, s.value))
+    return families
+
+
+def test_api_metrics_serve_the_backlog_from_the_database(
+    client: TestClient, seed_events: SeedEvents
+) -> None:
+    """The delivery alerts are built on these, and must keep firing with
+    every delivery worker stopped, so the API serves them too."""
+    seed_events(3, 3)  # an hour old, no endpoint: waiting in the outbox
+
+    scrape = client.get("/metrics")
+
+    assert scrape.status_code == 200
+    families = _scraped(scrape.text)
+    assert families["authz_outbox_unpublished"] == [({}, 3.0)]
+    [(_, oldest)] = families["authz_webhook_oldest_waiting_age_seconds"]
+    assert oldest > 3_000
+    assert ({"status": "dead"}, 0.0) in families["authz_webhook_deliveries"]
+    # Alongside the API's own metrics, in one valid text format document.
+    assert "authz_decisions_shed_total" in families
+
+
+def test_api_metrics_leave_the_backlog_out_when_the_database_fails(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A gap, not a stale number; the API's own metrics are still served."""
+    unreachable = create_engine(
+        "postgresql+psycopg://nobody@127.0.0.1:1/none",
+        connect_args={"connect_timeout": 1},
+    )
+
+    def broken_session() -> Iterator[Session]:
+        with Session(unreachable) as s:
+            yield s
+
+    app.dependency_overrides[get_metrics_session] = broken_session
+    scrape = client.get("/metrics")
+
+    assert scrape.status_code == 200
+    families = _scraped(scrape.text)
+    assert "authz_webhook_oldest_waiting_age_seconds" not in families
+    assert "authz_decisions_shed_total" in families
+    assert "could not read the webhook backlog" in caplog.text
 
 
 # --- delivery: the dead counter ---------------------------------------------

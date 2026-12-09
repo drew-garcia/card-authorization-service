@@ -15,28 +15,10 @@ from prometheus_client.registry import Collector
 from sqlalchemy import Engine
 from sqlmodel import Session
 
-from authz.services.backlog import Backlog, read_backlog
+from authz.metrics import backlog_families, backlog_samples
+from authz.services.backlog import read_backlog
 
 logger = logging.getLogger(__name__)
-
-
-def _families() -> tuple[GaugeMetricFamily, GaugeMetricFamily, GaugeMetricFamily]:
-    return (
-        GaugeMetricFamily(
-            "authz_webhook_deliveries",
-            "Webhook deliveries not delivered yet, by status (from the database).",
-            labels=["status"],
-        ),
-        GaugeMetricFamily(
-            "authz_outbox_unpublished",
-            "Outbox events not yet fanned out to endpoints (from the database).",
-        ),
-        GaugeMetricFamily(
-            "authz_webhook_oldest_waiting_age_seconds",
-            "Age of the oldest event not yet delivered to every endpoint "
-            "(0 when none waits).",
-        ),
-    )
 
 
 class BacklogCollector(Collector):
@@ -55,7 +37,7 @@ class BacklogCollector(Collector):
     def describe(self) -> Iterable[GaugeMetricFamily]:
         # Without describe(), registering the collector would call collect()
         # (to learn its metric names), which queries the database at startup.
-        return _families()
+        return backlog_families()
 
     def collect(self) -> Iterable[GaugeMetricFamily]:
         try:
@@ -64,16 +46,7 @@ class BacklogCollector(Collector):
         except Exception:
             logger.exception("could not read the webhook backlog for /metrics")
             return []
-        return _to_families(backlog)
-
-
-def _to_families(backlog: Backlog) -> Iterable[GaugeMetricFamily]:
-    deliveries, unpublished, oldest = _families()
-    deliveries.add_metric(["pending"], backlog.pending_deliveries)
-    deliveries.add_metric(["dead"], backlog.dead_deliveries)
-    unpublished.add_metric([], backlog.unpublished_events)
-    oldest.add_metric([], backlog.oldest_waiting_seconds)
-    return [deliveries, unpublished, oldest]
+        return backlog_samples(backlog)
 
 
 def serve_metrics(

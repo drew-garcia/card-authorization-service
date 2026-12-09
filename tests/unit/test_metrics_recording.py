@@ -255,3 +255,20 @@ def test_event_lag_is_never_negative() -> None:
     past = _message(created_at=now - timedelta(seconds=90))
     assert event_lag_seconds(future, now) == 0.0
     assert event_lag_seconds(past, now) == 90.0
+
+
+@pytest.mark.parametrize("decision", ["approved", "declined"])
+def test_decision_latency_series_exist_before_the_first_swipe(decision: str) -> None:
+    """Both series start at 0 when the process starts. One that appears on its
+    first swipe, already counting, has no earlier sample for rate() to compare
+    against, so those swipes would be missing from the latency SLO."""
+    bucket = {"decision": decision, "le": "0.1"}
+    assert (
+        REGISTRY.get_sample_value("authz_decision_duration_seconds_bucket", bucket)
+        is not None
+    )
+
+
+def test_decisions_shed_exists_at_zero_without_labels() -> None:
+    """The decision SLO adds it to every ratio; no labels means no `or vector(0)`."""
+    assert REGISTRY.get_sample_value("authz_decisions_shed_total") is not None

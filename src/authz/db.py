@@ -11,6 +11,13 @@ from authz.tracing import instrument_engine
 
 _engine: Engine | None = None
 _engine_lock = threading.Lock()
+_metrics_engine: Engine | None = None
+
+# The metrics engine's limits. One connection, and a scrape waits at most a
+# second for it (and two to connect): /metrics must answer well inside
+# Prometheus's 4 s scrape timeout even when the main pool is exhausted.
+METRICS_POOL_TIMEOUT_SECONDS = 1
+METRICS_CONNECT_TIMEOUT_SECONDS = 2
 
 
 def get_engine() -> Engine:
@@ -49,13 +56,43 @@ def get_engine() -> Engine:
     return _engine
 
 
+def get_metrics_engine() -> Engine:
+    """A one-connection engine of its own, for the backlog read in GET /metrics.
+
+    Why not the main pool: the API is overloaded exactly when its pool is
+    exhausted, and a scrape queued behind swipes for a connection (30 s by
+    default) would time out. Prometheus would then mark the API down,
+    dropping every API metric and firing ApiDown, which is the wrong alert
+    at the worst moment (design-notes/slos.md). With its own connection, a
+    scrape waits at most METRICS_POOL_TIMEOUT_SECONDS and then leaves the
+    backlog series out. One more connection per API worker process.
+
+    Not instrumented for tracing: scrapes aren't traced either.
+    """
+    global _metrics_engine
+    if _metrics_engine is None:
+        with _engine_lock:
+            if _metrics_engine is None:
+                _metrics_engine = create_engine(
+                    get_settings().database_url,
+                    pool_pre_ping=True,
+                    pool_size=1,
+                    max_overflow=0,
+                    pool_timeout=METRICS_POOL_TIMEOUT_SECONDS,
+                    connect_args={"connect_timeout": METRICS_CONNECT_TIMEOUT_SECONDS},
+                )
+    return _metrics_engine
+
+
 def dispose_engine() -> None:
-    """Close the engine's connections and forget it; the next call builds a new one."""
-    global _engine
+    """Close the engines' connections and forget them; the next call builds new ones."""
+    global _engine, _metrics_engine
     with _engine_lock:
-        if _engine is not None:
-            _engine.dispose()
+        for engine in (_engine, _metrics_engine):
+            if engine is not None:
+                engine.dispose()
         _engine = None
+        _metrics_engine = None
 
 
 def get_session() -> Iterator[Session]:
@@ -65,4 +102,14 @@ def get_session() -> Iterator[Session]:
     session to the route, then runs the rest (closing it) after the response.
     """
     with Session(get_engine()) as session:
+        yield session
+
+
+def get_metrics_session() -> Iterator[Session]:
+    """FastAPI dependency for GET /metrics: a session on the metrics engine.
+
+    Its own dependency so tests can point it at their database, as they do
+    with get_session.
+    """
+    with Session(get_metrics_engine()) as session:
         yield session

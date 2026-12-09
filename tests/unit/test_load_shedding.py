@@ -20,6 +20,7 @@ from authz.api.load_shedding import (
     LoadShedMiddleware,
     Tier,
     classify,
+    is_decision,
 )
 
 # A broken middleware tends to leave a request waiting forever; fail instead.
@@ -271,3 +272,17 @@ def test_non_http_scopes_pass_straight_through(scope_type: str) -> None:
     shed = LoadShedMiddleware(inner, max_in_flight=1, reserved_slots=0, enabled=True)
     asyncio.run(shed({"type": scope_type}, never, never))
     assert seen == [scope_type]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected"),
+    [
+        ("POST", "/authorizations", True),
+        ("GET", "/authorizations", False),
+        ("POST", "/captures", False),
+        ("POST", "/cards", False),
+    ],
+)
+def test_only_a_swipe_is_a_decision(method: str, path: str, expected: bool) -> None:
+    """Only shed swipes count against the decision latency SLO."""
+    assert is_decision(method, path) is expected

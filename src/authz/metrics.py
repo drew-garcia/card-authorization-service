@@ -22,7 +22,7 @@ registry serves them.
 """
 
 import os
-from typing import Literal
+from typing import Literal, get_args
 
 from prometheus_client import (
     REGISTRY,
@@ -32,6 +32,10 @@ from prometheus_client import (
     Histogram,
     multiprocess,
 )
+from prometheus_client.core import GaugeMetricFamily
+
+from authz.schemas import Decision
+from authz.services.backlog import Backlog
 
 MULTIPROC_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 
@@ -56,12 +60,29 @@ DECISION_DURATION = Histogram(
     ["decision"],
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0),
 )
+# Create both series at 0 now, rather than on the first swipe of each kind.
+# A series that appears already holding a count has no earlier sample to
+# take a rate() against, so the swipes before its first scrape would be
+# missing from the latency SLO (design-notes/slos.md). typing.get_args
+# reads the values out of the Literal, so the two lists can't drift.
+for _decision in get_args(Decision):
+    DECISION_DURATION.labels(decision=_decision)
 
 # Requests answered 503 by the load shedder (api/load_shedding.py), by tier.
 LOAD_SHED = Counter(
     "authz_load_shed",
     "Requests answered 503 because the process was at its in-flight cap.",
     ["tier"],
+)
+
+# The subset of those that were swipes (POST /authorizations). The network
+# stands in for each one, so the decision SLO counts it as a bad event
+# (design-notes/slos.md). Its own metric rather than a route label on
+# LOAD_SHED: no label means the series exists at 0 from the start, so the
+# SLO rule needs no `or vector(0)` for a process that has never shed.
+DECISIONS_SHED = Counter(
+    "authz_decisions_shed",
+    "Swipes (POST /authorizations) answered 503 by the load shedder.",
 )
 
 # --- Circuit breakers (API) --------------------------------------------------
@@ -110,6 +131,46 @@ WEBHOOK_DEAD = Counter(
 )
 
 
+# --- Webhook backlog (from the database, on each scrape) --------------------
+
+
+def backlog_families() -> tuple[
+    GaugeMetricFamily, GaugeMetricFamily, GaugeMetricFamily
+]:
+    """The backlog metrics, empty: their names, types and help text."""
+    return (
+        GaugeMetricFamily(
+            "authz_webhook_deliveries",
+            "Webhook deliveries not delivered yet, by status (from the database).",
+            labels=["status"],
+        ),
+        GaugeMetricFamily(
+            "authz_outbox_unpublished",
+            "Outbox events not yet fanned out to endpoints (from the database).",
+        ),
+        GaugeMetricFamily(
+            "authz_webhook_oldest_waiting_age_seconds",
+            "Age of the oldest event not yet delivered to every endpoint "
+            "(0 when none waits).",
+        ),
+    )
+
+
+def backlog_samples(backlog: Backlog) -> list[GaugeMetricFamily]:
+    """The backlog metrics holding one reading.
+
+    Served by both the delivery workers (workers/metrics.py) and the API
+    (api/metrics.py): the alerts on late and dead deliveries must keep
+    working while every delivery worker is stopped (design-notes/slos.md).
+    """
+    deliveries, unpublished, oldest = backlog_families()
+    deliveries.add_metric(["pending"], backlog.pending_deliveries)
+    deliveries.add_metric(["dead"], backlog.dead_deliveries)
+    unpublished.add_metric([], backlog.unpublished_events)
+    oldest.add_metric([], backlog.oldest_waiting_seconds)
+    return [deliveries, unpublished, oldest]
+
+
 def status_class(status_code: int | None) -> str:
     """'2xx', '4xx', ... for an HTTP status; 'error' when there was no response."""
     if status_code is None or not 100 <= status_code <= 599:
@@ -147,12 +208,15 @@ __all__ = [
     "BREAKER_STATE_VALUES",
     "BREAKER_TRANSITIONS",
     "DECISIONS",
+    "DECISIONS_SHED",
     "DECISION_DURATION",
     "LOAD_SHED",
     "MULTIPROC_DIR_ENV",
     "WEBHOOK_ATTEMPTS",
     "WEBHOOK_DEAD",
     "WEBHOOK_EVENT_LAG",
+    "backlog_families",
+    "backlog_samples",
     "mark_process_dead",
     "registry",
     "status_class",

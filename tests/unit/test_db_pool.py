@@ -10,7 +10,12 @@ import pytest
 from sqlalchemy import Engine
 from sqlalchemy.pool import QueuePool
 
-from authz.db import dispose_engine, get_engine
+from authz.db import (
+    METRICS_POOL_TIMEOUT_SECONDS,
+    dispose_engine,
+    get_engine,
+    get_metrics_engine,
+)
 from authz.settings import get_settings
 
 DUMMY_URL = "postgresql+psycopg://user:pass@localhost:1/none"
@@ -76,3 +81,16 @@ def test_concurrent_first_calls_share_one_engine() -> None:
         t.join()
 
     assert len({id(e) for e in engines}) == 1
+
+
+def test_metrics_engine_is_one_connection_that_never_waits_long() -> None:
+    """GET /metrics reads the backlog on its own engine: one connection, and
+    a short wait for it, so a scrape can't queue behind swipes for the main
+    pool and time out (which would mark the API down)."""
+    engine = get_metrics_engine()
+    pool = engine.pool
+    assert isinstance(pool, QueuePool)
+    assert engine is not get_engine()
+    assert (pool.size(), pool._max_overflow) == (1, 0)  # pyright: ignore[reportPrivateUsage]
+    assert pool.timeout() == METRICS_POOL_TIMEOUT_SECONDS
+    assert get_metrics_engine() is engine
