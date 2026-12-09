@@ -1,7 +1,8 @@
 # The whole stack: Postgres, Redis, migrations, the API (4 workers), 2 delivery
 # workers, the hold expiry worker, the fake customer that receives webhooks,
-# Jaeger, which collects their traces (UI on http://localhost:16686), and
-# Prometheus and Grafana for metrics (dashboard on http://localhost:3000).
+# Jaeger, which collects their traces (UI on http://localhost:16686),
+# Prometheus and Grafana for metrics (dashboard on http://localhost:3000), and
+# Alertmanager for the SLO alerts (http://localhost:9093).
 # Spec and edge cases: design-notes/compose-stack.md.
 #
 #   docker compose run --rm --build simulate   # everything, then simulate and check (exit 0 = pass)
@@ -141,11 +142,36 @@ services:
       - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-1d}
     volumes:
       - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # SLO recording rules and alerts (design-notes/slos.md); see them
+      # firing on http://localhost:9090/alerts.
+      - ./docker/prometheus/rules:/etc/prometheus/rules:ro
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
     healthcheck:
       # The image is busybox-based and has wget.
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # Alerting: Prometheus evaluates the rules and sends firing alerts here;
+  # Alertmanager groups them, silences the ones a bigger alert explains
+  # (inhibition) and routes them by severity (docker/alertmanager/
+  # alertmanager.yml). UI on http://localhost:9093. No receiver sends
+  # anything off this machine yet. Nothing waits for it: alerts still show
+  # in Prometheus while it's down.
+  alertmanager:
+    image: prom/alertmanager:v0.30.0
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./docker/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${ALERTMANAGER_PORT:-9093}:9093"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9093/-/ready"]
       interval: 5s
       timeout: 3s
       retries: 10
