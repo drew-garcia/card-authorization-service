@@ -29,6 +29,17 @@ x-app: &app
     # Velocity limits (src/authz/services/velocity.py). Database 0 is the
     # stack's; the tests use 15 on the host's Redis.
     REDIS_URL: redis://redis:6379/0
+    # The limits themselves. The defaults are settings.py's. A long
+    # simulation raises them so its swipes reach the money paths
+    # (captures, reversals, the ledger) instead of stopping at
+    # velocity_exceeded: design-notes/velocity-limits.md, "Sizing a
+    # simulation". Recreate the api after changing one
+    # (docker compose up -d api).
+    VELOCITY_ENABLED: ${VELOCITY_ENABLED:-true}
+    VELOCITY_MAX_AUTHORIZATIONS: ${VELOCITY_MAX_AUTHORIZATIONS:-5}
+    VELOCITY_WINDOW_SECONDS: ${VELOCITY_WINDOW_SECONDS:-600}
+    VELOCITY_DAILY_LIMIT_CENTS: ${VELOCITY_DAILY_LIMIT_CENTS:-50000}
+    VELOCITY_DAILY_WINDOW_SECONDS: ${VELOCITY_DAILY_WINDOW_SECONDS:-86400}
     # Load shedding in each API worker (src/authz/api/load_shedding.py).
     # The defaults are settings.py's; set LOAD_SHEDDING_ENABLED=false to
     # compare a flood with and without it (design-notes/load-shedding.md).

@@ -34,6 +34,14 @@ CONFLICT_MARKER = "already used with a different request body"
 # balance-checked, and the run fails even with no violations seen.
 OVERLOAD_ANSWER_RATE = 0.5
 
+# Above this share of decisions declined velocity_exceeded, the run warns:
+# most swipes stopped at the card's usage limit, so captures, reversals and
+# the ledger saw little traffic, and a pass proves less than it looks. A
+# warning, not a failure: a run that tests the limits on purpose is valid.
+# Velocity limits arrived after the bug bash's sizing rule (20 cards per
+# swipe/s), which gave 83% velocity_exceeded at 25/s for 10 minutes.
+VELOCITY_WARNING_SHARE = 0.5
+
 
 @dataclass
 class CardBook:
@@ -265,6 +273,21 @@ def summarize(
     # and the advices carry the decisions. The run is overloaded only if
     # too few of those got through. A swipe answered in time needs no
     # advice, so a run with no advices at all is fine.
+    decisions = sum(tracker.decisions.values())
+    velocity_share = (
+        round(tracker.decisions["velocity_exceeded"] / decisions, 3)
+        if decisions
+        else None
+    )
+    # A new list, so the tracker's own warnings aren't changed by summarizing.
+    warnings = list(tracker.warnings)
+    if velocity_share is not None and velocity_share > VELOCITY_WARNING_SHARE:
+        warnings.append(
+            f"{velocity_share:.0%} of swipes were declined velocity_exceeded: "
+            "captures, reversals and the ledger were barely exercised. Raise "
+            "the VELOCITY_* limits or add cards "
+            '(design-notes/velocity-limits.md, "Sizing a simulation")'
+        )
     if stand_in:
         overloaded = advice_rate is not None and advice_rate < OVERLOAD_ANSWER_RATE
     else:
@@ -291,6 +314,7 @@ def summarize(
             "p99": _percentile(shed_latencies, 99),
         },
         "decisions": dict(tracker.decisions),
+        "velocity_exceeded_share": velocity_share,
         "unresolved": tracker.unresolved(),
         # Share of swipe attempts (retries included) that got a definite
         # answer (below 500) before the timeout. A 503 from load shedding is
@@ -309,5 +333,5 @@ def summarize(
         "abandoned_tasks": abandoned,
         "interrupted": interrupted,
         "violations": tracker.violations,
-        "warnings": tracker.warnings,
+        "warnings": warnings,
     }
