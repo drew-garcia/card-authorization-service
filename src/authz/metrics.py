@@ -49,12 +49,18 @@ DECISIONS = Counter(
 )
 
 # Buckets in seconds. 1.0 is there on purpose: it is the network's timeout,
-# so the dashboard can show the share of answers that arrived too late.
+# so the dashboard can show the share of answers that arrived too late. 0.1
+# is the latency SLO's threshold (docker/prometheus/rules/slo.yml): the SLI
+# counts the answers in that bucket, so removing it would break the SLO
+# (tests/unit/test_alert_rules.py checks it's there).
+DECISION_DURATION_BUCKETS = (
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0,
+)  # fmt: skip
 DECISION_DURATION = Histogram(
     "authz_decision_duration_seconds",
     "Time to decide a swipe: authorize() from the route, until it returns.",
     ["decision"],
-    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0),
+    buckets=DECISION_DURATION_BUCKETS,
 )
 
 # Requests answered 503 by the load shedder (api/load_shedding.py), by tier.
@@ -97,11 +103,27 @@ WEBHOOK_ATTEMPTS = Counter(
 
 # From the event's created_at (when the swipe committed) to the endpoint's
 # 2xx, retries and backoff included. Backoff is capped at an hour
-# (DELIVERY_MAX_BACKOFF_SECONDS), so the buckets go that far.
+# (DELIVERY_MAX_BACKOFF_SECONDS), so the buckets go that far. 60 is the
+# delivery SLO's threshold, like 0.1 above.
+WEBHOOK_EVENT_LAG_BUCKETS = (
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1,
+    2.5,
+    5,
+    10,
+    30,
+    60,
+    300,
+    900,
+    3600,
+)
 WEBHOOK_EVENT_LAG = Histogram(
     "authz_webhook_event_lag_seconds",
     "Time from an event being written to its successful delivery.",
-    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900, 3600),
+    buckets=WEBHOOK_EVENT_LAG_BUCKETS,
 )
 
 WEBHOOK_DEAD = Counter(
@@ -148,11 +170,13 @@ __all__ = [
     "BREAKER_TRANSITIONS",
     "DECISIONS",
     "DECISION_DURATION",
+    "DECISION_DURATION_BUCKETS",
     "LOAD_SHED",
     "MULTIPROC_DIR_ENV",
     "WEBHOOK_ATTEMPTS",
     "WEBHOOK_DEAD",
     "WEBHOOK_EVENT_LAG",
+    "WEBHOOK_EVENT_LAG_BUCKETS",
     "mark_process_dead",
     "registry",
     "status_class",

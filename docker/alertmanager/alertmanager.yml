@@ -1,0 +1,48 @@
+# Alertmanager for the Compose stack (design-notes/slos.md).
+#
+# Prometheus decides *whether* an alert fires (docker/prometheus/rules/);
+# Alertmanager decides *who hears about it, and how often*: it groups
+# alerts, holds back the ones a bigger alert already explains, and routes by
+# severity. See what it holds on http://localhost:9093 (or
+# GET /api/v2/alerts).
+#
+# Nothing leaves this machine yet: both receivers are empty. A real one goes
+# in `receivers`, e.g. for paging
+#
+#   - name: page
+#     webhook_configs:
+#       - url: https://example.invalid/hooks/alerts
+#
+# (or slack_configs / pagerduty_configs). Its URL or key is a secret: it
+# belongs in a file Alertmanager reads (url_file, api_key_file), never in
+# this committed file (hard rule 7).
+
+route:
+  receiver: ticket
+  # One notification per alert name, not one per label combination.
+  group_by: [alertname]
+  # Wait a little for related alerts to arrive and go out together.
+  group_wait: 10s
+  group_interval: 1m
+  # Still firing: say so again this often.
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="page"]
+      receiver: page
+      repeat_interval: 1h
+
+receivers:
+  - name: page
+  - name: ticket
+
+inhibit_rules:
+  # No delivery worker running explains a stall and late deliveries: one
+  # cause, one page. The others still show in the UI as inhibited.
+  - source_matchers: [alertname="DeliveryWorkersDown"]
+    target_matchers:
+      - alertname=~"WebhookDeliveryStalled|WebhookDeliveryBudgetBurn(Fast|Slow)"
+  # The fast burn covers what the slow one would say.
+  - source_matchers: [alertname="DecisionLatencyBudgetBurnFast"]
+    target_matchers: [alertname="DecisionLatencyBudgetBurnSlow"]
+  - source_matchers: [alertname="WebhookDeliveryBudgetBurnFast"]
+    target_matchers: [alertname="WebhookDeliveryBudgetBurnSlow"]

@@ -22,6 +22,7 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session, create_engine
 
 from authz.api.load_shedding import LoadShedMiddleware
+from authz.db import get_session
 from authz.main import app
 from authz.schemas import WebhookEndpointCreated
 from authz.services.backlog import Backlog, read_backlog
@@ -133,6 +134,79 @@ def test_metrics_endpoint_serves_the_text_format(
     assert {"authz_decisions", "authz_decision_duration_seconds"} <= names
     # An operations endpoint, not part of the API contract.
     assert "/metrics" not in client.get("/openapi.json").json()["paths"]
+
+
+def _backlog_samples(body: str) -> dict[str, list[tuple[dict[str, str], float]]]:
+    """Every sample of the three backlog families in one scrape, by name."""
+    names = {
+        "authz_webhook_deliveries",
+        "authz_outbox_unpublished",
+        "authz_webhook_oldest_waiting_age_seconds",
+    }
+    found: dict[str, list[tuple[dict[str, str], float]]] = {n: [] for n in names}
+    for family in text_string_to_metric_families(body):
+        for s in family.samples:
+            if s.name in names:
+                found[s.name].append((s.labels, s.value))
+    return found
+
+
+def test_metrics_endpoint_serves_the_backlog_without_any_delivery_worker(
+    client: TestClient, engine: Engine, seed_events: SeedEvents
+) -> None:
+    """The delivery alerts read the backlog from the API, so they still fire
+    when every delivery worker (and its own /metrics) is stopped. No worker
+    runs in this test: the API alone reports two events waiting, 2 min old."""
+    seed_events(2, 2)
+    _age_events(engine, 120)
+
+    backlog = _backlog_samples(client.get("/metrics").text)
+
+    assert backlog["authz_outbox_unpublished"] == [({}, 2.0)]
+    assert sorted(
+        backlog["authz_webhook_deliveries"], key=lambda s: s[0]["status"]
+    ) == [
+        ({"status": "dead"}, 0.0),
+        ({"status": "pending"}, 0.0),
+    ]
+    [(_, oldest)] = backlog["authz_webhook_oldest_waiting_age_seconds"]
+    assert 119 <= oldest < 180
+
+
+def test_each_scrape_serves_the_backlog_once(
+    client: TestClient, seed_events: SeedEvents
+) -> None:
+    """Built per scrape, not added to the process registry each time (which
+    would repeat the families, or fail as a duplicate registration)."""
+    seed_events(1, 1)
+    for _ in range(3):
+        response = client.get("/metrics")
+        assert response.status_code == 200
+        assert len(_backlog_samples(response.text)["authz_outbox_unpublished"]) == 1
+
+
+def test_metrics_endpoint_still_answers_when_the_database_is_down(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A database outage leaves the backlog out of the scrape; the process's
+    own metrics are still served, so Prometheus doesn't mark the API down."""
+    unreachable = create_engine(
+        "postgresql+psycopg://nobody@127.0.0.1:1/none",
+        connect_args={"connect_timeout": 1},
+    )
+
+    def broken_session() -> Iterator[Session]:
+        with Session(unreachable) as s:
+            yield s
+
+    app.dependency_overrides[get_session] = broken_session
+    response = client.get("/metrics")
+
+    assert response.status_code == 200
+    assert all(not v for v in _backlog_samples(response.text).values())
+    names = {f.name for f in text_string_to_metric_families(response.text)}
+    assert "authz_decisions" in names
+    assert "could not read the webhook backlog" in caplog.text
 
 
 def _load_shedder() -> LoadShedMiddleware:

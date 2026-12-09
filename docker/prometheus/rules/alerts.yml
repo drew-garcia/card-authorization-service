@@ -1,0 +1,143 @@
+# Alerts (design-notes/slos.md; each alert's runbook is a section there).
+#
+# Severity: `page` wakes someone (users are hurt now, or the error budget is
+# going fast); `ticket` can wait for working hours. Alertmanager routes on it
+# (docker/alertmanager/alertmanager.yml).
+#
+# Burn-rate alerts follow the SRE workbook's multi-window, multi-burn-rate
+# method. A burn rate of 1 spends exactly the budget over the SLO period; 14.4
+# spends 2% of a 30-day budget in 1 h, 6 spends 5% in 6 h. Each alert needs a
+# long window (enough evidence) AND a short one (still happening), so it fires
+# within minutes of a real problem and stops soon after the problem ends.
+#
+# The burn rates alone can't see a stall: the lag histogram only records
+# deliveries that succeeded, so while nothing is delivered it records
+# nothing. WebhookDeliveryStalled and DeliveryWorkersDown cover that, from
+# series the API serves (it reads the backlog from the database), so they
+# fire with every delivery worker stopped.
+
+groups:
+  - name: slo-alerts
+    rules:
+      - alert: DecisionLatencyBudgetBurnFast
+        expr: >-
+          authz:decision_slo_errors:ratio_rate1h > (14.4 * 0.01)
+          and authz:decision_slo_errors:ratio_rate5m > (14.4 * 0.01)
+        for: 2m
+        labels:
+          severity: page
+          slo: decision-latency
+        annotations:
+          summary: Decisions are burning the latency error budget 14x too fast
+          description: >-
+            {{ $value | humanizePercentage }} of swipes in the last hour were
+            slower than 100 ms or shed with a 503 (SLO: at most 1%).
+          runbook: design-notes/slos.md#decisionlatencybudgetburn
+
+      - alert: DecisionLatencyBudgetBurnSlow
+        expr: >-
+          authz:decision_slo_errors:ratio_rate6h > (6 * 0.01)
+          and authz:decision_slo_errors:ratio_rate30m > (6 * 0.01)
+        for: 15m
+        labels:
+          severity: ticket
+          slo: decision-latency
+        annotations:
+          summary: Decisions are burning the latency error budget 6x too fast
+          description: >-
+            {{ $value | humanizePercentage }} of swipes in the last 6 hours were
+            slower than 100 ms or shed with a 503 (SLO: at most 1%).
+          runbook: design-notes/slos.md#decisionlatencybudgetburn
+
+      - alert: WebhookDeliveryBudgetBurnFast
+        expr: >-
+          authz:delivery_slo_errors:ratio_rate1h > (14.4 * 0.001)
+          and authz:delivery_slo_errors:ratio_rate5m > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: page
+          slo: webhook-delivery
+        annotations:
+          summary: Webhooks are burning the delivery error budget 14x too fast
+          description: >-
+            {{ $value | humanizePercentage }} of webhooks delivered in the last
+            hour arrived more than 60 s after their event (SLO: at most 0.1%).
+          runbook: design-notes/slos.md#webhookdeliverybudgetburn
+
+      - alert: WebhookDeliveryBudgetBurnSlow
+        expr: >-
+          authz:delivery_slo_errors:ratio_rate6h > (6 * 0.001)
+          and authz:delivery_slo_errors:ratio_rate30m > (6 * 0.001)
+        for: 15m
+        labels:
+          severity: ticket
+          slo: webhook-delivery
+        annotations:
+          summary: Webhooks are burning the delivery error budget 6x too fast
+          description: >-
+            {{ $value | humanizePercentage }} of webhooks delivered in the last
+            6 hours arrived more than 60 s after their event (SLO: at most 0.1%).
+          runbook: design-notes/slos.md#webhookdeliverybudgetburn
+
+      # The event waiting longest has already missed the 60 s objective. max():
+      # the API and every delivery replica report the same database number.
+      - alert: WebhookDeliveryStalled
+        expr: max(authz_webhook_oldest_waiting_age_seconds) > 60
+        for: 1m
+        labels:
+          severity: page
+          slo: webhook-delivery
+        annotations:
+          summary: A webhook event has waited more than 60 s to be delivered
+          description: >-
+            The oldest undelivered event is {{ $value | humanizeDuration }} old.
+          runbook: design-notes/slos.md#webhookdeliverystalled
+
+      # No delivery replica answering a scrape: stopped, crashed, or not found
+      # in Docker's DNS (then there's no `up` series at all, hence absent()).
+      # Fires even with no traffic, when nothing would show as late yet.
+      - alert: DeliveryWorkersDown
+        expr: absent(up{job="delivery"} == 1)
+        for: 1m
+        labels:
+          severity: page
+          slo: webhook-delivery
+          # absent() of a comparison carries no labels of its own.
+          job: delivery
+        annotations:
+          summary: No webhook delivery worker is running
+          description: >-
+            Prometheus can't scrape any delivery worker. Webhooks queue up in
+            the outbox until one is back.
+          runbook: design-notes/slos.md#deliveryworkersdown
+
+      # Dead: used up every attempt; only a replay sends it again. Any is too
+      # many, but nobody needs waking: the customer can be told, then replay.
+      - alert: WebhookDeliveriesDead
+        expr: max(authz_webhook_deliveries{status="dead"}) > 0
+        labels:
+          severity: ticket
+          slo: webhook-delivery
+        annotations:
+          summary: Webhook deliveries are dead
+          description: >-
+            {{ $value }} deliveries used up every attempt and won't be sent
+            again until replayed.
+          runbook: design-notes/slos.md#webhookdeliveriesdead
+
+      # Without the API's metrics the decision SLO, the stall alert and the
+      # dead count are all blind, and their alerts would go quiet. absent():
+      # quiet is not the same as fine.
+      - alert: ApiScrapeDown
+        expr: absent(up{job="api"} == 1)
+        for: 1m
+        labels:
+          severity: page
+          slo: decision-latency
+          job: api
+        annotations:
+          summary: Prometheus can't scrape the API
+          description: >-
+            The API's /metrics hasn't answered for a minute. Either the API is
+            down, or the SLO alerts that read its metrics are blind.
+          runbook: design-notes/slos.md#apiscrapedown

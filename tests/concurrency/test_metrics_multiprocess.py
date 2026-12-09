@@ -114,6 +114,13 @@ def test_every_scrape_shows_the_sum_over_all_workers(
             assert all("pid" in labels for labels, _ in states)
             assert all(value == 0 for _, value in states)
 
+            # The backlog from the database, once per scrape whichever
+            # worker answers: it isn't per-process, so multiprocess mode must
+            # not sum it across workers (design-notes/slos.md).
+            oldest = _samples(text, "authz_webhook_oldest_waiting_age_seconds")
+            assert len(oldest) == 1
+            assert len(_samples(text, "authz_webhook_deliveries")) == 2
+
 
 def test_a_worker_that_stops_cleanly_drops_its_breaker_gauge(
     start_server: StartServer, tmp_path: Path
