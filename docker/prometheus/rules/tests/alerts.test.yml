@@ -1,0 +1,289 @@
+# Unit tests for the rules, run by `promtool test rules` (scripts/test_alert_rules.sh,
+# and in CI). Synthetic series, one sample per minute ('a+bxN' = start at a,
+# add b, N more times; `stale` = the series disappears, as when a scrape
+# target goes away). exp_alerts lists only alerts that are *firing* at
+# eval_time; an empty list means none is (pending doesn't count).
+
+rule_files:
+  - ../slo.yml
+  - ../alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # --- "Done when: stopping the delivery worker fires the alert" ------------
+  - name: stopping every delivery worker fires DeliveryWorkersDown after 1m
+    interval: 1m
+    input_series:
+      # Two replicas until minute 3, then none (docker compose stop delivery).
+      - series: 'up{job="delivery", instance="172.18.0.7:9100"}'
+        values: '1 1 1 stale'
+      - series: 'up{job="delivery", instance="172.18.0.8:9100"}'
+        values: '1 1 1 stale'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: DeliveryWorkersDown
+        exp_alerts: []
+      - eval_time: 3m # gone, but `for: 1m` holds it pending
+        alertname: DeliveryWorkersDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: DeliveryWorkersDown
+        exp_alerts:
+          - exp_labels: { severity: page, slo: webhook-delivery, job: delivery }
+            exp_annotations:
+              summary: No webhook delivery worker is running
+              description: >-
+                Prometheus can't scrape any delivery worker. Webhooks queue up in
+                the outbox until one is back.
+              runbook: design-notes/slos.md#deliveryworkersdown
+
+  - name: one replica of two down is not a page (delivery goes on)
+    interval: 1m
+    input_series:
+      - series: 'up{job="delivery", instance="172.18.0.7:9100"}'
+        values: '1 1 1 0 0 0 0 0'
+      - series: 'up{job="delivery", instance="172.18.0.8:9100"}'
+        values: '1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: DeliveryWorkersDown
+        exp_alerts: []
+
+  - name: a worker that is scraped but down (up == 0) counts as down
+    interval: 1m
+    input_series:
+      - series: 'up{job="delivery", instance="172.18.0.7:9100"}'
+        values: '1 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: DeliveryWorkersDown
+        exp_alerts:
+          - exp_labels: { severity: page, slo: webhook-delivery, job: delivery }
+            exp_annotations:
+              summary: No webhook delivery worker is running
+              description: >-
+                Prometheus can't scrape any delivery worker. Webhooks queue up in
+                the outbox until one is back.
+              runbook: design-notes/slos.md#deliveryworkersdown
+
+  # With the workers stopped, only the API reports the backlog: the age keeps
+  # climbing from its series alone.
+  - name: an event waiting more than 60 s fires WebhookDeliveryStalled
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_oldest_waiting_age_seconds{job="api", instance="api:8000"}'
+        values: '0 0 30 90 150 210'
+    alert_rule_test:
+      - eval_time: 3m # 90 s: over, pending
+        alertname: WebhookDeliveryStalled
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: WebhookDeliveryStalled
+        exp_alerts:
+          - exp_labels: { severity: page, slo: webhook-delivery }
+            exp_annotations:
+              summary: A webhook event has waited more than 60 s to be delivered
+              description: The oldest undelivered event is 2m 30s old.
+              runbook: design-notes/slos.md#webhookdeliverystalled
+
+  - name: a backlog that drains within 60 s never fires
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_oldest_waiting_age_seconds{job="api", instance="api:8000"}'
+        values: '0 45 50 10 55 0 59 0'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: WebhookDeliveryStalled
+        exp_alerts: []
+
+  # --- Delivery error budget ---------------------------------------------------
+  - name: 2% of deliveries over 60 s burns the budget fast
+    interval: 1m
+    input_series:
+      # 10 deliveries a second, 2% of them later than 60 s (budget: 0.1%).
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="d1"}'
+        values: '0+600x90'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="d1", le="60"}'
+        values: '0+588x90'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: WebhookDeliveryBudgetBurnFast
+        exp_alerts:
+          - exp_labels: { severity: page, slo: webhook-delivery }
+            exp_annotations:
+              summary: Webhooks are burning the delivery error budget 14x too fast
+              description: >-
+                2% of webhooks delivered in the last
+                hour arrived more than 60 s after their event (SLO: at most 0.1%).
+              runbook: design-notes/slos.md#webhookdeliverybudgetburn
+
+  - name: 0.05% of deliveries over 60 s is inside the budget
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="d1"}'
+        values: '0+600x90'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="d1", le="60"}'
+        values: '0+599.7x90'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: WebhookDeliveryBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: WebhookDeliveryBudgetBurnSlow
+        exp_alerts: []
+
+  - name: two replicas are summed, and an older client's le="60.0" still matches
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="d1"}'
+        values: '0+300x10'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="d1", le="60"}'
+        values: '0+300x10'
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="d2"}'
+        values: '0+300x10'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="d2", le="60.0"}'
+        values: '0+240x10'
+    promql_expr_test:
+      # (600 - 540) / 600 per minute.
+      - expr: authz:delivery_slo_errors:ratio_rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'authz:delivery_slo_errors:ratio_rate5m'
+            value: 0.1
+
+  # --- Decision latency error budget ---------------------------------------------
+  - name: shed swipes count against the latency SLO
+    interval: 1m
+    input_series:
+      # Every decision under 100 ms, but 1 swipe in 5 shed with a 503.
+      - series: 'authz_decision_duration_seconds_count{job="api", decision="approved"}'
+        values: '0+600x60'
+      - series: 'authz_decision_duration_seconds_bucket{job="api", decision="approved", le="0.1"}'
+        values: '0+600x60'
+      - series: 'authz_load_shed_total{job="api", tier="sheddable"}'
+        values: '0+150x60'
+      # Critical-tier sheds are advices, captures and reversals, not swipes.
+      - series: 'authz_load_shed_total{job="api", tier="critical"}'
+        values: '0+1000x60'
+    promql_expr_test:
+      - expr: authz:decision_slo_errors:ratio_rate5m
+        eval_time: 30m
+        exp_samples:
+          - labels: 'authz:decision_slo_errors:ratio_rate5m'
+            value: 0.2
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: DecisionLatencyBudgetBurnFast
+        exp_alerts:
+          - exp_labels: { severity: page, slo: decision-latency }
+            exp_annotations:
+              summary: Decisions are burning the latency error budget 14x too fast
+              description: >-
+                20% of swipes in the last hour were
+                slower than 100 ms or shed with a 503 (SLO: at most 1%).
+              runbook: design-notes/slos.md#decisionlatencybudgetburn
+
+  - name: slow decisions burn the budget even before anything is shed
+    interval: 1m
+    input_series:
+      # 5% of approvals over 100 ms...
+      - series: 'authz_decision_duration_seconds_count{job="api", decision="approved"}'
+        values: '0+600x60'
+      - series: 'authz_decision_duration_seconds_bucket{job="api", decision="approved", le="0.1"}'
+        values: '0+570x60'
+      # ...and 20% of declines: summed across decisions, 12.5% overall. Over
+      # the slow-burn line (6%), under the fast one (14.4%): a ticket, no page.
+      - series: 'authz_decision_duration_seconds_count{job="api", decision="declined"}'
+        values: '0+600x60'
+      - series: 'authz_decision_duration_seconds_bucket{job="api", decision="declined", le="0.1"}'
+        values: '0+480x60'
+    promql_expr_test:
+      - expr: authz:decision_slo_errors:ratio_rate1h
+        eval_time: 60m
+        exp_samples:
+          - labels: 'authz:decision_slo_errors:ratio_rate1h'
+            value: 0.125
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: DecisionLatencyBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: DecisionLatencyBudgetBurnSlow
+        exp_alerts:
+          - exp_labels: { severity: ticket, slo: decision-latency }
+            exp_annotations:
+              summary: Decisions are burning the latency error budget 6x too fast
+              description: >-
+                12.5% of swipes in the last 6 hours were
+                slower than 100 ms or shed with a 503 (SLO: at most 1%).
+              runbook: design-notes/slos.md#decisionlatencybudgetburn
+
+  - name: an idle stack has no error ratio and no burn alerts
+    interval: 1m
+    input_series:
+      - series: 'authz_decision_duration_seconds_count{job="api", decision="approved"}'
+        values: '0x60'
+      - series: 'authz_decision_duration_seconds_bucket{job="api", decision="approved", le="0.1"}'
+        values: '0x60'
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="d1"}'
+        values: '0x60'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="d1", le="60"}'
+        values: '0x60'
+    promql_expr_test:
+      - expr: authz:decision_slo_errors:ratio_rate5m
+        eval_time: 60m
+        exp_samples: []
+      - expr: authz:delivery_slo_errors:ratio_rate5m
+        eval_time: 60m
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: DecisionLatencyBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: WebhookDeliveryBudgetBurnFast
+        exp_alerts: []
+
+  # --- Dead deliveries and blind spots -------------------------------------------
+  - name: one dead delivery fires WebhookDeliveriesDead at once
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_deliveries{job="api", instance="api:8000", status="dead"}'
+        values: '0 0 1 1'
+      - series: 'authz_webhook_deliveries{job="delivery", instance="d1", status="dead"}'
+        values: '0 0 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: WebhookDeliveriesDead
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: WebhookDeliveriesDead
+        exp_alerts:
+          - exp_labels: { severity: ticket, slo: webhook-delivery }
+            exp_annotations:
+              summary: Webhook deliveries are dead
+              description: >-
+                1 deliveries used up every attempt and won't be sent
+                again until replayed.
+              runbook: design-notes/slos.md#webhookdeliveriesdead
+
+  - name: losing the API's metrics fires ApiScrapeDown
+    interval: 1m
+    input_series:
+      - series: 'up{job="api", instance="api:8000"}'
+        values: '1 1 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ApiScrapeDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ApiScrapeDown
+        exp_alerts:
+          - exp_labels: { severity: page, slo: decision-latency, job: api }
+            exp_annotations:
+              summary: Prometheus can't scrape the API
+              description: >-
+                The API's /metrics hasn't answered for a minute. Either the API is
+                down, or the SLO alerts that read its metrics are blind.
+              runbook: design-notes/slos.md#apiscrapedown

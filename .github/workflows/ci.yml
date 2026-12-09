@@ -108,6 +108,18 @@ jobs:
           path: ${{ runner.temp }}/pytest/**/*.log
           if-no-files-found: ignore
 
+  # The SLO alert rules (docker/prometheus/rules/): promtool's unit tests
+  # feed them synthetic series and check which alerts fire when, including
+  # "every delivery worker stopped". Configs are checked with promtool and
+  # amtool from the images the stack runs. Seconds, so its own job.
+  alert-rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check configs and run the rule tests
+        run: scripts/test_alert_rules.sh
+
   # The network simulator against a real 4-worker server for 10 seconds, then
   # the invariant checker on every hard rule, before and after expiring the
   # holds the run left pending. Its own job, so it reports in a couple of
