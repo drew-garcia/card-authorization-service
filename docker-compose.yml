@@ -33,8 +33,9 @@ x-app: &app
     # simulation raises them so its swipes reach the money paths
     # (captures, reversals, the ledger) instead of stopping at
     # velocity_exceeded: design-notes/velocity-limits.md, "Sizing a
-    # simulation". Recreate the api after changing one
-    # (docker compose up -d api).
+    # simulation". Put them on the `docker compose run ... simulate` command
+    # itself: run recreates the api with the values it sees, so setting them
+    # only on an earlier `up` is undone by the run.
     VELOCITY_ENABLED: ${VELOCITY_ENABLED:-true}
     VELOCITY_MAX_AUTHORIZATIONS: ${VELOCITY_MAX_AUTHORIZATIONS:-5}
     VELOCITY_WINDOW_SECONDS: ${VELOCITY_WINDOW_SECONDS:-600}

@@ -117,15 +117,14 @@ The simulator picks a card uniformly for each swipe (plus bursts on hot cards), 
 
 Two ways to get a run that exercises money:
 
-- **Raise the limits for the run (the 10-minute recipe).** Compose passes the `VELOCITY_*` variables through from the shell or `.env`, defaulting to `settings.py`'s values. The API reads them at startup, so recreate it:
+- **Raise the limits for the run (the 10-minute recipe).** Compose passes the `VELOCITY_*` variables through from the shell or `.env`, defaulting to `settings.py`'s values. Put them on the `run` command itself:
 
   ```bash
-  VELOCITY_MAX_AUTHORIZATIONS=1000 VELOCITY_DAILY_LIMIT_CENTS=100000000 docker compose up -d --wait api
-  SIM_SECONDS=600 SIM_RATE=25 SIM_CARDS=500 docker compose run --rm --build simulate
-  docker compose up -d --wait api   # back to the defaults
+  VELOCITY_MAX_AUTHORIZATIONS=1000 VELOCITY_DAILY_LIMIT_CENTS=100000000 \
+    SIM_SECONDS=600 SIM_RATE=25 SIM_CARDS=500 docker compose run --rm --build simulate
   ```
 
-  The limiter still runs (Lua script, slot release, breaker), it just never says no. The short default runs (CI, `docker compose run --rm simulate`) keep the real limits, so `velocity_exceeded` stays covered.
+  `simulate` depends on the api, so `docker compose run` recreates the api with whatever limits that command sees before the simulator starts. That cuts both ways: raising them in a separate `docker compose up` and then running `simulate` without them silently puts the defaults back (found the hard way: the first try of this recipe was still 83% `velocity_exceeded`). The next plain `docker compose run --rm simulate` restores the defaults. The limiter still runs (Lua script, slot release, breaker); it just never says no. The short default runs (CI, `docker compose run --rm simulate`) keep the real limits, so `velocity_exceeded` stays covered. If the summary still shows the velocity warning, the limits didn't reach the api: `docker compose exec api env | grep VELOCITY`.
 - **Add cards.** Keep the limits and use about `120 × rate` cards (5 approvals per card per 10 minutes): 3,000 at 25/s. The daily $500 cap holds too, since the average swipe is about $50.
 
 The simulator's summary now warns when more than half the decisions are `velocity_exceeded` (`VELOCITY_WARNING_SHARE` in `simulator/checks.py`). It's a warning, not a failure, because a run that tests the limits on purpose is valid.
