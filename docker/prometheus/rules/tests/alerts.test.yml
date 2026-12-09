@@ -287,3 +287,59 @@ tests:
                 The API's /metrics hasn't answered for a minute. Either the API is
                 down, or the SLO alerts that read its metrics are blind.
               runbook: design-notes/slos.md#apiscrapedown
+
+  # --- Hold expiry ---------------------------------------------------------------
+  - name: holds left overdue for 10 minutes fire HoldExpiryStalled
+    interval: 1m
+    input_series:
+      # The expiry worker stops at minute 1: two holds pass the window and stay.
+      - series: 'authz_holds_overdue{job="api", instance="api:8000"}'
+        values: '0 2x12'
+      - series: 'authz_holds_overdue{job="delivery", instance="d1"}'
+        values: '0 2x12'
+    alert_rule_test:
+      - eval_time: 10m # overdue for 9 minutes: still pending
+        alertname: HoldExpiryStalled
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: HoldExpiryStalled
+        exp_alerts:
+          - exp_labels: { severity: ticket, component: hold-expiry }
+            exp_annotations:
+              summary: Pending holds are past their expiry window and not being released
+              description: >-
+                2 pending holds are older than the expiry window; their
+                cents are still held on customers' cards.
+              runbook: design-notes/slos.md#holdexpirystalled
+
+  - name: a healthy expiry worker's once-a-minute catch-up never fires HoldExpiryStalled
+    interval: 1m
+    input_series:
+      # Holds pass the window between runs and are expired at the next one,
+      # so the gauge blips and drops back to 0 every few minutes.
+      - series: 'authz_holds_overdue{job="api", instance="api:8000"}'
+        values: '0 3 0 0 1 0 5 0 0 2 0 0 4 0 0 1 0'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: HoldExpiryStalled
+        exp_alerts: []
+
+  - name: HoldExpiryStalled resolves once the worker catches up
+    interval: 1m
+    input_series:
+      - series: 'authz_holds_overdue{job="api", instance="api:8000"}'
+        values: '4x12 0x3'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: HoldExpiryStalled
+        exp_alerts:
+          - exp_labels: { severity: ticket, component: hold-expiry }
+            exp_annotations:
+              summary: Pending holds are past their expiry window and not being released
+              description: >-
+                4 pending holds are older than the expiry window; their
+                cents are still held on customers' cards.
+              runbook: design-notes/slos.md#holdexpirystalled
+      - eval_time: 14m
+        alertname: HoldExpiryStalled
+        exp_alerts: []

@@ -20,6 +20,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_l
 from authz import metrics
 from authz.api.deps import MetricsSessionDep, SessionClosingRoute
 from authz.backlog_metrics import FixedCollector, backlog_families
+from authz.settings import get_settings
 
 router = APIRouter(tags=["metrics"], route_class=SessionClosingRoute)
 
@@ -34,6 +35,9 @@ def get_metrics(session: MetricsSessionDep) -> Response:
     # collector to that on every request would pile them up. Two registries'
     # text output concatenated is still valid: each family appears once.
     backlog = CollectorRegistry(auto_describe=False)
-    backlog.register(FixedCollector(backlog_families(lambda: session)))
+    families = backlog_families(
+        lambda: session, hold_expiry_seconds=get_settings().hold_expiry_seconds
+    )
+    backlog.register(FixedCollector(families))
     body = generate_latest(metrics.registry()) + generate_latest(backlog)
     return Response(body, media_type=CONTENT_TYPE_LATEST)

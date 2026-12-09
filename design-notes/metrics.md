@@ -34,6 +34,8 @@ curl -s localhost:8080/metrics | grep authz_         # the API's raw metrics
 | `authz_webhook_deliveries` | gauge (from Postgres) | `status` (pending/dead) | on each scrape, by the API and the workers (`authz/backlog_metrics.py`) |
 | `authz_outbox_unpublished` | gauge (from Postgres) | | the same |
 | `authz_webhook_oldest_waiting_age_seconds` | gauge (from Postgres) | | the same |
+| `authz_holds_overdue` | gauge (from Postgres) | | the same: pending holds older than `HOLD_EXPIRY_SECONDS`, which the hold expiry worker (no metrics of its own) should have released |
+| `authz_hold_oldest_overdue_seconds` | gauge (from Postgres) | | the same: how far past the window the oldest pending hold is |
 
 Labels are small closed sets only. No card id, endpoint id or URL: each distinct value is its own time series, and a URL can hold a token.
 

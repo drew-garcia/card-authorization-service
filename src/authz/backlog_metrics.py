@@ -1,4 +1,4 @@
-"""The webhook backlog as Prometheus gauges, for every process that serves /metrics.
+"""The webhook and hold-expiry backlogs as Prometheus gauges, for every process that serves /metrics.
 
 Both the API (GET /metrics) and the delivery worker (its METRICS_PORT) serve
 these. The API is the one that matters for alerting: when every delivery
@@ -6,6 +6,10 @@ worker is stopped, the worker's /metrics goes with it, and an alert built
 only on series the worker serves would go quiet exactly when delivery has
 stalled. The API keeps reporting the backlog from the database, so the
 "delivery stalled" alert can fire (design-notes/slos.md).
+
+The same goes for the hold expiry worker, which serves no metrics at all:
+the overdue-holds gauges come from the database through these processes, so
+"hold expiry stalled" can fire while that worker is down.
 
 Every process reports the same numbers (they come from the database), so
 the rules and the dashboard take max() across them.
@@ -23,8 +27,8 @@ from authz.services.backlog import Backlog, read_backlog
 logger = logging.getLogger(__name__)
 
 
-def families() -> tuple[GaugeMetricFamily, GaugeMetricFamily, GaugeMetricFamily]:
-    """The three backlog families, empty (describe() and collect() both use them)."""
+def families() -> tuple[GaugeMetricFamily, ...]:
+    """The backlog families, empty (describe() and collect() both use them)."""
     return (
         GaugeMetricFamily(
             "authz_webhook_deliveries",
@@ -40,19 +44,33 @@ def families() -> tuple[GaugeMetricFamily, GaugeMetricFamily, GaugeMetricFamily]
             "Age of the oldest event not yet delivered to every endpoint "
             "(0 when none waits).",
         ),
+        GaugeMetricFamily(
+            "authz_holds_overdue",
+            "Pending holds older than the expiry window, which the hold expiry "
+            "worker should have expired (from the database).",
+        ),
+        GaugeMetricFamily(
+            "authz_hold_oldest_overdue_seconds",
+            "How far past the expiry window the oldest pending hold is "
+            "(0 when none is overdue).",
+        ),
     )
 
 
 def to_families(backlog: Backlog) -> list[GaugeMetricFamily]:
-    deliveries, unpublished, oldest = families()
+    deliveries, unpublished, oldest, overdue, overdue_age = families()
     deliveries.add_metric(["pending"], backlog.pending_deliveries)
     deliveries.add_metric(["dead"], backlog.dead_deliveries)
     unpublished.add_metric([], backlog.unpublished_events)
     oldest.add_metric([], backlog.oldest_waiting_seconds)
-    return [deliveries, unpublished, oldest]
+    overdue.add_metric([], backlog.overdue_holds)
+    overdue_age.add_metric([], backlog.oldest_overdue_hold_seconds)
+    return [deliveries, unpublished, oldest, overdue, overdue_age]
 
 
-def backlog_families(open_session: Callable[[], Session]) -> list[GaugeMetricFamily]:
+def backlog_families(
+    open_session: Callable[[], Session], *, hold_expiry_seconds: int
+) -> list[GaugeMetricFamily]:
     """Read the backlog and return it as gauges; [] if the database can't answer.
 
     `open_session` returns a new session (the worker passes one built from its
@@ -63,7 +81,7 @@ def backlog_families(open_session: Callable[[], Session]) -> list[GaugeMetricFam
     """
     try:
         with open_session() as session:
-            backlog = read_backlog(session)
+            backlog = read_backlog(session, hold_expiry_seconds=hold_expiry_seconds)
     except Exception:
         logger.exception("could not read the webhook backlog for /metrics")
         return []

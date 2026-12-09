@@ -141,3 +141,23 @@ groups:
             The API's /metrics hasn't answered for a minute. Either the API is
             down, or the SLO alerts that read its metrics are blind.
           runbook: design-notes/slos.md#apiscrapedown
+
+      # The hold expiry worker exports no metrics. The API (and each delivery
+      # worker) reports, from the database, how many pending holds are past
+      # the expiry window: the money the worker should have given back. A
+      # healthy worker clears them within one interval (60 s), so 10 minutes
+      # of overdue holds means it is stopped, failing, or far behind. Ticket,
+      # not page: the window is days long, so an hour's delay costs a
+      # customer an hour more of held money, not a declined swipe right now.
+      - alert: HoldExpiryStalled
+        expr: max(authz_holds_overdue) > 0
+        for: 10m
+        labels:
+          severity: ticket
+          component: hold-expiry
+        annotations:
+          summary: Pending holds are past their expiry window and not being released
+          description: >-
+            {{ $value }} pending holds are older than the expiry window; their
+            cents are still held on customers' cards.
+          runbook: design-notes/slos.md#holdexpirystalled

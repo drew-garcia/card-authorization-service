@@ -113,6 +113,7 @@ def test_the_required_alerts_exist() -> None:
         "WebhookDeliveryStalled",
         "DeliveryWorkersDown",
         "WebhookDeliveriesDead",
+        "HoldExpiryStalled",
     } <= names
 
 
