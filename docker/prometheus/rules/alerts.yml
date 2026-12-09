@@ -1,0 +1,191 @@
+# Alerts (design-notes/slos.md). Prometheus evaluates them every 5 s and
+# shows their state at http://localhost:9090/alerts; there is no
+# Alertmanager, so nothing is sent anywhere (owner's decision).
+#
+# Labels: severity is page (someone acts now) or ticket (someone acts
+# today); slo names the objective an alert protects, when there is one.
+# Each alert's runbook is a section of design-notes/slos.md.
+#
+# The SLO alerts are multiwindow, multi-burn-rate alerts (Google SRE
+# workbook, "Alerting on SLOs"). A burn rate of 1 spends the whole error
+# budget in exactly the SLO period; 14.4 spends 2% of a 30-day budget in an
+# hour, 6 spends 5% in 6 hours. Each fires only while the long window AND
+# a short one (1/12 of it) both burn that fast. The long window means it
+# has been bad for a while; the short window lets it resolve within minutes
+# once the problem is fixed.
+#
+# The SLO alerts only see events that happened. The others catch the
+# outages that produce none: with the delivery workers stopped nothing gets
+# delivered, so the delivery SLO's ratio is 0/0 and stays silent, and
+# WebhookDeliveryStalled is the alert that fires.
+groups:
+  - name: authz-slo-alerts
+    rules:
+      # --- Decision latency: 99% of decisions under 100 ms ---------------
+      # Budget 1% (0.01).
+      - alert: DecisionLatencySLOFastBurn
+        expr: |
+          authz:slo_decision_latency:error_ratio_rate1h > (14.4 * 0.01)
+          and
+          authz:slo_decision_latency:error_ratio_rate5m > (14.4 * 0.01)
+        for: 1m
+        labels:
+          severity: page
+          slo: decision-latency
+        annotations:
+          summary: Decisions are burning the latency error budget 14x too fast
+          description: >-
+            {{ $value | humanizePercentage }} of swipes in the last hour took
+            100 ms or longer or were shed (the SLO allows 1%).
+          runbook: design-notes/slos.md#decisionlatencyslofastburn--decisionlatencysloslowburn
+
+      - alert: DecisionLatencySLOSlowBurn
+        expr: |
+          authz:slo_decision_latency:error_ratio_rate6h > (6 * 0.01)
+          and
+          authz:slo_decision_latency:error_ratio_rate30m > (6 * 0.01)
+        for: 5m
+        labels:
+          severity: page
+          slo: decision-latency
+        annotations:
+          summary: Decisions are burning the latency error budget 6x too fast
+          description: >-
+            {{ $value | humanizePercentage }} of swipes in the last 6 hours took
+            100 ms or longer or were shed (the SLO allows 1%).
+          runbook: design-notes/slos.md#decisionlatencyslofastburn--decisionlatencysloslowburn
+
+      # --- Webhook delivery: 99.9% of events delivered within 60 s ---------
+      # Budget 0.1% (0.001).
+      - alert: WebhookDeliverySLOFastBurn
+        expr: |
+          authz:slo_webhook_delivery:error_ratio_rate1h > (14.4 * 0.001)
+          and
+          authz:slo_webhook_delivery:error_ratio_rate5m > (14.4 * 0.001)
+        for: 1m
+        labels:
+          severity: page
+          slo: webhook-delivery
+        annotations:
+          summary: Webhooks are burning the delivery error budget 14x too fast
+          description: >-
+            {{ $value | humanizePercentage }} of webhook deliveries in the last
+            hour arrived more than 60 s late or went dead (the SLO allows 0.1%).
+          runbook: design-notes/slos.md#webhookdeliveryslofastburn--webhookdeliverysloslowburn
+
+      - alert: WebhookDeliverySLOSlowBurn
+        expr: |
+          authz:slo_webhook_delivery:error_ratio_rate6h > (6 * 0.001)
+          and
+          authz:slo_webhook_delivery:error_ratio_rate30m > (6 * 0.001)
+        for: 5m
+        labels:
+          severity: page
+          slo: webhook-delivery
+        annotations:
+          summary: Webhooks are burning the delivery error budget 6x too fast
+          description: >-
+            {{ $value | humanizePercentage }} of webhook deliveries in the last
+            6 hours arrived more than 60 s late or went dead (the SLO allows 0.1%).
+          runbook: design-notes/slos.md#webhookdeliveryslofastburn--webhookdeliverysloslowburn
+
+  - name: authz-delivery-alerts
+    rules:
+      # Events are waiting longer than the SLO's 60 s right now. Fires when
+      # delivery stops for any reason: workers stopped or stuck, fan-out
+      # stuck, an endpoint failing and backing off, or no endpoint
+      # registered. The gauge comes from the database, through the API's
+      # /metrics as well as the workers', so it is still there while every
+      # worker is down. max(): every target reports the same number.
+      - alert: WebhookDeliveryStalled
+        expr: max(authz_webhook_oldest_waiting_age_seconds) > 60
+        for: 1m
+        labels:
+          severity: page
+          slo: webhook-delivery
+        annotations:
+          summary: Webhook events are waiting longer than 60 s
+          description: >-
+            The oldest undelivered event is {{ $value | humanizeDuration }} old;
+            the SLO is delivery within 60 s.
+          runbook: design-notes/slos.md#webhookdeliverystalled
+
+      # No delivery worker is being scraped. dns_sd_configs drops a stopped
+      # replica's target entirely (no up == 0 is left behind), so this asks
+      # whether any target is up at all, rather than whether one is down.
+      - alert: DeliveryWorkersDown
+        expr: absent(up{job="delivery"} == 1)
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: No webhook delivery worker is running
+          description: >-
+            Prometheus has scraped no delivery worker for a minute. Events
+            pile up in the outbox until one is back.
+          runbook: design-notes/slos.md#deliveryworkersdown
+
+      # A delivery used its last attempt in the last 10 minutes. From the
+      # workers' counter, so it needs a worker that's up; the alert below,
+      # from the database, covers the rest.
+      - alert: WebhookDeliveriesDied
+        expr: sum(increase(authz_webhook_dead_total[10m])) > 0
+        labels:
+          severity: page
+          slo: webhook-delivery
+        annotations:
+          summary: Webhook deliveries went dead
+          description: >-
+            Deliveries that used their last attempt in the last 10 minutes:
+            about {{ $value | humanize }}. Their customers won't get those
+            events unless they are replayed.
+          runbook: design-notes/slos.md#webhookdeliveriesdied--webhookdeaddeliveriespresent
+
+      # Dead deliveries exist (from the database). Stays firing until they
+      # are replayed or dealt with, whenever they died.
+      - alert: WebhookDeadDeliveriesPresent
+        expr: max(authz_webhook_deliveries{status="dead"}) > 0
+        for: 5m
+        labels:
+          severity: ticket
+          slo: webhook-delivery
+        annotations:
+          summary: Dead webhook deliveries are waiting for a replay
+          description: >-
+            Dead deliveries: {{ $value | humanize }}. They won't be retried
+            without a replay.
+          runbook: design-notes/slos.md#webhookdeliveriesdied--webhookdeaddeliveriespresent
+
+  - name: authz-availability-alerts
+    rules:
+      # With the API down, no swipe is decided or timed, so the latency SLO
+      # has no events and can't fire. absent(... == 1) covers both a failing
+      # scrape (up == 0) and no target at all.
+      - alert: ApiDown
+        expr: absent(up{job="api"} == 1)
+        for: 1m
+        labels:
+          severity: page
+          slo: decision-latency
+        annotations:
+          summary: The authorization API is not answering scrapes
+          description: >-
+            Prometheus has failed to scrape the API for a minute. The network
+            stands in for every swipe it can't reach.
+          runbook: design-notes/slos.md#apidown
+
+      # The backlog gauges are missing: the API and every worker failed to
+      # read the database, or none is being scraped. The alerts built on them
+      # (WebhookDeliveryStalled, WebhookDeadDeliveriesPresent) can't fire
+      # without them, so this one says that the watcher itself is blind.
+      - alert: BacklogMetricsMissing
+        expr: absent(authz_webhook_oldest_waiting_age_seconds)
+        for: 2m
+        labels:
+          severity: ticket
+        annotations:
+          summary: The webhook backlog can't be measured
+          description: >-
+            No target has reported the webhook backlog for 2 minutes, so the
+            stalled and dead delivery alerts can't fire.
+          runbook: design-notes/slos.md#backlogmetricsmissing

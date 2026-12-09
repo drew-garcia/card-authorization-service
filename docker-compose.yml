@@ -52,8 +52,8 @@ services:
   postgres:
     image: postgres:17
     # The default max_connections (100) is too close to what the stack uses:
-    # 4 API workers x 10 + 2 delivery workers x 10 + hold expiry 10, plus the
-    # simulator and checker. See DB_POOL_SIZE in src/authz/settings.py.
+    # 4 API workers x (10 + 1 for /metrics) + 2 delivery workers x 10 + hold
+    # expiry 10, plus the simulator and checker. See DB_POOL_SIZE in src/authz/settings.py.
     command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_USER: authz
@@ -134,6 +134,8 @@ services:
   # prometheus.yml). UI on http://localhost:9090. Like Jaeger, nothing waits
   # for it: if it's down, the stack runs on and the dashboard has a gap.
   # Short retention and no volume: a dev stack's metrics are worth a day.
+  # It also evaluates the SLO rules and alerts in docker/prometheus/rules
+  # (design-notes/slos.md); http://localhost:9090/alerts shows them.
   prometheus:
     image: prom/prometheus:v3.16.0
     command:
@@ -141,6 +143,8 @@ services:
       - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-1d}
     volumes:
       - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # SLO recording rules and alerts (design-notes/slos.md).
+      - ./docker/prometheus/rules:/etc/prometheus/rules:ro
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
     healthcheck:

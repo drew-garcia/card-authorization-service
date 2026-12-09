@@ -1,0 +1,420 @@
+# Unit tests for the SLO recording rules and alerts, run by
+# `promtool test rules` (tests/unit/test_alert_rules.py runs them in pytest).
+# Each case feeds made-up series, one sample per interval, and checks which
+# alerts are firing at given times.
+#
+# Series notation: `a+bxN` is a, a+b, ... (N+1 samples); `_` is no sample;
+# `stale` is a staleness marker, which is what real Prometheus writes when
+# a target disappears (a stopped delivery replica).
+rule_files:
+  - ../slo.yml
+  - ../alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # --- The "done when": the delivery workers stop ------------------------
+  # Both workers stop at minute 5. Swipes keep coming, so events pile up in
+  # the outbox, and the oldest one's age (read from the database through
+  # the API's /metrics) climbs 60 s a minute.
+  - name: stopping the delivery workers fires WebhookDeliveryStalled and DeliveryWorkersDown
+    interval: 1m
+    input_series:
+      - series: 'up{job="api", instance="api:8000"}'
+        values: '1x20'
+      - series: 'up{job="delivery", instance="172.18.0.7:9100"}'
+        values: '1x4 stale'
+      - series: 'up{job="delivery", instance="172.18.0.8:9100"}'
+        values: '1x4 stale'
+      - series: 'authz_webhook_oldest_waiting_age_seconds{job="api", instance="api:8000"}'
+        values: '1x4 30+60x15'
+      - series: 'authz_webhook_oldest_waiting_age_seconds{job="delivery", instance="172.18.0.7:9100"}'
+        values: '1x4 stale'
+    alert_rule_test:
+      # Running normally: nothing.
+      - eval_time: 4m
+        alertname: WebhookDeliveryStalled
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: DeliveryWorkersDown
+        exp_alerts: []
+      # Minute 6: the oldest event is 90 s old (pending); minute 7: firing.
+      - eval_time: 6m
+        alertname: WebhookDeliveryStalled
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: WebhookDeliveryStalled
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: webhook-delivery
+            exp_annotations:
+              summary: Webhook events are waiting longer than 60 s
+              description: The oldest undelivered event is 2m 30s old; the SLO is delivery within 60 s.
+              runbook: design-notes/slos.md#webhookdeliverystalled
+      - eval_time: 7m
+        alertname: DeliveryWorkersDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: No webhook delivery worker is running
+              description: Prometheus has scraped no delivery worker for a minute. Events pile up in the outbox until one is back.
+              runbook: design-notes/slos.md#deliveryworkersdown
+      # The backlog is still measured (through the API), so this stays quiet.
+      - eval_time: 10m
+        alertname: BacklogMetricsMissing
+        exp_alerts: []
+
+  - name: one worker of two stopping is not an outage
+    interval: 1m
+    input_series:
+      - series: 'up{job="delivery", instance="172.18.0.7:9100"}'
+        values: '1x4 stale'
+      - series: 'up{job="delivery", instance="172.18.0.8:9100"}'
+        values: '1x20'
+      - series: 'authz_webhook_oldest_waiting_age_seconds{job="api", instance="api:8000"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DeliveryWorkersDown
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: WebhookDeliveryStalled
+        exp_alerts: []
+
+  - name: the backlog going unmeasured fires BacklogMetricsMissing
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_oldest_waiting_age_seconds{job="api", instance="api:8000"}'
+        values: '1x4 stale'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BacklogMetricsMissing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: BacklogMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: The webhook backlog can't be measured
+              description: No target has reported the webhook backlog for 2 minutes, so the stalled and dead delivery alerts can't fire.
+              runbook: design-notes/slos.md#backlogmetricsmissing
+
+  # --- Dead deliveries ------------------------------------------------------
+  - name: a delivery going dead fires both dead alerts, and the page clears
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_dead_total{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0x10 1x30'
+      - series: 'authz_webhook_deliveries{job="api", instance="api:8000", status="dead"}'
+        values: '0x10 1x30'
+      - series: 'authz_webhook_deliveries{job="delivery", instance="172.18.0.7:9100", status="dead"}'
+        values: '0x10 1x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: WebhookDeliveriesDied
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: WebhookDeliveriesDied
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: webhook-delivery
+            exp_annotations:
+              summary: Webhook deliveries went dead
+              description: "Deliveries that used their last attempt in the last 10 minutes: about 1. Their customers won't get those events unless they are replayed."
+              runbook: design-notes/slos.md#webhookdeliveriesdied--webhookdeaddeliveriespresent
+      # 10 minutes later the new death is out of the window...
+      - eval_time: 25m
+        alertname: WebhookDeliveriesDied
+        exp_alerts: []
+      # ...but the dead row is still there.
+      - eval_time: 25m
+        alertname: WebhookDeadDeliveriesPresent
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              slo: webhook-delivery
+            exp_annotations:
+              summary: Dead webhook deliveries are waiting for a replay
+              description: "Dead deliveries: 1. They won't be retried without a replay."
+              runbook: design-notes/slos.md#webhookdeliveriesdied--webhookdeaddeliveriespresent
+
+  - name: no dead deliveries, no dead alerts
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_dead_total{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0x30'
+      - series: 'authz_webhook_deliveries{job="api", instance="api:8000", status="dead"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: WebhookDeliveriesDied
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: WebhookDeadDeliveriesPresent
+        exp_alerts: []
+
+  # --- Decision latency SLO -------------------------------------------------
+  # 10 swipes a second (600 a minute) in every case.
+  - name: half the swipes slower than 100 ms fires the fast burn
+    interval: 1m
+    input_series:
+      - series: 'authz_decision_duration_seconds_count{job="api", decision="approved"}'
+        values: '0+600x90'
+      - series: 'authz_decision_duration_seconds_bucket{job="api", decision="approved", le="0.1"}'
+        values: '0+300x90'
+    promql_expr_test:
+      - expr: authz:slo_decision_latency:error_ratio_rate5m
+        eval_time: 70m
+        exp_samples:
+          - labels: 'authz:slo_decision_latency:error_ratio_rate5m'
+            value: 0.5
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: DecisionLatencySLOFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: decision-latency
+            exp_annotations:
+              summary: Decisions are burning the latency error budget 14x too fast
+              description: 50% of swipes in the last hour took 100 ms or longer or were shed (the SLO allows 1%).
+              runbook: design-notes/slos.md#decisionlatencyslofastburn--decisionlatencysloslowburn
+
+  - name: 99.5% under 100 ms is inside the SLO
+    interval: 1m
+    input_series:
+      - series: 'authz_decision_duration_seconds_count{job="api", decision="approved"}'
+        values: '0+600x400'
+      - series: 'authz_decision_duration_seconds_bucket{job="api", decision="approved", le="0.1"}'
+        values: '0+597x400'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: DecisionLatencySLOFastBurn
+        exp_alerts: []
+      - eval_time: 400m
+        alertname: DecisionLatencySLOSlowBurn
+        exp_alerts: []
+
+  # 8% slow: over 6x the budget but under 14.4x. Only the slow burn fires,
+  # and only once the 6 h window has filled with it.
+  - name: a steady 8% slow fires the slow burn only
+    interval: 1m
+    input_series:
+      - series: 'authz_decision_duration_seconds_count{job="api", decision="approved"}'
+        values: '0+600x400'
+      - series: 'authz_decision_duration_seconds_bucket{job="api", decision="approved", le="0.1"}'
+        values: '0+552x400'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: DecisionLatencySLOFastBurn
+        exp_alerts: []
+      - eval_time: 400m
+        alertname: DecisionLatencySLOSlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: decision-latency
+            exp_annotations:
+              summary: Decisions are burning the latency error budget 6x too fast
+              description: 8% of swipes in the last 6 hours took 100 ms or longer or were shed (the SLO allows 1%).
+              runbook: design-notes/slos.md#decisionlatencyslofastburn--decisionlatencysloslowburn
+
+  # Every swipe shed: nothing is decided, so the duration histogram has no
+  # series at all. The `or vector(0)` in slo.yml keeps the ratio defined (1.0).
+  - name: shedding every swipe fires the fast burn
+    interval: 1m
+    input_series:
+      - series: 'authz_decisions_shed_total{job="api"}'
+        values: '0+600x90'
+    promql_expr_test:
+      - expr: authz:slo_decision_latency:error_ratio_rate1h
+        eval_time: 70m
+        exp_samples:
+          - labels: 'authz:slo_decision_latency:error_ratio_rate1h'
+            value: 1
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: DecisionLatencySLOFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: decision-latency
+            exp_annotations:
+              summary: Decisions are burning the latency error budget 14x too fast
+              description: 100% of swipes in the last hour took 100 ms or longer or were shed (the SLO allows 1%).
+              runbook: design-notes/slos.md#decisionlatencyslofastburn--decisionlatencysloslowburn
+
+  # The fast burn needs both windows: an hour of trouble that ended 10
+  # minutes ago no longer fires (the 5 m window is clean), even though the
+  # 1 h window is still well over the threshold.
+  - name: the fast burn resolves once the short window is clean
+    interval: 1m
+    input_series:
+      - series: 'authz_decision_duration_seconds_count{job="api", decision="approved"}'
+        values: '0+600x80'
+      - series: 'authz_decision_duration_seconds_bucket{job="api", decision="approved", le="0.1"}'
+        values: '0+300x70 21000+600x10'
+    alert_rule_test:
+      - eval_time: 69m
+        alertname: DecisionLatencySLOFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: decision-latency
+            exp_annotations:
+              summary: Decisions are burning the latency error budget 14x too fast
+              description: 50% of swipes in the last hour took 100 ms or longer or were shed (the SLO allows 1%).
+              runbook: design-notes/slos.md#decisionlatencyslofastburn--decisionlatencysloslowburn
+      - eval_time: 80m
+        alertname: DecisionLatencySLOFastBurn
+        exp_alerts: []
+
+  - name: no traffic burns no budget
+    interval: 1m
+    input_series:
+      - series: 'authz_decision_duration_seconds_count{job="api", decision="approved"}'
+        values: '0x90'
+      - series: 'authz_decision_duration_seconds_bucket{job="api", decision="approved", le="0.1"}'
+        values: '0x90'
+      - series: 'authz_decisions_shed_total{job="api"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: DecisionLatencySLOFastBurn
+        exp_alerts: []
+
+  - name: the API down fires ApiDown
+    interval: 1m
+    input_series:
+      - series: 'up{job="api", instance="api:8000"}'
+        values: '1x5 0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ApiDown
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ApiDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: decision-latency
+            exp_annotations:
+              summary: The authorization API is not answering scrapes
+              description: Prometheus has failed to scrape the API for a minute. The network stands in for every swipe it can't reach.
+              runbook: design-notes/slos.md#apidown
+
+  # --- Webhook delivery SLO -------------------------------------------------
+  - name: 10% of deliveries later than 60 s fires the delivery fast burn
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0+100x90'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="172.18.0.7:9100", le="60.0"}'
+        values: '0+90x90'
+      - series: 'authz_webhook_dead_total{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: WebhookDeliverySLOFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: webhook-delivery
+            exp_annotations:
+              summary: Webhooks are burning the delivery error budget 14x too fast
+              description: 10% of webhook deliveries in the last hour arrived more than 60 s late or went dead (the SLO allows 0.1%).
+              runbook: design-notes/slos.md#webhookdeliveryslofastburn--webhookdeliverysloslowburn
+
+  # 1% late: over 6x the 0.1% budget, under 14.4x. Slow burn only.
+  - name: a steady 1% late fires the delivery slow burn only
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0+100x400'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="172.18.0.7:9100", le="60.0"}'
+        values: '0+99x400'
+      - series: 'authz_webhook_dead_total{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: WebhookDeliverySLOFastBurn
+        exp_alerts: []
+      - eval_time: 400m
+        alertname: WebhookDeliverySLOSlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: webhook-delivery
+            exp_annotations:
+              summary: Webhooks are burning the delivery error budget 6x too fast
+              description: 1% of webhook deliveries in the last 6 hours arrived more than 60 s late or went dead (the SLO allows 0.1%).
+              runbook: design-notes/slos.md#webhookdeliveryslofastburn--webhookdeliverysloslowburn
+
+  # Every delivery on time, but 1 in 11 goes dead: dead counts as bad.
+  # Two replicas, summed.
+  - name: dead deliveries burn the delivery SLO
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0+5x90'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="172.18.0.7:9100", le="60.0"}'
+        values: '0+5x90'
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="172.18.0.8:9100"}'
+        values: '0+5x90'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="172.18.0.8:9100", le="60.0"}'
+        values: '0+5x90'
+      - series: 'authz_webhook_dead_total{job="delivery", instance="172.18.0.8:9100"}'
+        values: '0+1x90'
+    promql_expr_test:
+      - expr: authz:slo_webhook_delivery:error_ratio_rate1h
+        eval_time: 70m
+        exp_samples:
+          - labels: 'authz:slo_webhook_delivery:error_ratio_rate1h'
+            value: 0.0909090909090909
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: WebhookDeliverySLOFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: webhook-delivery
+            exp_annotations:
+              summary: Webhooks are burning the delivery error budget 14x too fast
+              description: 9.091% of webhook deliveries in the last hour arrived more than 60 s late or went dead (the SLO allows 0.1%).
+              runbook: design-notes/slos.md#webhookdeliveryslofastburn--webhookdeliverysloslowburn
+
+  - name: 99.95% on time is inside the delivery SLO
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0+2000x400'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="172.18.0.7:9100", le="60.0"}'
+        values: '0+1999x400'
+      - series: 'authz_webhook_dead_total{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: WebhookDeliverySLOFastBurn
+        exp_alerts: []
+      - eval_time: 400m
+        alertname: WebhookDeliverySLOSlowBurn
+        exp_alerts: []
+
+  # The case the burn-rate alerts can't see: the workers stopped, so
+  # nothing is delivered and nothing is observed. The ratio is empty (no
+  # series), not high. WebhookDeliveryStalled covers it (first test).
+  - name: with nothing delivered the delivery SLO alerts stay silent
+    interval: 1m
+    input_series:
+      - series: 'authz_webhook_event_lag_seconds_count{job="delivery", instance="172.18.0.7:9100"}'
+        values: '0+100x30 stale'
+      - series: 'authz_webhook_event_lag_seconds_bucket{job="delivery", instance="172.18.0.7:9100", le="60.0"}'
+        values: '0+100x30 stale'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: WebhookDeliverySLOFastBurn
+        exp_alerts: []

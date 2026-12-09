@@ -1,0 +1,154 @@
+# Service level indicators, as recording rules (design-notes/slos.md).
+#
+# Each rule is an SLO's error ratio over one window: bad events / valid
+# events, 0 to 1. The alerts (alerts.yml) compare them with a burn rate
+# times the error budget; the dashboard's SLO row plots them.
+#
+#   decision latency  target 99%:   a swipe decided in under 100 ms is good;
+#                     one decided slower, or shed with a 503 (the network
+#                     stands in for it), is bad.
+#   webhook delivery  target 99.9%: an event delivered within 60 s of being
+#                     written is good; one delivered later, or marked dead,
+#                     is bad. Counted per (event, endpoint) delivery.
+#
+# Why the odd-looking parts:
+# - le="0.1" and le="60.0" are existing histogram buckets, so the counts are
+#   exact rather than interpolated. Prometheus 3 stores `le` as a float
+#   string, so 60 is "60.0" (and 0.1 stays "0.1").
+# - `or vector(0)`: a counter with labels has no series until its first
+#   increment, and a stopped process has none at all. Without it, "every
+#   swipe shed, none decided" would make the whole expression empty, and no
+#   alert could fire. vector(0) and sum() both have no labels, so they match.
+# - With no traffic at all the ratio is 0/0 = NaN, which is never above a
+#   threshold: no traffic burns no budget. ApiDown and WebhookDeliveryStalled
+#   (alerts.yml) cover the outages that produce no events.
+# - The 1d window is for the dashboard's error budget (Prometheus keeps a
+#   day here); no alert uses it. The long windows are evaluated every 30 s,
+#   not every 5 s: they barely move between evaluations.
+groups:
+  - name: authz-slo-short-windows
+    rules:
+      - record: authz:slo_decision_latency:error_ratio_rate5m
+        expr: |
+          (
+              (sum(rate(authz_decision_duration_seconds_count[5m])) or vector(0))
+            - (sum(rate(authz_decision_duration_seconds_bucket{le="0.1"}[5m])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[5m])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_decision_duration_seconds_count[5m])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[5m])) or vector(0))
+          )
+      - record: authz:slo_decision_latency:error_ratio_rate30m
+        expr: |
+          (
+              (sum(rate(authz_decision_duration_seconds_count[30m])) or vector(0))
+            - (sum(rate(authz_decision_duration_seconds_bucket{le="0.1"}[30m])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[30m])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_decision_duration_seconds_count[30m])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[30m])) or vector(0))
+          )
+      - record: authz:slo_decision_latency:error_ratio_rate1h
+        expr: |
+          (
+              (sum(rate(authz_decision_duration_seconds_count[1h])) or vector(0))
+            - (sum(rate(authz_decision_duration_seconds_bucket{le="0.1"}[1h])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[1h])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_decision_duration_seconds_count[1h])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[1h])) or vector(0))
+          )
+      - record: authz:slo_webhook_delivery:error_ratio_rate5m
+        expr: |
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[5m])) or vector(0))
+            - (sum(rate(authz_webhook_event_lag_seconds_bucket{le="60.0"}[5m])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[5m])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[5m])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[5m])) or vector(0))
+          )
+      - record: authz:slo_webhook_delivery:error_ratio_rate30m
+        expr: |
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[30m])) or vector(0))
+            - (sum(rate(authz_webhook_event_lag_seconds_bucket{le="60.0"}[30m])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[30m])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[30m])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[30m])) or vector(0))
+          )
+      - record: authz:slo_webhook_delivery:error_ratio_rate1h
+        expr: |
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[1h])) or vector(0))
+            - (sum(rate(authz_webhook_event_lag_seconds_bucket{le="60.0"}[1h])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[1h])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[1h])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[1h])) or vector(0))
+          )
+
+  - name: authz-slo-long-windows
+    interval: 30s
+    rules:
+      - record: authz:slo_decision_latency:error_ratio_rate6h
+        expr: |
+          (
+              (sum(rate(authz_decision_duration_seconds_count[6h])) or vector(0))
+            - (sum(rate(authz_decision_duration_seconds_bucket{le="0.1"}[6h])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[6h])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_decision_duration_seconds_count[6h])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[6h])) or vector(0))
+          )
+      - record: authz:slo_decision_latency:error_ratio_rate1d
+        expr: |
+          (
+              (sum(rate(authz_decision_duration_seconds_count[1d])) or vector(0))
+            - (sum(rate(authz_decision_duration_seconds_bucket{le="0.1"}[1d])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[1d])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_decision_duration_seconds_count[1d])) or vector(0))
+            + (sum(rate(authz_decisions_shed_total[1d])) or vector(0))
+          )
+      - record: authz:slo_webhook_delivery:error_ratio_rate6h
+        expr: |
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[6h])) or vector(0))
+            - (sum(rate(authz_webhook_event_lag_seconds_bucket{le="60.0"}[6h])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[6h])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[6h])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[6h])) or vector(0))
+          )
+      - record: authz:slo_webhook_delivery:error_ratio_rate1d
+        expr: |
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[1d])) or vector(0))
+            - (sum(rate(authz_webhook_event_lag_seconds_bucket{le="60.0"}[1d])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[1d])) or vector(0))
+          )
+          /
+          (
+              (sum(rate(authz_webhook_event_lag_seconds_count[1d])) or vector(0))
+            + (sum(rate(authz_webhook_dead_total[1d])) or vector(0))
+          )
