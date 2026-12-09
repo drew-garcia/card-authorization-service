@@ -6,7 +6,7 @@
 - `src/authz/metrics.py`: every metric object, `status_class()`, `registry()`, `mark_process_dead()`
 - `src/authz/api/metrics.py`: `GET /metrics` on the API
 - `src/authz/api/authorizations.py`, `api/load_shedding.py`, `services/circuit_breaker.py`, `workers/delivery.py`: where values are recorded
-- `src/authz/services/backlog.py` + `src/authz/workers/metrics.py`: backlog gauges read from Postgres on each scrape, and the worker's metrics server (`METRICS_PORT`)
+- `src/authz/services/backlog.py` + `src/authz/backlog_metrics.py`: backlog gauges read from Postgres on each scrape, served by both the API's `/metrics` and the delivery worker's metrics server (`src/authz/workers/metrics.py`, `METRICS_PORT`), so they outlive a stopped worker (`design-notes/slos.md`)
 - migration `607da4e737a2`: partial index `ix_webhook_deliveries_dead`
 - `docker/prometheus/prometheus.yml`, `docker/grafana/provisioning/`, `docker/grafana/dashboards/authz.json`
 - `prometheus` and `grafana` in `docker-compose.yml`
@@ -31,7 +31,7 @@ curl -s localhost:8080/metrics | grep authz_         # the API's raw metrics
 | `authz_webhook_attempts_total` | counter | `outcome` (delivered/failed), `status_class` (2xx…5xx, `error` = no response) | the delivery worker's sender |
 | `authz_webhook_event_lag_seconds` | histogram | | the sender, on a 2xx: event `created_at` → now |
 | `authz_webhook_dead_total` | counter | | the worker loop, from `BatchResult.dead` |
-| `authz_webhook_deliveries` | gauge (from Postgres) | `status` (pending/dead) | `BacklogCollector`, on each scrape |
+| `authz_webhook_deliveries` | gauge (from Postgres) | `status` (pending/dead) | on each scrape, by the API and the workers (`authz/backlog_metrics.py`) |
 | `authz_outbox_unpublished` | gauge (from Postgres) | | the same |
 | `authz_webhook_oldest_waiting_age_seconds` | gauge (from Postgres) | | the same |
 
@@ -75,6 +75,6 @@ The JSON in the repository is the source of truth. Grafana loads it at startup (
 
 ## Not done
 
-- No alerting rules yet. The obvious first ones: p99 above 0.8 s for 2 minutes, `oldest waiting` above 5 minutes, any breaker open for more than a minute, and dead deliveries greater than zero.
+- Alerting: done in `design-notes/slos.md` (two SLOs, burn-rate alerts, stall, workers down, dead deliveries; the API now serves the backlog gauges too). Not yet: an alert on a breaker open for more than a minute.
 - The hold expiry worker exposes no metrics (holds expired per run would be the one worth having).
 - Advices (stand-in decisions) aren't counted by outcome. `authz_advices_total{outcome}` would show how often the network stands in.

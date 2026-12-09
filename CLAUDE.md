@@ -12,6 +12,7 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Load shedding: a cap on requests in flight per API process, 503 past it (`src/authz/api/load_shedding.py`, `design-notes/load-shedding.md`)
 - Tracing: OpenTelemetry (FastAPI, SQLAlchemy, httpx, Redis) to Jaeger; trace context is stored on each outbox event so webhooks join the swipe's trace (`src/authz/tracing.py`, `design-notes/tracing.md`)
 - Metrics: prometheus-client (multiprocess mode in the API) scraped by Prometheus, shown on a Grafana dashboard provisioned from `docker/grafana/dashboards/authz.json` (`src/authz/metrics.py`, `design-notes/metrics.md`)
+- SLOs and alerts: 99% of decisions under 100 ms, 99.9% of webhooks within 60 s; recording and alert rules in `docker/prometheus/rules/`, routed by Alertmanager (`design-notes/slos.md`)
 - Coming later: k6, Terraform
 
 ## Commands
@@ -29,6 +30,7 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Logs: JSON lines with a `request_id` (`src/authz/logging.py`); follow one swipe with `docker compose logs --no-log-prefix api delivery | jq -c 'select(.request_id=="<id>")'`
 - Traces: Jaeger UI at http://localhost:16686 with the stack up (find a swipe by tag `authz.request_id=<id>`); native runs trace when `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`
 - Metrics: Grafana dashboard at http://localhost:3000 and Prometheus at http://localhost:9090 with the stack up; raw: `curl localhost:8080/metrics`. Edit the dashboard JSON in the repository, not in the UI
+- Alerts: http://localhost:9090/alerts and Alertmanager at http://localhost:9093; rule unit tests: `scripts/test_alert_rules.sh` (Docker only); end to end (stop delivery, alerts fire, start, they resolve): `scripts/check_alerts.sh`
 - Invariant checker: `uv run authz-check-invariants` (add `--log <run.jsonl>` after a simulator run); simulate and check end to end: `scripts/simulate_and_check.sh --reset` on a throwaway database (`--seconds`, `--rate`, `--cards`)
 
 ## Layout
