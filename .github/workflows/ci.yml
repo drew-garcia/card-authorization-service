@@ -183,7 +183,8 @@ jobs:
   # once each. Nothing is installed on the runner but Docker.
   compose:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The alert drill alone takes about 3 minutes.
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v7
@@ -209,11 +210,20 @@ jobs:
           export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
           docker compose run --rm simulate-stand-in
 
+      # The SLO alerts' "done when": stop the delivery workers, and
+      # DeliveryWorkersDown and WebhookDeliveryStalled must fire, then
+      # resolve once the workers are back (design-notes/slos.md). The
+      # simulations above left a webhook endpoint registered, which the
+      # drill needs. Uses curl and python3, both on the runner already.
+      - name: Alert drill (stop delivery, the alerts fire)
+        run: scripts/alert_drill.sh
+
       - name: Service status and logs
         if: failure()
         run: |
           docker compose ps -a
           docker compose logs --no-color --tail 200
+          curl -s localhost:9090/api/v1/alerts || true
 
       - name: Upload the run log and reports
         if: always()

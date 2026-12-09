@@ -26,12 +26,13 @@ curl -s localhost:8080/metrics | grep authz_         # the API's raw metrics
 | `authz_decisions_total` | counter | `decision`, `decline_reason` (`""` when approved) | the authorizations route, after `authorize()` returns |
 | `authz_decision_duration_seconds` | histogram | `decision` | the same, around `authorize()` |
 | `authz_load_shed_total` | counter | `tier` | `LoadShedMiddleware`, on each 503 |
+| `authz_decisions_shed_total` | counter | | the same, for swipes (`POST /authorizations`) only: the decision SLO's shed count (`slos.md`) |
 | `authz_circuit_breaker_state` | gauge, one series per process | `circuit` (+ `pid` in multiprocess mode) | `CircuitBreaker`, on every transition and at construction |
 | `authz_circuit_breaker_transitions_total` | counter | `circuit`, `state` (the state entered) | the same |
 | `authz_webhook_attempts_total` | counter | `outcome` (delivered/failed), `status_class` (2xx…5xx, `error` = no response) | the delivery worker's sender |
 | `authz_webhook_event_lag_seconds` | histogram | | the sender, on a 2xx: event `created_at` → now |
 | `authz_webhook_dead_total` | counter | | the worker loop, from `BatchResult.dead` |
-| `authz_webhook_deliveries` | gauge (from Postgres) | `status` (pending/dead) | `BacklogCollector`, on each scrape |
+| `authz_webhook_deliveries` | gauge (from Postgres) | `status` (pending/dead) | `BacklogCollector` on each worker scrape, and the API's `/metrics` (so the alerts keep working with the workers down, `slos.md`) |
 | `authz_outbox_unpublished` | gauge (from Postgres) | | the same |
 | `authz_webhook_oldest_waiting_age_seconds` | gauge (from Postgres) | | the same |
 
@@ -75,6 +76,6 @@ The JSON in the repository is the source of truth. Grafana loads it at startup (
 
 ## Not done
 
-- No alerting rules yet. The obvious first ones: p99 above 0.8 s for 2 minutes, `oldest waiting` above 5 minutes, any breaker open for more than a minute, and dead deliveries greater than zero.
+- ~~No alerting rules yet.~~ Done: SLOs, burn-rate alerts and outage alerts in `design-notes/slos.md`. A circuit breaker open for more than a minute is still not alerted on.
 - The hold expiry worker exposes no metrics (holds expired per run would be the one worth having).
 - Advices (stand-in decisions) aren't counted by outcome. `authz_advices_total{outcome}` would show how often the network stands in.
