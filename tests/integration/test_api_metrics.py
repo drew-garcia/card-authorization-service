@@ -9,6 +9,7 @@ after.
 
 import socket
 import threading
+import time
 import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -22,7 +23,7 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session, create_engine
 
 from authz.api.load_shedding import LoadShedMiddleware
-from authz.db import get_session
+from authz.db import get_metrics_session, get_session
 from authz.main import app
 from authz.schemas import WebhookEndpointCreated
 from authz.services.backlog import Backlog, read_backlog
@@ -199,7 +200,7 @@ def test_metrics_endpoint_still_answers_when_the_database_is_down(
         with Session(unreachable) as s:
             yield s
 
-    app.dependency_overrides[get_session] = broken_session
+    app.dependency_overrides[get_metrics_session] = broken_session
     response = client.get("/metrics")
 
     assert response.status_code == 200
@@ -207,6 +208,72 @@ def test_metrics_endpoint_still_answers_when_the_database_is_down(
     names = {f.name for f in text_string_to_metric_families(response.text)}
     assert "authz_decisions" in names
     assert "could not read the webhook backlog" in caplog.text
+
+
+def _one_connection_engine(test_database_url: str, *, timeout: float) -> Engine:
+    """An engine whose whole pool is one connection, giving up after `timeout`."""
+    return create_engine(
+        test_database_url, pool_size=1, max_overflow=0, pool_timeout=timeout
+    )
+
+
+def test_a_scrape_does_not_wait_for_the_request_pool(
+    client: TestClient, test_database_url: str, seed_events: SeedEvents
+) -> None:
+    """During an overload every request connection is taken. The scrape reads
+    the backlog through its own pool, so it answers at once, backlog included,
+    instead of queueing behind swipes past Prometheus's 4 s timeout (which
+    made the whole API target look down and blinded the SLO alerts)."""
+    seed_events(1, 1)
+    request_pool = _one_connection_engine(test_database_url, timeout=10)
+
+    def exhausted_request_session() -> Iterator[Session]:
+        with Session(request_pool) as s:
+            yield s
+
+    app.dependency_overrides[get_session] = exhausted_request_session
+    held = request_pool.connect()  # the request pool's only connection
+    try:
+        started = time.monotonic()
+        response = client.get("/metrics")
+        elapsed = time.monotonic() - started
+    finally:
+        held.close()
+        request_pool.dispose()
+
+    assert response.status_code == 200
+    assert _backlog_samples(response.text)["authz_outbox_unpublished"] == [({}, 1.0)]
+    assert elapsed < 2
+
+
+def test_a_stuck_scrape_pool_drops_only_the_backlog_and_answers_in_time(
+    client: TestClient, test_database_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """If the scrape pool's own connection is stuck, the read gives up after its
+    pool_timeout: that scrape leaves the backlog out, still answers 200 with
+    every other metric, and does so well inside the 4 s scrape timeout."""
+    scrape_pool = _one_connection_engine(test_database_url, timeout=1)
+
+    def stuck_scrape_session() -> Iterator[Session]:
+        with Session(scrape_pool) as s:
+            yield s
+
+    app.dependency_overrides[get_metrics_session] = stuck_scrape_session
+    held = scrape_pool.connect()
+    try:
+        started = time.monotonic()
+        response = client.get("/metrics")
+        elapsed = time.monotonic() - started
+    finally:
+        held.close()
+        scrape_pool.dispose()
+
+    assert response.status_code == 200
+    assert all(not v for v in _backlog_samples(response.text).values())
+    names = {f.name for f in text_string_to_metric_families(response.text)}
+    assert "authz_decisions" in names
+    assert "could not read the webhook backlog" in caplog.text
+    assert elapsed < 3
 
 
 def _load_shedder() -> LoadShedMiddleware:

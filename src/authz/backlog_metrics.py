@@ -56,7 +56,7 @@ def backlog_families(open_session: Callable[[], Session]) -> list[GaugeMetricFam
     """Read the backlog and return it as gauges; [] if the database can't answer.
 
     `open_session` returns a new session (the worker passes one built from its
-    engine, the API the request's session). On any error the series are left
+    engine, the API one on its own scrape pool). On any error the series are left
     out of this scrape rather than served stale, and the rest of /metrics is
     still served: a scrape that fails outright would mark the whole target
     down and hide every other metric too.

@@ -99,7 +99,7 @@ The **burn rate** is how fast the budget is going: 1 means exactly the budget is
 | Clock skew between worker and database | the lag histogram clamps at 0; `oldest waiting` uses Postgres's clock | as in metrics.md |
 | Le label format | `le=~"60(\\.0*)?"` | Prometheus 3 stores `le="60"`, older versions the client's `"60.0"`; the regex takes both and no other bucket (unit-tested) |
 | API's metrics missing | `ApiScrapeDown` (page) | the decision SLI, the stall alert and the dead count all read the API. Without it they'd go quiet, and quiet is not fine |
-| API scrape during pool exhaustion | the backlog read waits for a pooled connection; past Prometheus's 4 s timeout that scrape fails | `ApiScrapeDown` needs a full minute of failures, so a short spike doesn't page. A dedicated small pool for scrapes would remove the coupling |
+| API scrape during pool exhaustion | the scrape answers at once, backlog included | the backlog read has its own pool (`db.get_metrics_engine`: 1 connection, 1 spare, 1 s `pool_timeout`), so it never waits behind swipes for a request connection. Before, it queued on the request pool and, past Prometheus's 4 s timeout, the whole scrape failed while the API was overloaded, which is when the decision SLO matters most. If the scrape pool itself is stuck, that one scrape leaves the backlog out after 1 s and serves the rest (`tests/integration/test_api_metrics.py`) |
 | Prometheus or Alertmanager down | nothing alerts | nothing watches the watcher in a single-machine stack. A real deployment adds an external dead man's switch (an always-firing alert that pages when it *stops* arriving) |
 | Low traffic | one slow event out of 50 is 2%, over the delivery fast-burn line | burn rates are noisy on small numbers. At this stack's load it hasn't mattered. Under real low traffic, require a minimum event count per window |
 
@@ -139,7 +139,7 @@ Deliveries used up every attempt (`DELIVERY_MAX_ATTEMPTS`).
 ### ApiScrapeDown
 Prometheus can't scrape `api:8000/metrics`.
 1. `docker compose ps api` and `curl -s localhost:8080/readyz`. If the API is down, swipes are failing: that's the incident.
-2. API up but the scrape fails: http://localhost:9090/targets shows the error. A timeout under load means the backlog read is waiting for a database connection (see Edge cases).
+2. API up but the scrape fails: http://localhost:9090/targets shows the error. The backlog read has its own small pool and gives up after 1 s, so a timeout points at the process itself: every threadpool thread busy, or the event loop starved for CPU (`docker stats`).
 3. While this fires, the decision SLO, the stall alert and the dead count are blind.
 
 ## Not done
