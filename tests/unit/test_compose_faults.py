@@ -1,4 +1,4 @@
-"""The Redis fault overlay the failure bug bash runs on.
+"""The Redis fault overlay and the Redis settings the failure bug bash relies on.
 
 A text scan, like test_compose_ports.py: the project has no YAML parser.
 """
@@ -34,3 +34,13 @@ def test_the_proxy_forwards_to_redis() -> None:
         "upstream": "redis:6379",
         "enabled": True,
     }
+
+
+def test_redis_compacts_its_append_only_file_early() -> None:
+    """A restart replays the whole file and answers LOADING meanwhile: the
+    default 64 MB took 3.6 s (design-notes/bugs.md, bug 12)."""
+    lines = _lines(COMPOSE)
+    i = lines.index("- --auto-aof-rewrite-min-size")
+    assert lines[i + 1] == "- 8mb"
+    # Durability and no eviction are still on.
+    assert "- --appendonly" in lines and "- noeviction" in lines
