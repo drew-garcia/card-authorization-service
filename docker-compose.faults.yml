@@ -1,0 +1,44 @@
+# Overlay for the Redis failure bug bash (design-notes/bugs.md, "Failure bug
+# bash"): puts a Toxiproxy between the API and Redis, so a run can add latency
+# to, or black-hole, only the API's velocity checks.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.faults.yml up -d --wait
+#   scripts/redis_fault_bash.sh all     # does that for you, then every scenario
+#
+# Compose merges this file into docker-compose.yml: maps (environment,
+# depends_on) are merged key by key, so the api keeps everything else it has.
+# Without this file the stack talks to Redis directly, as before.
+
+services:
+  # Proxy "redis" listens on 6379 and forwards to redis:6379
+  # (docker/toxiproxy/redis-proxies.json). Its control API (8474) is how the
+  # driver script adds and removes toxics, through `docker compose exec`.
+  # Nothing is published to the host.
+  redis-proxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0", "-config=/config/redis-proxies.json"]
+    volumes:
+      - ./docker/toxiproxy:/config:ro
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    # Started, not healthy: a stopped Redis is a scenario, and the proxy
+    # must stay up through it (a connection to it is then reset, which the
+    # API sees as a Redis error).
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  api:
+    environment:
+      REDIS_URL: redis://redis-proxy:6379/0
+    depends_on:
+      redis-proxy:
+        condition: service_healthy
+
+  # The simulate run empties the velocity windows before it starts, through
+  # the same REDIS_URL as the api. Directly, not through the proxy: the
+  # reset is setup, not part of the scenario (scenario "paused-reset" pauses
+  # Redis itself to test it).
