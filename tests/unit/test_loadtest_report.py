@@ -269,3 +269,11 @@ def test_main_writes_the_table_and_csv(tmp_path: Path) -> None:
 def test_main_with_no_finished_steps_exits_2(tmp_path: Path) -> None:
     write_step(tmp_path, "step-01-r10", None)
     assert main([str(tmp_path)]) == 2
+
+
+def test_read_containers_accepts_repeated_rows() -> None:
+    # The driver appends a snapshot every sample, so rows repeat.
+    row_ = ["proj-loadtest-run-abc", "loadtest", "172.18.0.9 "]
+    who = read_containers([row_, row_, ["proj-api-1", "api", ""]])
+    assert who.service_of("proj-loadtest-run-abc") == "loadtest"
+    assert who.by_ip == {"172.18.0.9": "proj-loadtest-run-abc"}

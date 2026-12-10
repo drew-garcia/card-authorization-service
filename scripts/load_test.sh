@@ -101,10 +101,12 @@ sample() {
     local pid="$1" dir="$2" now
     while kill -0 "$pid" 2>/dev/null; do
         now="$(date +%s%3N)"
-        # Who is who, again each time: the k6 container appears after setup starts.
+        # Who is who, appended each time (the report dedupes): the k6
+        # container appears once the step starts and is gone by the last
+        # sample, so overwriting would lose it.
         docker inspect -f '{{.Name}},{{index .Config.Labels "com.docker.compose.service"}},{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \
             $(docker ps -q --filter "label=com.docker.compose.project=$project") 2>/dev/null \
-            | sed 's|^/||' >"$dir/containers.csv.tmp" && mv "$dir/containers.csv.tmp" "$dir/containers.csv"
+            | sed 's|^/||' >>"$dir/containers.csv" || true
         awk -v t="$now" '/^cpu / {print t","$2","$3","$4","$5","$6","$7","$8","$9}' /proc/stat >>"$dir/procstat.csv"
         docker compose exec -T postgres psql -U authz -d authz -AtF, -c \
             "SELECT coalesce(host(client_addr), 'local'), coalesce(state, 'none'), count(*)
