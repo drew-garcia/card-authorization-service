@@ -10,6 +10,7 @@ A FastAPI and Postgres service that approves or declines card swipes in real tim
 |---|---|---|---|
 | Try the whole system | Docker | `docker compose up -d --wait` | API on <http://localhost:8080> (docs at `/docs`), fake customer's stats on <http://localhost:9000/stats> |
 | Simulate a card network against it and check every invariant | Docker | `docker compose run --rm --build simulate` | exit code 0 = every check passed; reports in `simulator-runs/compose/` |
+| Watch it work | Docker | `docker compose up -d --wait`, then a simulation | Grafana dashboard on <http://localhost:3000>, traces on <http://localhost:16686> (see [Metrics, dashboard and alerts](#metrics-dashboard-and-alerts)) |
 | Develop | Docker, [uv](https://docs.astral.sh/uv/) | see [Running locally](#running-locally) | API on <http://localhost:8000> with reload |
 | Run the tests | Docker, uv | `docker compose up -d postgres redis && uv run pytest` | see [Tests](#tests) |
 
@@ -43,14 +44,17 @@ flowchart LR
     end
 
     subgraph pg["Postgres 17"]
-        money[("cards, authorizations, holds<br/>captures, reversals<br/>ledger_transactions, ledger_entries")]
+        money[("cards, authorizations, holds<br/>captures, reversals, advices<br/>ledger_transactions, ledger_entries")]
         outbox[("outbox_events")]
         hooks[("webhook_endpoints<br/>webhook_deliveries<br/>webhook_delivery_attempts")]
     end
 
+    redis[("Redis 7.4<br/>velocity windows")]
+    obs["Prometheus, Grafana,<br/>Alertmanager, Jaeger"]
     checker["authz-check-invariants"]
 
-    net -- "POST /cards, /authorizations,<br/>/captures, /reversals" --> api
+    net -- "POST /cards, /authorizations,<br/>/captures, /reversals, /advices" --> api
+    api -- "Lua: check and reserve<br/>(50 ms, fail open)" --> redis
     api -- "change + its event,<br/>one transaction" --> money
     api --> outbox
     expiry -- "expire stale pending holds,<br/>FOR UPDATE SKIP LOCKED" --> money
@@ -59,6 +63,7 @@ flowchart LR
     delivery -- "claim batches,<br/>FOR UPDATE SKIP LOCKED,<br/>advisory-lock slots" --> hooks
     delivery -- "signed POST (Standard Webhooks)<br/>with X-Request-ID" --> cust
     checker -. "read-only snapshot,<br/>run log, git history" .-> pg
+    obs -. "scrape /metrics,<br/>receive traces" .-> app
 ```
 
 - **The API never talks to customers.** It records each decision, capture, reversal
@@ -134,8 +139,13 @@ SIM_SECONDS=600 SIM_RATE=25 SIM_CARDS=500 docker compose run --rm --build simula
 | `receiver` | 9000 | the fake customer; stats at `/stats` |
 | `postgres` | 5433 | Postgres 17; the stack uses its own `authz_stack` database |
 | `redis` | 6380 | Redis 7.4: per-card velocity windows (append-only file, no eviction) |
+| `prometheus` | 9090 | Prometheus 3.16: scrapes the API and the workers, evaluates the SLO and alert rules |
+| `alertmanager` | 9093 | routes firing alerts by severity (no real receiver yet) |
+| `grafana` | 3000 | the provisioned `Card authorization` dashboard; anonymous viewers, no login needed to look |
+| `jaeger` | 16686, 4318 | Jaeger v2: trace UI and the OTLP/HTTP endpoint the services send to |
 | `migrate`, `stack-db` | – | one-offs: create `authz_stack` if missing, then `alembic upgrade head` |
 | `simulate` | – | one-off (profile `sim`): the simulator and the invariant checker |
+| `toxiproxy`, `simulate-stand-in` | – | profile `sim`: adds latency between the simulator and the API, so the network stands in ([Fallback approvals](#fallback-approvals-stand-in)) |
 
 `simulate` **empties `authz_stack`** first: the checker's strict mode expects every
 row to come from the run. It registers the receiver as the webhook endpoint,
@@ -181,7 +191,10 @@ concurrency tests, which CI runs 10 times against real Postgres.
 - **A card is never over-approved.** The balance check and the debit are one
   conditional `UPDATE cards ... WHERE available_cents >= :amount`. A concurrent swipe
   on the same card waits for the row lock, then re-checks against the committed
-  balance. A `CHECK (available_cents >= 0)` constraint backs it up.
+  balance. The one way below zero is a stand-in advice: the network has already
+  approved that swipe, so it is recorded in full, and the shortfall is stored as
+  `overspend_cents` and flagged for review ([Fallback approvals](#fallback-approvals-stand-in)).
+  The checker allows exactly that much below zero and no more.
 - **A card never exceeds its velocity limits** (5 approvals per 10 minutes, $500 per
   rolling 24 hours), while Redis is up. The one exception to "enforced by Postgres":
   each card's sliding windows live in Redis, and the check and the reservation are
@@ -189,10 +202,8 @@ concurrency tests, which CI runs 10 times against real Postgres.
   give exactly 5 approvals, 20 runs in a row in CI. Only approvals count; if Redis
   is down or slower than 50 ms, swipes are decided on the balance alone (fail open)
   and those approvals are flagged for review; a circuit breaker stops calling a
-  failing Redis for 5 seconds at a time. Why, and what happens when Postgres fails
-  after Redis counted a swipe:
-  [design-notes/velocity-limits.md](design-notes/velocity-limits.md),
-  [design-notes/redis-failure-policy.md](design-notes/redis-failure-policy.md).
+  failing Redis for 5 seconds at a time. See [Usage limits](#usage-limits) and
+  [Redis policy](#redis-policy).
 - **Money is whole cents.** Every amount is an integer number of cents (`BIGINT` in
   Postgres), never a float.
 - **Every network ID is processed once.** `network_request_id`, `network_capture_id`
@@ -204,7 +215,7 @@ concurrency tests, which CI runs 10 times against real Postgres.
 - **Each change commits whole or not at all.** A debit and its hold, a capture and its
   ledger entries, a release and its hold update each happen in one transaction.
 - **Every change announces itself exactly once.** Each authorization decision,
-  capture, reversal and expiry writes one row to `outbox_events` in the same
+  capture, reversal, expiry and advice writes one row to `outbox_events` in the same
   transaction as the change (a transactional outbox). If the transaction rolls back,
   even at `COMMIT`, the event goes with it; a retry or a `409` writes none.
 - **Webhooks are delivered at least once, signed, in order per authorization.**
@@ -238,6 +249,130 @@ rerun the numbers are in [design-notes/race-fixes.md](design-notes/race-fixes.md
 Way 2 is correct with no retries and no `503`s, as fast as way 1 or faster, and keeps
 the whole invariant in one statement. Way 3 keeps the money right but turns away
 about half the swipes on a busy card.
+
+## Usage limits
+
+Each card has two velocity limits. Over either one, the swipe is declined with
+`velocity_exceeded`:
+
+| Limit | Default | Setting |
+|---|---|---|
+| approvals in a sliding 10 minutes | 5 | `VELOCITY_MAX_AUTHORIZATIONS`, `VELOCITY_WINDOW_SECONDS` |
+| approved cents in a sliding 24 hours | 50,000 ($500) | `VELOCITY_DAILY_LIMIT_CENTS`, `VELOCITY_DAILY_WINDOW_SECONDS` |
+
+`VELOCITY_ENABLED=false` turns both off.
+
+- **One Lua script, one atomic step.** Each card has a Redis sorted set (network ID
+  → time admitted) and a hash (network ID → cents). One script drops old entries,
+  counts and sums the window, and reserves a slot if the swipe fits. Redis runs a
+  script with nothing in between, so two API processes can't both see "4 so far".
+  It reads the time from Redis (`TIME`), so every process shares one clock.
+- **Only approvals count.** A `velocity_exceeded` decline never takes a slot, and
+  an `insufficient_funds` decline gives its slot back. Someone short of funds isn't
+  locked out after topping up. The cost: it doesn't stop card testing, which would
+  need a separate attempt-rate limit.
+- **Retries count once.** The slot is keyed on `network_request_id`. A repeat that
+  is already committed is answered from Postgres without touching Redis.
+- **When Postgres fails after Redis counted the swipe,** a `finally` gives the slot
+  back. If the process dies in between, the slot stays taken until it slides out
+  of the window. That errs on the safe side: a card can be declined early, but it
+  is never approved past a limit.
+- **Known gaps:** reversals and expiries don't give a slot back, and stand-in
+  approvals ([below](#fallback-approvals-stand-in)) don't take one.
+
+Longer simulations need higher limits, or most swipes stop at `velocity_exceeded`
+and money barely moves. Put the limits on the same `run` command, because `run`
+recreates the api with them:
+
+```bash
+VELOCITY_MAX_AUTHORIZATIONS=1000 VELOCITY_DAILY_LIMIT_CENTS=100000000 \
+SIM_SECONDS=600 SIM_RATE=25 SIM_CARDS=500 docker compose run --rm --build simulate
+```
+
+Details and tests: [design-notes/velocity-limits.md](design-notes/velocity-limits.md).
+
+## Redis policy
+
+Redis holds only the velocity windows, never money. That decides how it fails.
+
+**When Redis is slow or down: fail open, and flag.**
+
+- Every Redis call gives up after **50 ms** (`REDIS_TIMEOUT_SECONDS`), with
+  redis-py's retries off. Healthy, it answers in about 1 ms.
+- If Redis doesn't answer, the swipe is decided on the balance alone. The
+  conditional `UPDATE` in Postgres still stops anyone spending money they don't
+  have. Only "how often" and "how much per day" go unchecked.
+- Each approval made that way is stored with `review_reason = 'velocity_unchecked'`
+  and carries the same field in its `authorization.approved` webhook. A partial
+  index makes `WHERE review_reason IS NOT NULL` a cheap review queue. Declines
+  aren't flagged, because they moved no money.
+- A **circuit breaker** in each API process stops calling Redis after 5 failures in
+  10 s, skips it for 5 s, then lets one call through to test it
+  (`VELOCITY_BREAKER_*`). During an outage, swipes don't each wait out the timeout.
+- **Why not fail closed?** Declining every swipe because a fraud control is down
+  turns our outage into every cardholder's outage. The loss from failing open is
+  bounded: limits return within about 5 s of Redis coming back, and the balance is
+  enforced throughout. Fail closed is right for a control that guards money
+  directly, or for a card program whose risk team asks for it.
+
+**How Redis keeps the data: append-only file, `noeviction`.**
+
+- If Redis evicted a window key under memory pressure, that card's limit would
+  quietly reset. With `noeviction`, a full Redis refuses writes instead. That's an
+  error, so the policy above applies: fail open, and flag.
+- With the append-only file, a restart keeps the windows. Without it, every card
+  would get a fresh set of limits.
+
+The [Redis-outage screenshot](#metrics-dashboard-and-alerts) shows the breakers
+opening and decisions continuing. Reasoning, the timeout's edge cases and the
+outage test: [design-notes/redis-failure-policy.md](design-notes/redis-failure-policy.md).
+
+## Fallback approvals (stand-in)
+
+If we don't answer a swipe within the network's 1 s, the network **stands in**. It
+approves small swipes itself (up to $50 in the simulator) and declines the rest,
+then sends us the decision with `POST /advices`. The merchant has already been
+told, so we never refuse an advice; we reconcile it with whatever we have for the
+same `network_request_id`:
+
+| Ours | Advice | Outcome | Money |
+|---|---|---|---|
+| nothing yet | approved | `created` | debit and a new hold, even past zero |
+| nothing yet | declined | `created` (declined, `stand_in_declined`) | none |
+| same decision | same | `matched` | none |
+| declined | approved | `approved_override` | debit and a new hold, even past zero |
+| approved, hold pending | declined | `released_hold` | hold voided, cents back |
+| approved, hold already settled | declined | `unreconciled` | none, flagged |
+
+- **Overspend is recorded, not hidden.** If the balance doesn't cover an approved
+  advice, the card goes below zero. The shortfall is stored as `overspend_cents`,
+  and the advice is flagged `stand_in_overspend`. A card below zero declines every
+  ordinary swipe until money comes back.
+- **The only unguarded debit.** Every other debit is
+  `UPDATE ... WHERE available_cents >= :amount`. The checker's static scan allows
+  exactly this one function. It reports fallback overspends in their own section,
+  not as failures.
+- **Idempotent on `advice_id`** (hard rule 4): a repeat gets the original answer,
+  and a different body gets `409`.
+
+```bash
+docker compose run --rm --build simulate-stand-in    # Toxiproxy adds 1.5 s to swipes; exit 0 = every rule holds
+SIM_TOXIC_STREAM=upstream docker compose run --rm simulate-stand-in   # delay requests instead of answers
+```
+
+Lock order, conflicts and the review queue:
+[design-notes/stand-in-advices.md](design-notes/stand-in-advices.md).
+
+### Load shedding
+
+Stand-in kicks in when we're slow, so being slow on purpose is better than being
+slow by accident. Each API process runs at most `MAX_IN_FLIGHT_REQUESTS` (8)
+requests at once. Past that, a request gets `503` with `Retry-After: 1` in about a
+millisecond, before any work is done, so it is always safe to resend. Two slots
+are kept for advices, captures and reversals (`LOAD_SHED_RESERVED_SLOTS`). Health
+probes and `/metrics` are never shed. At 50 swipes/s on the test box, this cut
+client timeouts from 18,520 to 93
+([design-notes/load-shedding.md](design-notes/load-shedding.md)).
 
 ## Hold expiry worker
 
@@ -392,6 +527,89 @@ to Jaeger; `STACK_OTLP_ENDPOINT=` turns it off). `TRACING_SAMPLE_RATIO` keeps a
 share of new traces, and a webhook always follows its swipe's decision. Design and
 edge cases: `design-notes/tracing.md`.
 
+## Metrics, dashboard and alerts
+
+With the stack up: Grafana at <http://localhost:3000> (the dashboard is the home
+page, no login), Prometheus at <http://localhost:9090>, its alerts at
+<http://localhost:9090/alerts>, Alertmanager at <http://localhost:9093>, and the
+API's raw metrics with `curl localhost:8080/metrics`. Each uvicorn worker keeps its
+own counters, so the API sums them in prometheus-client's multiprocess mode.
+
+![The Card authorization dashboard during a 5-minute simulation at 15 swipes/s: decisions by result, decision latency, webhook lag and attempts, dead deliveries, circuit breakers, SLO tiles](docs/images/dashboard.png)
+
+*A 5-minute simulation at 15 swipes/s with raised velocity limits. Every breaker
+stays closed, and a trickle of swipes is shed with a quick 503. Webhooks are
+delivered at a p95 under 1 s, and none die. At the right edge the run ends: the
+remaining captures and reversals are sent at once and every pending hold is
+expired, so about 500 events queue for a few seconds (lag peaks near 2.5 s, far
+inside the 60 s SLO). All 8,575 events were delivered once, and the checker passed
+all 7 rules. The one alert firing is a decision-latency burn-rate alert, which is
+explained below.*
+
+![The same dashboard while Redis was paused for 60 seconds: all four circuit breakers open, decisions keep flowing](docs/images/dashboard-redis-outage.png)
+
+*A 7-minute run of the same shape, with `docker compose pause redis` for 60 s at 00:50:44. All
+four API processes open their breaker within seconds and close it again once Redis
+is back. Decisions continue throughout (fail open), and approvals made while a
+breaker was open are flagged `velocity_unchecked`. Afterwards the checker passed
+all 7 rules, and all 11,690 webhooks had been delivered once.*
+
+To take them again, run the long-simulation command from [Usage limits](#usage-limits)
+(15 swipes/s, 300 cards). For the outage, run `docker compose pause redis` and then
+`unpause` mid-run. Open the dashboard in kiosk mode (`?kiosk`), with the time range
+set to the run's span so that series from earlier API processes stay out.
+
+The red **Decision SLO** tile is a real finding, not a broken panel. (The tiles
+cover the hour up to the right edge of the time range, which here includes the
+API's cold start.) This shared 4-vCPU box runs Postgres, Redis, 4 API workers, the
+delivery workers, the observability stack and the simulator at once, and it can't
+decide 99% of swipes within 100 ms at this rate. Traces show the latency is
+CPU-bound, not lock-bound ("Finding (not fixed)" in
+[design-notes/bugs.md](design-notes/bugs.md)). The next step is measuring on
+separate machines with k6, not tuning on this box.
+
+| Panel | Shows |
+|---|---|
+| Decisions per second, by result | approved, each decline reason, and shed `503`s, stacked |
+| Decision latency | p50, p95, p99, with the network's 1 s timeout as a red line |
+| Webhook event lag | delivered p50 and p95, and the age of the oldest waiting event |
+| Webhook attempts per second | by outcome and status class |
+| Dead deliveries | dead now, newly dead per minute, and pending for context |
+| Circuit breaker state | one row per API process: closed, half-open or open |
+| SLO, alert and overdue-hold tiles | each SLO over the last hour, alerts firing, holds past their expiry |
+
+The dashboard is provisioned from `docker/grafana/dashboards/authz.json`, and the
+UI can't save over it. Edit the JSON in the repository.
+
+**Two SLOs** ([design-notes/slos.md](design-notes/slos.md)):
+
+- **Decisions:** 99% of swipes decided in under 100 ms. A shed `503` counts as a
+  miss.
+- **Webhooks:** 99.9% delivered within 60 s of the event, retries included.
+
+Both thresholds are histogram bucket edges, so the ratio is exact, and a unit test
+fails if a bucket is removed. Multi-window burn-rate alerts watch each one: 14.4×
+over 1 h and 5 min pages, 6× over 6 h and 30 min opens a ticket.
+
+| Alert | Fires when |
+|---|---|
+| `DecisionLatencyBudgetBurnFast` / `Slow` | the decision SLO's error budget burns at 14.4× / 6× |
+| `WebhookDeliveryBudgetBurnFast` / `Slow` | the same for webhook delivery |
+| `WebhookDeliveryStalled` | the oldest undelivered event is over 60 s old |
+| `DeliveryWorkersDown` | no delivery worker is up (inhibits the stall alert) |
+| `WebhookDeliveriesDead` | any delivery has used up its retries |
+| `ApiScrapeDown` | Prometheus can't scrape the API |
+| `HoldExpiryStalled` | pending holds are past their expiry, so the worker isn't keeping up |
+
+The alert can't depend on the thing that broke: the backlog gauges are read from
+Postgres by the API's scrape, so stopping every delivery worker still fires the
+stall alert. Each alert has a runbook in `design-notes/slos.md`.
+
+```bash
+scripts/test_alert_rules.sh   # promtool unit tests for the rules (Docker only)
+scripts/check_alerts.sh       # live: stop delivery, watch alerts fire, start it, watch them resolve
+```
+
 ## Network simulator
 
 `simulator/` is a separate package (a uv workspace member) that plays the card
@@ -469,7 +687,7 @@ REDIS_URL=redis://localhost:6380/1 \
 |---|---|
 | 1. Integer cents | every `*_cents` column is `BIGINT`, no float/numeric columns, every `*_cents` value in event payloads and in the run log is an integer |
 | 2. One transaction with its event | exactly one outbox event per change; the change, its hold, ledger rows and event carry the same `now()` (Postgres's transaction start time, so equal means same transaction); holds agree with their captures and reversals; event payloads agree with their rows |
-| 3. No read-check-write | `0 <= available <= limit`, `available = limit - pending holds - captured`, and a static scan of `src/authz` for balance writes not computed from the column or debits without a `WHERE available_cents >= ...` guard |
+| 3. No read-check-write | `available <= limit`, never below zero except by the recorded overspends of stand-in advices, `available = limit - pending holds - captured`, and a static scan of `src/authz` for balance writes not computed from the column or debits without a `WHERE available_cents >= ...` guard |
 | 4. Idempotency keys | a unique index on each network ID, well-formed request hashes, and for every ID in the run log: repeats got the original answer, that answer matches the row, a different body never got a `2xx`, and a committed request was never answered `4xx`. Stand-in advices are covered too: `advice_id` is unique, and every stand-in decision in the log was recorded as an advice. Fallback overspends get their own section of the report and never fail it (`design-notes/stand-in-advices.md`) |
 | 5. Ledger sums to zero | the existing ledger checks, plus the deferred balance trigger is still installed |
 | 6. Migrations never edited | no file under `migration/versions/` that existed at `--migrations-base` was changed, one migration head, the database at head, and the schema matching the models (`alembic check`) |
@@ -493,3 +711,70 @@ uv run ruff check . && uv run pyright
 
 Integration tests use a separate `authz_test` database. They rebuild its schema from
 the Alembic migrations on every run and empty the tables after each test.
+
+## How I used a coding agent
+
+I'm learning Python and backend engineering by building this, with a coding agent
+(Claude Code) doing much of the typing. Every task ends with a short entry in
+[design-notes/agent-log.md](design-notes/agent-log.md), 27 of them so far. This
+section is what that log taught me.
+
+**The split.** I write the correctness core: anything that locks rows, changes a
+balance, handles idempotency or posts to the ledger. The agent writes everything
+around it, such as scaffolding, migrations, Compose, the simulator, the invariant
+checker, dashboards and alerts, and it reviews my code and proposes tests that could
+break it. When I did ask it to write core code (the ledger, hold expiry, the outbox
+call sites, advices), the log entry says so as "owner-core, needs review", and that
+review is mine to do.
+
+**The rules that made it work.** They live in [`CLAUDE.md`](CLAUDE.md), which the
+agent reads at the start of every session:
+
+- Seven hard rules (integer cents, one transaction per change and its event, no
+  read-check-write, idempotency keys, a balanced ledger, no edited migrations, no
+  secrets). The invariant checker turns each one into a check that runs on every
+  simulation in CI, so a rule is enforced rather than just remembered.
+- Nothing is done until tests, ruff, pyright and the checker pass. The agent may
+  never weaken, skip or delete a failing test to get there.
+- Tests run against real Postgres and Redis, never mocks, and anything
+  concurrency-sensitive gets a concurrency test that CI runs 10 times.
+- Every log entry ends with "Not sure about:". That line has been the most useful
+  part of the log. It is where the open questions are: the 30 s `pool_timeout`, the
+  per-process breaker state, the fact that 8 in-flight requests was tuned on one
+  busy box.
+
+**What the tests and runs caught**, including the agent's own mistakes:
+
+- **Velocity slots (#27).** The agent's first version gave back the slots of
+  approved swipes when concurrent copies of one swipe split the Redis slot and the
+  Postgres row lock. The race test caught it in 5 of 20 runs. A single run would
+  most likely have passed.
+- **The connection pool (#14).** A new ledger concurrency test got 124 `500`s from
+  Postgres "too many clients". The cause was `@lru_cache` on `get_engine()`, which
+  doesn't lock while it builds, so one worker's first burst built several engines
+  (44 connections from one worker). A test with a `threading.Barrier` reproduced it
+  (4 to 24 engines from 50 threads) before the fix.
+- **The stack on the internet (#26).** A 10-minute bug bash found Postgres
+  receiving outside login attempts: Docker's `"5433:5432"` binds every interface
+  and bypasses the host firewall. Every port now binds `127.0.0.1`, and a unit
+  test fails if one doesn't.
+- **A pass that proved little (#37).** After velocity limits, 83% of a simulation's
+  swipes were `velocity_exceeded`, so money barely moved and the run still passed.
+  The agent's first fix raised the limits on `docker compose up`, which `run`
+  silently undoes. The simulator now warns when velocity declines dominate a run.
+- **An alert that went quiet (#36).** The backlog gauges came only from the
+  delivery worker, so stopping it also stopped the stall alert. The fix came from
+  testing on the live stack (`scripts/check_alerts.sh`), not from reading the rules.
+- **A false positive (#33).** CodeQL flagged a test's URL assertion. It was a list
+  membership check, not a substring check, but the agent rewrote it as an exact
+  equality instead of dismissing the warning.
+
+**What I'd do differently.**
+
+- Run the long simulation and read the logs after every feature, not only in bug
+  bashes. The exposed ports went unnoticed for weeks, and the velocity-dominated
+  runs for four days. CI's 10-second simulation is too short to show either.
+- Write the measurement before the tuning. The load-shedding cap was tuned on
+  traffic that turned out to be mostly cheap declines.
+- Review the "owner-core, needs review" items as they land, not in batches. Some
+  are still open, listed in each design note's follow-ups.
