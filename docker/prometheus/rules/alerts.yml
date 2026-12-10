@@ -161,3 +161,28 @@ groups:
             {{ $value }} pending holds are older than the expiry window; their
             cents are still held on customers' cards.
           runbook: design-notes/slos.md#holdexpirystalled
+
+      # Redis down, paused or too slow: the API fails open, so swipes are
+      # still decided (on the balance alone) and every approval is flagged
+      # velocity_unchecked, but the fraud limits are off for every card
+      # (design-notes/redis-failure-policy.md). Nothing else notices: the
+      # decision SLO stays green, because skipping Redis is fast. A share,
+      # not a count, so a few timeouts in a latency spike don't fire it;
+      # 5 minutes, so a Redis restart (seconds) doesn't either. Page: an
+      # unlimited window for card fraud is an incident even though no swipe
+      # fails.
+      - alert: VelocityChecksSkipped
+        expr: >-
+          sum(rate(authz_velocity_checks_total{result="skipped"}[5m]))
+          / sum(rate(authz_velocity_checks_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: page
+          component: velocity
+        annotations:
+          summary: Velocity limits are off; approvals are going through unchecked
+          description: >-
+            {{ $value | humanizePercentage }} of velocity checks were skipped
+            over the last 5 minutes (Redis unavailable). Those approvals are
+            flagged velocity_unchecked for review.
+          runbook: design-notes/slos.md#velocitychecksskipped

@@ -9,6 +9,7 @@ API: POST /proxies/{proxy}/toxics adds a toxic, DELETE
 /proxies/{proxy}/toxics/{name} removes it (github.com/Shopify/toxiproxy).
 """
 
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -89,4 +90,15 @@ async def latency(
         try:
             yield
         finally:
-            await toxiproxy.remove()
+            # Teardown never raises. The run is over by now: an exception
+            # here would throw away its report (and, if the block itself
+            # failed, hide that error behind this one). Say the toxic may
+            # still be there instead (design-notes/bugs.md, bug 13).
+            try:
+                await toxiproxy.remove()
+            except ToxiproxyError as e:
+                print(
+                    f"simulator: warning: {e}; the toxic may still be on "
+                    f"proxy {proxy!r}",
+                    file=sys.stderr,
+                )

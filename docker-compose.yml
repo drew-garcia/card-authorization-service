@@ -101,6 +101,14 @@ services:
       - "yes"
       - --appendfsync
       - everysec
+      # Rewrite (compact) the append-only file once it reaches 8 MB, not the
+      # default 64 MB. On a restart Redis replays the whole file and answers
+      # every command with LOADING until it's done: 64 MB of a day's swipes
+      # took 3.6 s on this box, all of it velocity checks failing open
+      # (design-notes/bugs.md, bug 12). The windows themselves are tiny (a
+      # day of swipes per card), so 8 MB is still mostly history.
+      - --auto-aof-rewrite-min-size
+      - 8mb
       # Never evict: an evicted key would silently reset a card's limit.
       # When memory is full, writes fail instead and the API fails open
       # (logged). Every key expires after 24 h, so memory stays bounded.

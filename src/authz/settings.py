@@ -101,6 +101,12 @@ class Settings(BaseSettings):
     velocity_breaker_failure_threshold: int = Field(default=5, gt=0)
     velocity_breaker_window_seconds: float = Field(default=10.0, gt=0)
     velocity_breaker_reset_seconds: float = Field(default=5.0, gt=0)
+    # The hold expiry worker puts approvals made while Redis was down (flagged
+    # velocity_unchecked) back into the windows this often, so they count
+    # against each card's limits once Redis is back
+    # (services/velocity_backfill.py). 5 s: about the breaker's reset time,
+    # so the windows are whole again within seconds of the limits returning.
+    velocity_backfill_interval_seconds: float = Field(default=5.0, gt=0)
 
     # Load shedding (api/load_shedding.py, design-notes/load-shedding.md).
     # At most max_in_flight_requests requests run at once in each API

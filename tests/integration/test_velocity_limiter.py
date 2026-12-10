@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import redis
+from prometheus_client import REGISTRY
 
 from authz.services.circuit_breaker import CircuitBreaker
 from authz.services.velocity import (
@@ -319,3 +320,38 @@ def test_a_redis_out_of_memory_error_counts_as_a_failure(
         redis_client.config_set("maxmemory", original)
     assert isinstance(result, Unavailable) and result.reason == "error"
     assert "OutOfMemory" in result.error
+
+
+def _checks(result: str, reason: str = "") -> float:
+    """authz_velocity_checks_total for one label pair, in this process."""
+    value = REGISTRY.get_sample_value(
+        "authz_velocity_checks_total", {"result": result, "reason": reason}
+    )
+    return value or 0.0
+
+
+def test_every_check_is_counted_by_result_and_reason(
+    make_limiter: MakeLimiter, card: UUID
+) -> None:
+    """The VelocityChecksSkipped alert reads the skipped share of these."""
+    labels = [
+        ("admitted", ""),
+        ("exceeded", ""),
+        ("skipped", "error"),
+        ("skipped", "circuit_open"),
+    ]
+    before = {label: _checks(*label) for label in labels}
+
+    limiter = make_limiter(max_authorizations=1)
+    limiter.reserve(card, "r0", 100)  # admitted
+    limiter.reserve(card, "r1", 100)  # exceeded
+    down = make_limiter(
+        url="redis://127.0.0.1:1/0", breaker=CircuitBreaker("t", failure_threshold=1)
+    )
+    down.reserve(card, "r2", 100)  # refused: error, and the breaker opens
+    down.reserve(card, "r3", 100)  # circuit_open
+
+    after = {label: _checks(*label) for label in labels}
+    assert {label: after[label] - before[label] for label in labels} == {
+        label: 1.0 for label in labels
+    }

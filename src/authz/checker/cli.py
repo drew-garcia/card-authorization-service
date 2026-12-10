@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from authz.checker import db, repo, runlog
 from authz.checker.report import Findings
+from authz.services.velocity import VelocityLimits
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,6 +51,24 @@ def _database_url(arg: str | None) -> str:
     return get_settings().database_url
 
 
+def _velocity_limits() -> VelocityLimits | None:
+    """The limits the API runs with, from the same settings (environment, .env).
+
+    None when they're turned off, or when the settings can't be read (no
+    REDIS_URL, say, with --database-url given): the limit checks are then
+    skipped, which the report says.
+    """
+    from authz.settings import get_settings
+
+    try:
+        settings = get_settings()
+    except ValueError:
+        return None
+    if not settings.velocity_enabled:
+        return None
+    return VelocityLimits.from_settings(settings)
+
+
 def run_checks(
     engine: Engine,
     *,
@@ -57,12 +76,17 @@ def run_checks(
     log: Path | None = None,
     migrations_base: str | None = None,
     strict: bool = True,
+    velocity: VelocityLimits | None = None,
 ) -> Findings:
-    """Every check, in rule order where possible. Raises if one can't run."""
+    """Every check, in rule order where possible. Raises if one can't run.
+
+    velocity: the API's limits, for the fail-open policy checks; None skips
+    the limit checks.
+    """
     findings = Findings()
     script = repo.migration_script(repo_root)
 
-    db.check_database(engine, findings, strict=strict)
+    db.check_database(engine, findings, strict=strict, velocity=velocity)
     repo.check_balance_writes(repo_root / "src" / "authz", findings)
     repo.check_migration_chain(script, findings)
     repo.check_migrations_unchanged(repo_root, migrations_base, findings)
@@ -95,6 +119,7 @@ def main(argv: list[str] | None = None) -> None:
             log=args.log,
             migrations_base=args.migrations_base,
             strict=not args.allow_legacy_rows,
+            velocity=_velocity_limits(),
         )
     except (runlog.LogError, SQLAlchemyError) as e:
         print(f"authz-check-invariants: {e}", file=sys.stderr)

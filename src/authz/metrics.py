@@ -70,6 +70,23 @@ LOAD_SHED = Counter(
     ["tier"],
 )
 
+# --- Velocity checks (API) ---------------------------------------------------
+
+# Every call to the Redis velocity check, by result: admitted, exceeded, or
+# skipped (Redis wasn't asked or didn't answer; the swipe was decided on the
+# balance alone and an approval flagged velocity_unchecked). reason says why
+# a check was skipped: error, timeout or circuit_open; empty otherwise. The
+# VelocityChecksSkipped alert reads the skipped share: while it is high,
+# fraud limits are off for every card (design-notes/redis-failure-policy.md).
+VelocityResult = Literal["admitted", "exceeded", "skipped"]
+
+VELOCITY_CHECKS = Counter(
+    "authz_velocity_checks",
+    "Velocity checks against Redis, by result (admitted, exceeded, skipped) "
+    "and, for skipped ones, why (error, timeout, circuit_open).",
+    ["result", "reason"],
+)
+
 # --- Circuit breakers (API) --------------------------------------------------
 
 BREAKER_STATE_VALUES: dict[str, int] = {"closed": 0, "half_open": 1, "open": 2}
@@ -173,6 +190,7 @@ __all__ = [
     "DECISION_DURATION_BUCKETS",
     "LOAD_SHED",
     "MULTIPROC_DIR_ENV",
+    "VELOCITY_CHECKS",
     "WEBHOOK_ATTEMPTS",
     "WEBHOOK_DEAD",
     "WEBHOOK_EVENT_LAG",

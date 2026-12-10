@@ -32,10 +32,12 @@ from authz import invariants
 from authz.checker.leaks import LEAK_PATTERNS
 from authz.checker.report import (
     MAX_CARDS_LISTED,
+    VELOCITY_POLICY,
     CardOverspend,
     FallbackReport,
     Findings,
 )
+from authz.services.velocity import VelocityLimits
 
 # A long-running check shouldn't hang CI; a minute is far more than any of
 # these queries needs at simulator scale.
@@ -381,6 +383,7 @@ def _checks(strict: bool) -> list[SqlCheck]:
                OR o.payload->>'network_request_id'
                   IS DISTINCT FROM a.network_request_id
                OR o.payload->>'decision' IS DISTINCT FROM a.decision
+               OR o.payload->>'review_reason' IS DISTINCT FROM a.review_reason
                OR o.event_type <> 'authorization.' || a.decision
             UNION ALL
             SELECT format('captured event %s does not match capture %s', o.id, c.id)
@@ -596,8 +599,18 @@ def snapshot_session(engine: Engine) -> Session:
     )
 
 
-def check_database(engine: Engine, findings: Findings, *, strict: bool = True) -> None:
-    """Run every database check in one snapshot and record the results."""
+def check_database(
+    engine: Engine,
+    findings: Findings,
+    *,
+    strict: bool = True,
+    velocity: VelocityLimits | None = None,
+) -> None:
+    """Run every database check in one snapshot and record the results.
+
+    velocity: the limits the API ran with, to check the fail-open policy
+    (velocity_checks below); None skips those checks.
+    """
     secret_pattern = "|".join(f"(?:{p.pattern})" for _, p in LEAK_PATTERNS)
     with snapshot_session(engine) as session:
         # SET LOCAL lasts until the end of this transaction only.
@@ -609,8 +622,131 @@ def check_database(engine: Engine, findings: Findings, *, strict: bool = True) -
         for rule, name, fn in INVARIANT_CHECKS:
             findings.ran(rule, name, fn(session))
         _network_id_checks(session, findings)
+        velocity_checks(session, findings, velocity)
         findings.fallback = fallback_overspends(session)
         session.rollback()  # read-only: nothing to keep
+
+
+# How much shorter than the real windows the velocity checks look. The
+# limiter admits a swipe by Redis's clock, before the transaction; created_at
+# is Postgres's now() when the transaction starts, a little later (waiting
+# for a pooled connection can take up to the pool timeout, 30 s). Approvals
+# within W - slack of each other by created_at were admitted within W of each
+# other by Redis's clock, so Redis saw them all in one window. A shorter
+# window can only hold fewer approvals, so the check never reports a swipe
+# the limiter rightly admitted; what it gives up is the last 30 s of each
+# window.
+VELOCITY_SLACK_SECONDS = 30
+
+# Approvals the API decided itself. A stand-in approval (an advice that
+# created its authorization) never went through the limiter: the network
+# approved it, so it holds no slot and isn't held to the limits.
+_LIMITED_APPROVALS = """
+    SELECT a.id, a.card_id, a.amount_cents, a.created_at
+    FROM authorizations a
+    WHERE a.decision = 'approved' AND a.review_reason IS NULL
+      AND NOT EXISTS (SELECT 1 FROM advices v
+                      WHERE v.authorization_id = a.id AND v.outcome = 'created')
+"""
+
+
+def velocity_checks(
+    session: Session, findings: Findings, limits: VelocityLimits | None
+) -> None:
+    """The Redis fail-open policy (design-notes/redis-failure-policy.md).
+
+    1. Only an approval can be flagged, and only with velocity_unchecked.
+    2. Every approval that isn't flagged went through the limiter, so it
+       holds a slot in the card's windows: no window of unflagged approvals
+       is over the count or the amount limit. A violation means a slot was
+       lost (Redis restarted without its data, a slot released for an
+       approved swipe) or an approval skipped the check without its flag.
+
+    Approvals flagged velocity_unchecked are out of both windows by design:
+    Redis wasn't asked. The limits must be the ones the API ran with (the
+    stack and simulate_and_check.sh share one environment); a database whose
+    Redis was emptied without emptying Postgres too will fail check 2.
+    """
+    flag_name = "only approvals are flagged, and only velocity_unchecked"
+    findings.ran(
+        VELOCITY_POLICY,
+        flag_name,
+        [
+            str(r[0])
+            for r in session.execute(
+                text(
+                    """
+                    SELECT format('authorization %s (%s) is flagged %s',
+                                  id, decision, review_reason)
+                    FROM authorizations
+                    WHERE review_reason IS NOT NULL
+                      AND (review_reason <> 'velocity_unchecked'
+                           OR decision <> 'approved')
+                    """
+                )
+            ).all()
+        ],
+    )
+
+    count_name = "unflagged approvals stay within the count limit"
+    amount_name = "unflagged approvals stay within the daily amount limit"
+    if limits is None:
+        reason = "velocity limits are off (or the settings couldn't be read)"
+        findings.skipped(VELOCITY_POLICY, count_name, reason)
+        findings.skipped(VELOCITY_POLICY, amount_name, reason)
+        return
+    checks = (
+        # name, window, what is summed over it, the limit, what the total is
+        (
+            count_name,
+            limits.window_ms,
+            "1",
+            limits.max_authorizations,
+            "unflagged approvals",
+        ),
+        (
+            amount_name,
+            limits.daily_window_ms,
+            "amount_cents",
+            limits.daily_limit_cents,
+            "cents of unflagged approvals",
+        ),
+    )
+    for name, window_ms, summed, limit, unit in checks:
+        seconds = window_ms // 1000 - VELOCITY_SLACK_SECONDS
+        if seconds <= 0:
+            findings.skipped(
+                VELOCITY_POLICY,
+                name,
+                f"the window is too short to check with {VELOCITY_SLACK_SECONDS} s "
+                "of slack",
+            )
+            continue
+        # For each approval, the total of the card's unflagged approvals in
+        # the `seconds` up to and including it (RANGE ... PRECEDING is a
+        # time-based window frame). DISTINCT ON keeps the first time each
+        # card went over: one message per card. `summed` is one of two
+        # constants above, never input.
+        rows = session.execute(
+            text(
+                f"""
+                SELECT DISTINCT ON (card_id)
+                       format('card %s: %s {unit} in the '
+                              '%s s up to %s (limit %s)',
+                              card_id, total, :seconds, created_at, :limit)
+                FROM (SELECT card_id, created_at,
+                             sum({summed}) OVER (
+                                 PARTITION BY card_id ORDER BY created_at
+                                 RANGE BETWEEN make_interval(secs => :seconds)
+                                 PRECEDING AND CURRENT ROW) AS total
+                      FROM ({_LIMITED_APPROVALS}) approvals) totals
+                WHERE total > :limit
+                ORDER BY card_id, created_at
+                """
+            ),
+            {"seconds": seconds, "limit": limit},
+        ).all()
+        findings.ran(VELOCITY_POLICY, name, [str(r[0]) for r in rows])
 
 
 # Advice IDs listed per card in the fallback section.

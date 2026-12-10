@@ -41,6 +41,7 @@ from redis.backoff import NoBackoff
 from redis.maint_notifications import MaintNotificationsConfig
 from redis.retry import Retry
 
+from authz import metrics
 from authz.services.circuit_breaker import CircuitBreaker
 from authz.settings import Settings, get_settings
 
@@ -163,7 +164,7 @@ class VelocityLimits:
         )
 
 
-def _keys(card_id: UUID) -> list[str]:
+def card_keys(card_id: UUID) -> list[str]:
     return [f"velocity:{{{card_id}}}:times", f"velocity:{{{card_id}}}:amounts"]
 
 
@@ -205,7 +206,7 @@ class VelocityLimiter:
             status, detail = cast(
                 list[int | bytes],
                 self._reserve(
-                    keys=_keys(card_id),
+                    keys=card_keys(card_id),
                     args=[
                         network_request_id,
                         amount_cents,
@@ -231,7 +232,9 @@ class VelocityLimiter:
         # Any answer, over a limit or not, means Redis is healthy.
         self.breaker.record_success()
         if status == 1:
+            metrics.VELOCITY_CHECKS.labels(result="admitted", reason="").inc()
             return Admitted(new=detail == 1)
+        metrics.VELOCITY_CHECKS.labels(result="exceeded", reason="").inc()
         rule = "count" if detail == b"count" else "amount"
         return Exceeded(rule)
 
@@ -253,7 +256,7 @@ class VelocityLimiter:
             )
             return
         try:
-            self._release(keys=_keys(card_id), args=[network_request_id])
+            self._release(keys=card_keys(card_id), args=[network_request_id])
             self.breaker.record_success()
         except redis.RedisError as exc:
             self.breaker.record_failure()
@@ -269,6 +272,7 @@ class VelocityLimiter:
     def _skipped(
         self, card_id: UUID, network_request_id: str, result: Unavailable
     ) -> Unavailable:
+        metrics.VELOCITY_CHECKS.labels(result="skipped", reason=result.reason).inc()
         # The log line carries the request_id from the logging context.
         logger.warning(
             "velocity check skipped: redis unavailable",
