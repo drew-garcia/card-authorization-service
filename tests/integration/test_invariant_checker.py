@@ -5,6 +5,7 @@ the database in one specific way (as a bug would) and checks that the
 checker reports exactly the rule that was broken.
 """
 
+import json
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -15,12 +16,30 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from authz.checker import cli, db, repo
-from authz.checker.report import Findings, Status
+from authz.checker.report import VELOCITY_POLICY, Findings, Status
 from authz.services.holds import expire_holds
+from authz.services.velocity import VelocityLimits
 
 MakeCard = Callable[[int], str]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# The limits `client` swipes with (UNREACHABLE_LIMITS in tests/conftest.py),
+# so the velocity policy checks hold for ordinary tests, and the production
+# defaults (5 per 10 minutes, $500 per day), which the tests below exceed on
+# purpose.
+TEST_LIMITS = VelocityLimits(
+    max_authorizations=1_000_000_000,
+    window_ms=600_000,
+    daily_limit_cents=2**63 - 1,
+    daily_window_ms=86_400_000,
+)
+PRODUCTION_LIMITS = VelocityLimits(
+    max_authorizations=5,
+    window_ms=600_000,
+    daily_limit_cents=50_000,
+    daily_window_ms=86_400_000,
+)
 
 
 def _swipe_body(card_id: str, request_id: str, cents: int) -> dict[str, Any]:
@@ -129,9 +148,14 @@ def every_kind_of_change(
     )
 
 
-def _db_findings(engine: Engine, *, strict: bool = True) -> Findings:
+def _db_findings(
+    engine: Engine,
+    *,
+    strict: bool = True,
+    velocity: VelocityLimits | None = TEST_LIMITS,
+) -> Findings:
     findings = Findings()
-    db.check_database(engine, findings, strict=strict)
+    db.check_database(engine, findings, strict=strict, velocity=velocity)
     return findings
 
 
@@ -600,7 +624,202 @@ def test_a_secret_in_an_event_payload_breaks_rule_7(
     assert _failed_rules(findings) == {7}
 
 
+# The velocity policy (Redis fail-open): not a hard rule, checked the same way
+
+COUNT_CHECK = "unflagged approvals stay within the count limit"
+AMOUNT_CHECK = "unflagged approvals stay within the daily amount limit"
+FLAG_CHECK = "only approvals are flagged, and only velocity_unchecked"
+
+
+def _flag(engine: Engine, request_id: str) -> None:
+    """Flag an approval as the API does when Redis is down: row and event."""
+    _tamper(
+        engine,
+        "UPDATE authorizations SET review_reason = 'velocity_unchecked' "
+        "WHERE network_request_id = :r",
+        r=request_id,
+    )
+    _tamper(
+        engine,
+        "UPDATE outbox_events SET payload = jsonb_set(payload, '{review_reason}', "
+        "'\"velocity_unchecked\"') WHERE payload->>'network_request_id' = :r",
+        r=request_id,
+    )
+
+
+def test_the_velocity_policy_holds_after_every_kind_of_change(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    findings = _db_findings(engine)
+    policy = [c for c in findings.checks if c.rule == VELOCITY_POLICY]
+    assert [c.name for c in policy] == [FLAG_CHECK, COUNT_CHECK, AMOUNT_CHECK]
+    assert all(c.status == Status.PASS for c in policy), findings.render()
+
+
+def test_six_unflagged_approvals_in_a_window_break_the_count_limit(
+    client: TestClient, engine: Engine, make_card: MakeCard
+) -> None:
+    """Five per 10 minutes: a sixth unflagged approval means a slot was lost."""
+    card = make_card(100_000)
+    for i in range(6):
+        _swipe(client, card, f"req-{i}", 100)
+    failed = _failed(_db_findings(engine, velocity=PRODUCTION_LIMITS))
+    [message] = failed[COUNT_CHECK]
+    assert message.startswith(f"card {card}: 6 unflagged approvals")
+    assert set(failed) == {COUNT_CHECK}
+
+
+def test_flagged_approvals_are_outside_the_count_limit(
+    client: TestClient, engine: Engine, make_card: MakeCard
+) -> None:
+    """Approved while Redis was down: they hold no slot, by design."""
+    card = make_card(100_000)
+    for i in range(8):
+        _swipe(client, card, f"req-{i}", 100)
+    for i in range(3):
+        _flag(engine, f"req-{i}")
+    findings = _db_findings(engine, velocity=PRODUCTION_LIMITS)
+    assert findings.ok, findings.render()
+
+
+def test_declines_and_other_cards_dont_count(
+    client: TestClient, engine: Engine, make_card: MakeCard
+) -> None:
+    rich, poor = make_card(100_000), make_card(50)
+    for i in range(5):
+        _swipe(client, rich, f"rich-{i}", 100)
+        _swipe(client, poor, f"poor-{i}", 100)  # insufficient funds
+    findings = _db_findings(engine, velocity=PRODUCTION_LIMITS)
+    assert findings.ok, findings.render()
+
+
+def test_approvals_further_apart_than_the_window_dont_add_up(
+    client: TestClient, engine: Engine, make_card: MakeCard
+) -> None:
+    card = make_card(100_000)
+    for i in range(6):
+        _swipe(client, card, f"req-{i}", 100)
+    # The first one, 11 minutes before the rest: a window of its own.
+    _tamper(
+        engine,
+        "UPDATE authorizations SET created_at = created_at - interval '11 minutes' "
+        "WHERE network_request_id = 'req-0'",
+    )
+    # Only the velocity checks: moving created_at alone also splits the
+    # swipe from its hold and event, which rule 2 reports.
+    failed = _failed(_db_findings(engine, velocity=PRODUCTION_LIMITS))
+    assert COUNT_CHECK not in failed and AMOUNT_CHECK not in failed
+
+
+def test_unflagged_approvals_over_the_daily_amount_break_it(
+    client: TestClient, engine: Engine, make_card: MakeCard
+) -> None:
+    card = make_card(100_000)
+    _swipe(client, card, "req-a", 30_000)
+    _swipe(client, card, "req-b", 30_000)  # $600 in a day, over $500
+    failed = _failed(_db_findings(engine, velocity=PRODUCTION_LIMITS))
+    [message] = failed[AMOUNT_CHECK]
+    assert message.startswith(f"card {card}: 60000 cents")
+    _flag(engine, "req-b")
+    assert _db_findings(engine, velocity=PRODUCTION_LIMITS).ok
+
+
+def test_stand_in_approvals_dont_count_against_the_limits(
+    client: TestClient, engine: Engine, make_card: MakeCard
+) -> None:
+    """An advice that created its authorization: the network approved it, our
+    limiter never saw it, so it holds no slot."""
+    card = make_card(100_000)
+    for i in range(5):
+        _swipe(client, card, f"req-{i}", 100)
+    assert _advise(client, "adv-1", "approved", card, "req-adv", 100) == "created"
+    findings = _db_findings(engine, velocity=PRODUCTION_LIMITS)
+    assert findings.ok, findings.render()
+
+
+def test_a_flagged_decline_breaks_the_policy(
+    client: TestClient, engine: Engine, make_card: MakeCard
+) -> None:
+    """A decline moved no money: nothing to review, so it's never flagged."""
+    card = make_card(50)
+    _swipe(client, card, "req-declined", 100)
+    _flag(engine, "req-declined")
+    findings = _db_findings(engine)
+    [message] = _failed(findings)[FLAG_CHECK]
+    assert "(declined) is flagged velocity_unchecked" in message
+    assert _failed_rules(findings) == {VELOCITY_POLICY}
+
+
+def test_a_flag_missing_from_the_event_breaks_rule_2(
+    client: TestClient, engine: Engine, make_card: MakeCard
+) -> None:
+    """The fraud system reads the flag from the webhook: it must match the row."""
+    card = make_card(1_000)
+    _swipe(client, card, "req-1", 100)
+    _tamper(
+        engine,
+        "UPDATE authorizations SET review_reason = 'velocity_unchecked' "
+        "WHERE network_request_id = 'req-1'",
+    )
+    failed = _failed(_db_findings(engine))
+    [message] = failed["event payloads match the rows they describe"]
+    assert message.startswith("authorization.approved event")
+
+
+def test_the_limit_checks_are_skipped_without_limits(
+    every_kind_of_change: None, engine: Engine
+) -> None:
+    findings = _db_findings(engine, velocity=None)
+    skipped = {c.name for c in findings.checks if c.status == Status.SKIP}
+    assert skipped == {COUNT_CHECK, AMOUNT_CHECK}
+    # The flag check needs no limits.
+    assert any(
+        c.name == FLAG_CHECK and c.status == Status.PASS for c in findings.checks
+    )
+
+
+def test_a_window_shorter_than_the_slack_is_skipped(engine: Engine) -> None:
+    short = VelocityLimits(
+        max_authorizations=5, window_ms=10_000, daily_limit_cents=1, daily_window_ms=1
+    )
+    findings = _db_findings(engine, velocity=short)
+    reasons = {c.name: c.skipped for c in findings.checks if c.status == Status.SKIP}
+    assert set(reasons) == {COUNT_CHECK, AMOUNT_CHECK}
+    assert all("too short" in (r or "") for r in reasons.values())
+
+
+def test_cli_reports_a_broken_policy(
+    client: TestClient,
+    engine: Engine,
+    make_card: MakeCard,
+    test_database_url: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = make_card(100_000)
+    for i in range(6):
+        _swipe(client, card, f"req-{i}", 100)
+    monkeypatch.setattr(cli, "_velocity_limits", lambda: PRODUCTION_LIMITS)
+    report = tmp_path / "report.json"
+    code, out = _main(
+        capsys, "--database-url", test_database_url, "--json", str(report)
+    )
+    assert code == 1
+    assert "policy FAIL" in out and "FAILED: policy: Velocity limits" in out
+    assert "all rules hold" not in out
+    policy = json.loads(report.read_text())["policies"][str(VELOCITY_POLICY)]
+    assert policy["status"] == "FAIL"
+
+
 # The command line
+
+
+@pytest.fixture(autouse=True)
+def _cli_uses_the_test_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The CLI reads the API's limits from the settings; here, the limits
+    `client` swiped with, whatever the developer's .env says."""
+    monkeypatch.setattr(cli, "_velocity_limits", lambda: TEST_LIMITS)
 
 
 def _main(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, str]:

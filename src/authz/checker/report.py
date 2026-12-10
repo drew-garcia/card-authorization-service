@@ -18,6 +18,17 @@ RULES: dict[int, str] = {
     7: "No secrets in code",
 }
 
+# Policies the checker also holds the data to: not hard rules, but they fail
+# the check the same way. Numbered after the rules so CheckResult.rule stays
+# one int; reported in their own section, by name.
+VELOCITY_POLICY = 101
+POLICIES: dict[int, str] = {
+    VELOCITY_POLICY: (
+        "Velocity limits hold unless an approval is flagged velocity_unchecked "
+        "(Redis fail-open policy)"
+    ),
+}
+
 # Messages kept per check. A broken invariant usually breaks it for many rows
 # at once; the first few say what's wrong, and the count says how much.
 MAX_MESSAGES_PER_CHECK = 20
@@ -160,56 +171,77 @@ class Findings:
     def render(self) -> str:
         lines: list[str] = []
         for rule, title in RULES.items():
-            checks = [c for c in self.checks if c.rule == rule]
             lines.append(f"rule {rule} {self.rule_status(rule):<4}  {title}")
-            for c in checks:
-                detail = ""
-                if c.skipped is not None:
-                    detail = f": {c.skipped}"
-                elif c.violation_count:
-                    detail = f": {c.violation_count} violation(s)"
-                lines.append(f"    {c.status:<4}  {c.name}{detail}")
-                for m in c.messages:
-                    lines.append(f"            {m}")
-                hidden = c.violation_count - len(c.messages)
-                if hidden > 0:
-                    lines.append(f"            ... and {hidden} more")
+            lines.extend(self._render_checks(rule))
+        for policy, title in POLICIES.items():
+            if any(c.rule == policy for c in self.checks):
+                lines.append(f"policy {self.rule_status(policy):<4}  {title}")
+                lines.extend(self._render_checks(policy))
         if self.fallback is not None:
             lines.extend(self.fallback.render())
         for note in self.notes:
             lines.append(f"note: {note}")
         failed = [r for r in RULES if self.rule_status(r) == Status.FAIL]
+        failed_policies = [p for p in POLICIES if self.rule_status(p) == Status.FAIL]
         if failed:
             lines.append(f"FAILED: rule(s) {', '.join(map(str, failed))}")
-        else:
+        if failed_policies:
+            names = "; ".join(POLICIES[p] for p in failed_policies)
+            lines.append(f"FAILED: policy: {names}")
+        if not failed and not failed_policies:
             lines.append("all rules hold")
         return "\n".join(lines)
+
+    def _render_checks(self, rule: int) -> list[str]:
+        lines: list[str] = []
+        for c in self.checks:
+            if c.rule != rule:
+                continue
+            detail = ""
+            if c.skipped is not None:
+                detail = f": {c.skipped}"
+            elif c.violation_count:
+                detail = f": {c.violation_count} violation(s)"
+            lines.append(f"    {c.status:<4}  {c.name}{detail}")
+            for m in c.messages:
+                lines.append(f"            {m}")
+            hidden = c.violation_count - len(c.messages)
+            if hidden > 0:
+                lines.append(f"            ... and {hidden} more")
+        return lines
 
     def to_json(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
             "rules": {
-                str(rule): {
-                    "title": title,
-                    "status": self.rule_status(rule),
-                    "checks": [
-                        {
-                            "name": c.name,
-                            "status": c.status,
-                            "violation_count": c.violation_count,
-                            "messages": c.messages,
-                            "skipped": c.skipped,
-                        }
-                        for c in self.checks
-                        if c.rule == rule
-                    ],
-                }
+                str(rule): self._section_json(rule, title)
                 for rule, title in RULES.items()
+            },
+            "policies": {
+                str(policy): self._section_json(policy, title)
+                for policy, title in POLICIES.items()
             },
             "fallback_overspends": (
                 None if self.fallback is None else self.fallback.to_json()
             ),
             "notes": self.notes,
+        }
+
+    def _section_json(self, rule: int, title: str) -> dict[str, Any]:
+        return {
+            "title": title,
+            "status": self.rule_status(rule),
+            "checks": [
+                {
+                    "name": c.name,
+                    "status": c.status,
+                    "violation_count": c.violation_count,
+                    "messages": c.messages,
+                    "skipped": c.skipped,
+                }
+                for c in self.checks
+                if c.rule == rule
+            ],
         }
 
     def write_json(self, path: Path) -> None:
