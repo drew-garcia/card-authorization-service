@@ -32,3 +32,4 @@ htmlcov/
 playground/
 # Network simulator request logs (uv run simulator)
 simulator-runs/
+loadtest-runs/
