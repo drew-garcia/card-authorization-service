@@ -209,11 +209,12 @@ slot_decisions() {
         echo "none (or Redis unreachable)"
         return
     fi
-    psql_stack "SELECT COALESCE(a.decision || COALESCE(' ' || a.decline_reason, ''), 'no authorization')
-                       || ': ' || count(*)
-                FROM (VALUES $ids) AS s(id)
-                LEFT JOIN authorizations a ON a.network_request_id = s.id
-                GROUP BY 1 ORDER BY 1"
+    psql_stack "SELECT holder || ': ' || count(*)
+                FROM (SELECT COALESCE(a.decision || COALESCE(' ' || a.decline_reason, ''),
+                                      'no authorization') AS holder
+                      FROM (VALUES $ids) AS s(id)
+                      LEFT JOIN authorizations a ON a.network_request_id = s.id) x
+                GROUP BY holder ORDER BY holder"
 }
 
 report() {

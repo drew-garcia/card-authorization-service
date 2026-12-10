@@ -259,3 +259,151 @@ These are what the 50/s runs show. They are capacity, not correctness: no money 
   - Run the simulator on another machine.
   - Profile an API worker's CPU per request (JSON logging, Pydantic, ORM).
   - Shed load (done since: `design-notes/load-shedding.md`; a cap on requests in flight, which also limits how many compete for the CPU): answer 503 before touching the database when a request has already waited longer than the network will (a deadline header, or a queue-time budget). This would only help where requests wait for a thread or a connection. Here, an estimated 100 requests were in flight (140 requests/s × 0.7 s) across 160 threadpool threads, so time was lost to CPU contention instead, and a deadline check at the start of the endpoint would catch little.
+
+# Failure bug bash: Redis stopped, killed, paused and slow
+
+The bug bash above was about load. This one is about failures: simulator runs while Redis is stopped, killed, paused or slow, to see what breaks. **Done when:** the whole simulate-and-check run (simulator, both checker passes, both delivery checks) passes under every fault. It now does, in all 11 scenarios.
+
+## Method
+
+- **Harness:** `scripts/redis_fault_bash.sh` (`--list` shows the scenarios).
+  - The stack runs with `docker-compose.faults.yml`, which puts a Toxiproxy (`redis-proxy`) between the API and Redis. Latency then slows only the velocity checks.
+  - Each scenario is one `docker compose run --rm --no-deps simulate`: 60 s at 20 swipes/s on 200 cards, at the stack's default limits (5 per 10 minutes, $500 a day). With those limits, about a third of healthy swipes are declined `velocity_exceeded`, so the limits are visibly working whenever Redis is.
+  - `--no-deps` matters: without it, compose starts a stopped Redis again, through `api -> redis: service_healthy`.
+  - The fault goes on about 15 s into the simulation and comes off 15 s later. A whole-run fault is on from before the first swipe to after the last.
+- **Checks on top of the run's own:** the script records the wall-clock time just before and just after each fault command, then queries Postgres:
+  - no approval flagged before the fault;
+  - every approval flagged during a full outage (stop, kill, pause, black hole), counting from when the stop *returned*: `docker compose stop` takes about a second, and swipes go on meanwhile;
+  - none flagged from 15 s after the fault;
+  - from then on, no unflagged approval takes its card over 5 in its window, counting the outage's flagged approvals (bug 14).
+- **Evidence, per scenario:** a 5-second table of approved, flagged, `velocity_exceeded` and `insufficient_funds`; skipped checks by reason; breaker transitions with timestamps; the time from the fault ending to the last flagged approval ("recovery"); and every slot left in Redis, joined with the decision of the swipe holding it. Output goes to `simulator-runs/redis-faults/<scenario>/`, which is gitignored.
+- **Before and after:** the matrix ran once on unmodified `main` (a copy of the repository, with only the harness added) and once on this branch.
+
+## Runs
+
+Approved / flagged are authorizations in Postgres. Skips are from the API log. Recovery is from the end of the fault (Redis started, unpaused or the toxic removed) to the last flagged approval. "Over" counts approvals after recovery that took a card over the limit with outage approvals counted (bug 14); "-" means not measured.
+
+| Scenario | Fault | Before: approved / flagged | Before: recovery, over | After: approved / flagged | After: recovery, over | Skips after (error, timeout, circuit open) | Run, before and after |
+|---|---|---|---|---|---|---|---|
+| baseline | none, through the proxy | 812 / 0 | - | 812 / 0 | - | 0 | pass, pass |
+| stop | `docker compose stop redis` | 998 / 421 | 7.1 s, **55** (rerun: 5.0 s) | 903 / 415 | 5.0 s, 0 | 35, 0, 400 | pass, pass |
+| stop-direct | the same, without the proxy | 998 / 409 | 5.5 s, - | 893 / 410 | 4.7 s, 0 | 30, 2, 400 | pass, pass |
+| kill | SIGKILL, then start | 989 / 410 | 7.4 s, - | 905 / 421 | 5.4 s, 0 | 3, 34, 410 | pass, pass |
+| pause | `docker compose pause` | 948 / 314 | 1.3 s, - | 855 / 314 | 0.7 s, 0 | 0, 26, 301 | pass, pass |
+| paused-reset | paused before the run and throughout | 1135 / 1135 | whole run | 1131 / 1131 | whole run | 0, 66, 1166 | pass, pass |
+| latency-20 | 20 ms on every answer, whole run | 808 / 0 | - | 812 / 0 | - | 0 | pass, pass |
+| latency-50-jitter | 50 ms ± 10 ms, whole run | 1112 / 1085 | whole run | 1108 / 1090 | whole run | 0, 88, 1114 | pass, pass |
+| latency-200-down | 200 ms on answers | 953 / 320 | 1.3 s, **51** | 852 / 312 | 4.5 s, 0 | 0, 31, 293 | pass, pass |
+| latency-200-up | 200 ms on requests | 958 / 322 | 1.7 s, - | 867 / 327 | 2.4 s, 0 | 0, 32, 310 | pass, pass |
+| blackhole | `timeout` toxic: never answers | 958 / 325 | 1.9 s, - | 866 / 330 | 2.1 s, 0 | 0, 29, 311 | pass, pass |
+
+How to read it:
+
+- **No money was ever wrong.** Every checker pass, before and after, held all 7 rules. With Redis gone, cards got more approvals (no limit), but never past their balance; the simulator checked that card by card.
+- **The runs passed before the fixes too**, which was the first finding (bug 10): nothing in the checks could see a Redis fault. "Over" was added to the harness after that first pass, so the before column has it only for the two scenarios rerun on `main`.
+- **Fewer approvals after the fixes, in the outage scenarios** (903 against 998 for stop): that's bug 14's fix working. After recovery, the cards' outage approvals count, so more swipes are declined `velocity_exceeded` (283 against 185).
+- **Recovery is still about 5 s after a restart.** That is one breaker reset: a probe that fails just before or during the restart opens the breaker for 5 s. Before bug 12's fix it was 5.5–7.4 s, because Redis spent 3.6–4.0 s loading.
+- **503s vary a lot between runs** (2 to 216 swipe 503s, with the same faults), because another project's containers share this 4-vCPU box. A few runs left 2–33 swipes unanswered after three attempts. Those cards are skipped by the simulator's balance check, but still checked by the invariant checker.
+
+## Bug 10: Redis faults were invisible to every check
+
+**Symptom.** The first pass of the matrix: every scenario passed on unmodified `main`, including the ones where Redis was gone for the whole run and 1,135 approvals skipped the velocity check. A pass proved that the money was right, but nothing about the fail-open policy.
+
+**Cause.** The checker read advices' `review_reason`, but never authorizations'. It never compared the event's `review_reason` with the row, and knew nothing about velocity limits. The simulator only warns about velocity declines.
+
+**Fix.** The checker has a policy section, "Velocity limits hold unless an approval is flagged velocity_unchecked". It fails the run like a hard rule, and is in the JSON report under `policies`:
+- only approvals are flagged, and only with `velocity_unchecked`;
+- "event payloads match the rows they describe" now also compares `review_reason`, so the fraud system's webhook carries the same flag as the row;
+- unflagged approvals stay within the count limit and the daily amount limit, per card.
+  - Every unflagged approval went through the limiter and holds a slot, so no window can hold more than the limit. A violation means a slot was lost (Redis restarted without its data, or a slot was released for an approved swipe), or an approval skipped the check without its flag.
+  - `created_at` is Postgres's `now()` at transaction start, a little after Redis admitted the swipe (up to the 30 s pool timeout). So the checker looks at windows 30 s shorter than the real ones: approvals that close together by Postgres time were admitted within the real window by Redis time. A shorter window can only hold fewer approvals, so it never reports a swipe the limiter rightly admitted.
+  - Stand-in approvals (an advice that created its authorization) are left out: the network approved them, and our limiter never saw them.
+  - The limits come from the same settings as the API's (the stack and `simulate_and_check.sh` share one environment). With velocity off, the limit checks are skipped and say so.
+
+**Test.** `tests/integration/test_invariant_checker.py`:
+- the policy holds after every kind of change;
+- 6 unflagged approvals in 10 minutes fail the count check, and $600 in a day fails the amount check;
+- flagged approvals, declines, another card's approvals, approvals 11 minutes apart, and a stand-in approval don't count;
+- a flagged decline fails the flag check;
+- a row flagged without its event fails rule 2;
+- no limits, or a window shorter than the slack, means the limit checks are skipped;
+- the CLI exits 1 and prints `policy FAIL`.
+
+## Bug 11: nothing paged while velocity checks were skipped
+
+**Symptom.** In every outage scenario the API flagged hundreds of approvals, and no alert fired: the decision SLO stays green, because skipping Redis is fast. In production, Redis could be down for hours with no limit on how often or how much a stolen card can spend. Only the breaker state on the dashboard showed it.
+
+**Fix.**
+- A counter, `authz_velocity_checks_total{result, reason}`: admitted, exceeded or skipped, and why a check was skipped (error, timeout, circuit_open).
+- `VelocityChecksSkipped` (page) fires when more than 5% of checks are skipped for 5 minutes. A share, so a few timeouts in a latency spike don't fire it; 5 minutes, so a restart doesn't. Its runbook is in `design-notes/slos.md`.
+- A dashboard stat shows the skipped share over the last 5 minutes.
+
+**Test.**
+- promtool:
+  - it fires 5 minutes into an outage;
+  - a restart's burst of 300 errors and a 1% timeout rate never fire it (evaluated every minute);
+  - it resolves once Redis is back.
+- `tests/integration/test_velocity_limiter.py`: each result and reason is counted once.
+
+## Bug 12: a Redis restart answered LOADING for 4 seconds
+
+**Symptom.** After `start` in the stop and kill scenarios, the API logged `BusyLoadingError` for about 4 s. A probe that failed on it reopened its breaker for another 5 s. Recovery took 5.5–7.4 s, against 1.3–1.9 s after a pause, where Redis never restarts. Redis's log: `DB loaded from incr file appendonly.aof.1.incr.aof: 3.557 seconds` (4.008 s in the kill run).
+
+**Cause.** The append-only file had grown to 65 MB over a week of runs (each run's `FLUSHDB` is just another logged command) and had never been rewritten: `aof_rewrites:0`. Redis only rewrites once the file passes `auto-aof-rewrite-min-size`, 64 MB by default. The live data was 388 keys. On start, Redis replays the whole file and answers every command with `LOADING` until it's done. So the bigger the file, the longer every velocity check fails open after a restart, up to about 4 s here.
+
+**Fix.** `--auto-aof-rewrite-min-size 8mb` in `docker-compose.yml`. After it, a restart loads in 0.36–0.41 s, and the file compacted to a 44 KB base plus a 0.6 MB incr. Recovery after a restart is now about one breaker reset (4.7–5.4 s).
+
+**Test.** `tests/unit/test_compose_faults.py`: Redis's command sets the threshold, and still has `--appendonly` and `noeviction`.
+
+## Bug 13: the simulator crashed at teardown if Toxiproxy was gone
+
+**Symptom.** Found by reading `simulator/src/simulator/toxiproxy.py` while planning the latency scenarios. The `remove()` in `latency()`'s `finally` wasn't guarded. If Toxiproxy was unreachable, or refused the removal, at the end of a run, the exception escaped `run()`. The run's report and summary line were lost. And if the run itself had failed, its error was hidden behind Toxiproxy's.
+
+**Fix.** The removal at teardown catches `ToxiproxyError` and prints a warning that the toxic may still be on the proxy. Failing to add the toxic is still a setup error (exit 2).
+
+**Test.** `tests/unit/test_simulator_stand_in.py`: an unreachable Toxiproxy at teardown warns and the block's caller goes on; a 500 at teardown doesn't hide the block's own `RuntimeError`. Both fail without the fix.
+
+## Bug 14: after an outage, every card got a fresh allowance
+
+**Symptom.** Approvals made while Redis was down never took a slot. Once Redis came back, every card could be approved 5 more times, on top of however many it got during the outage. On `main`: 55 approvals in the stop scenario, and 51 in latency-200-down, took their card over 5 in its window once the outage's approvals were counted. `redis-failure-policy.md` listed this as a follow-up ("reconcile after an outage"). But it also said "the fraud window is bounded", which wasn't true while every outage reset every card.
+
+**Fix.** `services/velocity_backfill.py`, run every 5 s (`VELOCITY_BACKFILL_INTERVAL_SECONDS`) on its own thread in the hold expiry worker:
+- It reads approvals flagged `velocity_unchecked` from the last day, through the partial index `ix_authorizations_review_created_at`, in pages of 500.
+- It adds each one to its card's windows with a Lua script, at its `created_at`, as if Redis had admitted it then.
+  - `ZADD NX`, so it never moves or duplicates a slot (a `reserve()` whose answer timed out after Redis ran it already holds one). That makes it idempotent: safe to run twice, or from two workers.
+  - It extends the keys' expiry so they last until the entry leaves the day.
+- It keeps a watermark, so each pass rereads only what's new, plus 60 s of overlap: `created_at` is a transaction's start, so a swipe can commit after a later-started one. After a restart it starts from a whole day back.
+- If Redis is still down, it logs a warning and the next pass retries from the same watermark.
+- It only ever adds slots, so it can only make a card decline sooner, never approve more.
+- After the fix: 0 over the limit in every scenario. The worker's heartbeat needs both threads alive, so a crashed backfill makes the container unhealthy.
+
+**Not closed:** a swipe approved after Redis is back, but before the next pass (up to 5 s), doesn't see the outage's approvals yet. The harness's check starts 15 s after the fault for that reason.
+
+**Test.** `tests/integration/test_velocity_backfill.py`:
+- 4 flagged approvals are backfilled, then the card gets exactly one more;
+- without the backfill, the card gets 5 more (the bug);
+- it's idempotent and leaves a real slot's time alone;
+- only flagged approvals within the day are backfilled;
+- the watermark rereads the overlap and not before it;
+- it pages through batches;
+- with Redis down it raises, so the watermark doesn't move;
+- the worker loop survives Redis being down, then backfills once it's back.
+
+## Checked and fine
+
+- **Slots leaked by timed-out checks.** If Redis runs the script but its answer misses the 50 ms timeout, the swipe keeps a slot it doesn't know about. The plan was to release it when the swipe was then declined. In latency-200-down and latency-200-up, every slot left in Redis belonged to an approved swipe (869 and 862), despite 28 and 27 timed-out checks. Only the first ~5 timeouts per worker reach Redis before the breaker opens; after that, checks aren't sent at all. And a decline after a timeout needs an insufficient balance on top. A release would also time out while Redis is slow. Not changed.
+- **The reset step with Redis paused.** I expected `simulate_and_check.sh`'s `flushdb` to hang, since it sets only a connect timeout. It doesn't: redis-py 8 has a default read timeout of 5 s, so the reset printed `Timeout reading from redis:6379` and went on (paused-reset).
+- **Stale pooled connections after a restart.** I expected each worker's pool to fail once per stale connection and keep reopening the breaker. redis-py checks a connection before reusing it (`can_read()` sees the closed socket) and reconnects, and the breakers closed on their first successful probe in every scenario.
+- **The Docker DNS path.** With Redis stopped and no proxy, the name `redis` stops resolving; that fails fast and is an `error` like a refused connection (stop-direct matches stop).
+- **SIGKILL and the append-only file.** `appendfsync everysec` loses up to a second of writes on a *host* crash, not when the process is killed (its writes are already in the kernel), and in the kill scenario the checker's limit checks passed: no card had more unflagged approvals than slots could have admitted.
+- **NOSCRIPT after a restart.** redis-py reloads the script on the first call (`EVALSHA`, then `EVAL`); nothing logged an error for it.
+
+## Finding (not fixed): a Redis that hovers around the timeout turns the limits off
+
+At 50 ms ± 10 ms, about half the checks time out. The breaker opens after 5 failures in 10 s, and each probe has an even chance of failing again. 98% of approvals were flagged and 7 of 1,186 swipes were declined `velocity_exceeded` (one before the fixes), against a third of them when healthy. That's the policy working as designed (a Redis that fails half its calls is treated as down, and `VelocityChecksSkipped` would page). But it means a Redis slower than 50 ms is as good as no Redis. If real Redis latency ever approaches that (cross-zone, a busy shared instance), the answer is to put Redis closer or raise `REDIS_TIMEOUT_SECONDS`, which trades decision latency for limits that keep working. That's a decision for the owner, with production latency numbers.
+
+## Known limits
+
+- 60 s runs at 20 swipes/s, one seed. Long outages (hours, so the backfill reads tens of thousands of rows) were only tested at unit scale (pages of 3).
+- The box is shared, so latency and 503 counts are noisy between runs. The pass/fail results aren't.
+- The policy checks need the API's limits. A dev database whose Redis was flushed without truncating Postgres will fail the limit checks; `--reset` empties both.

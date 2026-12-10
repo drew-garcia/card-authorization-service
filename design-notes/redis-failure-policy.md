@@ -77,9 +77,17 @@ The whole stack in Docker (`docker compose up -d --wait`), 10-second simulator r
 | `tests/integration/test_velocity_limiter.py` | a server that accepts and never replies times out in 40–250 ms; refused is an `error`, not a `timeout`; 5 timeouts open the breaker and the next 45 calls make no connection; probe closes it when Redis is back; a failed probe keeps it open; `Exceeded` never trips it; OOM counts as a failure |
 | `tests/integration/test_api_velocity.py` | Redis down: approvals flagged in the row and the event, the decline not; a flagged swipe replays the same answer after Redis is back; a hung Redis costs exactly 5 connections for 20 swipes; healthy approvals aren't flagged |
 
-## Follow-ups (not in this PR)
+## Follow-ups
+
+Done since, in the failure bug bash (`bugs.md`, "Failure bug bash", bugs 10–14):
+
+- **Metrics and alerts.** `authz_velocity_checks_total{result, reason}` counts every check (admitted, exceeded, skipped, and why). `VelocityChecksSkipped` pages when more than 5% are skipped for 5 minutes (runbook in `slos.md`). The dashboard has a stat for the skipped share. The breaker's state was already on it.
+- **Reconcile after an outage.** The hold expiry worker adds approvals flagged `velocity_unchecked` to their cards' windows every 5 s, at the time they were approved (`services/velocity_backfill.py`). So once Redis is back, a card's outage approvals count against its limits, rather than the card getting a fresh 5 on top. That makes "the fraud window is bounded" above true: before this, the outage reset every card's allowance.
+- **The invariant checker checks this policy.** Only approvals are flagged, the event carries the same flag as the row, and the unflagged approvals stay within both limits. A lost slot, or an approval that skipped the check without its flag, fails the run.
+- **Restart time.** Redis replays its append-only file on start and answers `LOADING` until it's done. The stack now compacts the file at 8 MB, not 64 MB, so that takes well under a second instead of up to 4.
+
+Still open:
 
 - **A review endpoint or report** reading the queue (`GET /authorizations?review_reason=...`), and a way to mark a flagged authorization as reviewed.
-- **Metrics and alerts** once Prometheus is in: breaker state per worker, skipped checks by reason, flagged approvals per minute.
-- **Readiness:** `/readyz` doesn't check Redis, on purpose: failing open means the API is still useful without it. A Redis outage should page someone through the metric, not take the API out of the load balancer.
-- **Reconcile after an outage:** once Redis is back, approvals made during the outage aren't in the windows, so a card gets a fresh allowance. Replaying flagged approvals into Redis would close that gap.
+- **Readiness:** `/readyz` doesn't check Redis, on purpose: failing open means the API is still useful without it. A Redis outage pages through `VelocityChecksSkipped`, and doesn't take the API out of the load balancer.
+- **The first few seconds after recovery.** A swipe approved after Redis returns, but before the next backfill pass (up to 5 s), doesn't see the outage's approvals yet. Only a short gap, and both swipes are in the windows afterwards.
