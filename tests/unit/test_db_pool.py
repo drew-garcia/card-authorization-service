@@ -101,3 +101,12 @@ def test_dispose_forgets_both_engines() -> None:
     dispose_engine()
     assert get_engine() is not first[0]
     assert get_metrics_engine() is not first[1]
+
+
+def test_pre_ping_is_on_by_default() -> None:
+    assert get_engine().pool._pre_ping is True  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_pre_ping_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DB_POOL_PRE_PING", "false")
+    assert get_engine().pool._pre_ping is False  # pyright: ignore[reportAttributeAccessIssue]

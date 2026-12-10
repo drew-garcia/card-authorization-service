@@ -1,6 +1,7 @@
 """The load test report: k6 summary and samples -> one row of the baseline table."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,12 +11,14 @@ from authz.loadtest.report import (
     Containers,
     StepResult,
     Usage,
+    by_rate,
     connections,
     cpu_by_service,
     failed_thresholds,
     highest_passing_rate,
     host_cpu,
     main,
+    rate_table,
     read_containers,
     summarise_step,
 )
@@ -277,3 +280,41 @@ def test_read_containers_accepts_repeated_rows() -> None:
     who = read_containers([row_, row_, ["proj-api-1", "api", ""]])
     assert who.service_of("proj-loadtest-run-abc") == "loadtest"
     assert who.by_ip == {"172.18.0.9": "proj-loadtest-run-abc"}
+
+
+def test_cpu_per_swipe_is_api_core_time_over_the_rate(tmp_path: Path) -> None:
+    # 120% of a core at 20 swipes/s: 1.2 core-seconds / 20 = 60 ms each.
+    step = write_step(
+        tmp_path,
+        "step-01-r20",
+        k6_summary(),
+        stats="1500,proj-api-1,120%\n",
+        containers="proj-api-1,api,172.18.0.5\n",
+    )
+    assert summarise_step(step).api_cpu_ms_per_swipe == 60.0
+
+
+def test_cpu_per_swipe_unknown_without_samples_or_requests() -> None:
+    assert row(20, True).api_cpu_ms_per_swipe is None  # no CPU samples
+    stalled = replace(row(20, True), cpu_api=Usage(50, 50), achieved_rate=0)
+    assert stalled.api_cpu_ms_per_swipe is None  # no divide by zero
+
+
+def test_by_rate_groups_repeats_and_counts_passes() -> None:
+    results = [
+        replace(row(15, True, "s1"), p99_ms=70.0, cpu_api=Usage(30, 40)),
+        replace(row(15, False, "s2"), p99_ms=110.0, cpu_api=Usage(33, 40)),
+        replace(row(15, True, "s3"), p99_ms=80.0),  # no CPU samples: left out
+        replace(row(10, True, "s4"), p99_ms=60.0),
+    ]
+    ten, fifteen = by_rate(results)
+    assert (ten.rate, ten.runs, ten.passed) == (10, 1, 1)
+    assert ten.api_cpu_ms_per_swipe is None
+    assert (fifteen.runs, fifteen.passed) == (3, 2)
+    assert fifteen.p99_ms == [70.0, 110.0, 80.0]
+    assert fifteen.median_p99_ms == 80.0
+    # 20 and 22 ms per swipe (30% and 33% of a core at 15/s), averaged.
+    assert fifteen.api_cpu_ms_per_swipe == 21.0
+    assert "| 15 | 2 of 3 | 70.0, 110.0, 80.0 ms | 80.0 ms | 21.0 |" in rate_table(
+        [fifteen]
+    )

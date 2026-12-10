@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     # workers * db_pool_size comfortably below max_connections.
     db_pool_size: int = 10
     db_max_overflow: int = 0
+    # Test each pooled connection with a round trip (SELECT 1) before handing
+    # it out, so a connection Postgres dropped (a restart, an idle timeout)
+    # is replaced instead of failing the request. A swipe checks a
+    # connection out twice (its idempotency read is rolled back before the
+    # Redis call), so this is two extra round trips per swipe.
+    db_pool_pre_ping: bool = True
 
     # Hold expiry (see workers/hold_expiry.py). A pending hold older than
     # hold_expiry_seconds is expired and its cents go back to the card. 7 days
