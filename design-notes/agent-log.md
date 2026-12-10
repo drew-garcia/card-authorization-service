@@ -116,3 +116,14 @@ Checks: 957 tests, ruff, pyright, promtool, `check_alerts.sh`, the 10-minute run
 ## 2026-12-10: Release v0.3 docs (PR #38)
 
 The README now covers usage (velocity) limits, the Redis policy (fail open and flag, a 50 ms timeout, the breaker, AOF with `noeviction`), fallback approvals and advices, load shedding, and metrics, SLOs and alerts. It has two dashboard screenshots (steady state, and Redis paused for 60 s with every breaker open) and a first "How I used a coding agent" section, written in your voice for you to edit. It also fixes stale facts: the dropped `available_cents >= 0` CHECK, checker rule 3's lower bound, and the services table and architecture diagram (now with Redis, advices and observability). Checked with both simulations behind the screenshots and `simulate-stand-in` (all 7 rules pass, every event delivered once), a link and anchor check, Mermaid rendered in Chromium, 957 tests, ruff and pyright. Not sure about: the Decision SLO tile is red in both screenshots (CPU-bound box, the PR #37 finding), and I kept it and explained it rather than retake on a quieter box. The agent section's "What I'd do differently" is my reading of the log, so check it's what you'd say.
+
+## 2026-12-10: Failure bug bash: Redis stopped, killed, paused and slow (PR #39)
+
+Added a Redis failure harness (`scripts/redis_fault_bash.sh`, a Toxiproxy in front of Redis via `docker-compose.faults.yml`): 11 scenarios of 60 s at 20/s. It fixed bugs 10-14 in `design-notes/bugs.md`:
+- **Bug 10:** the checker couldn't see Redis faults. It now checks the fail-open policy (flags, event payload, unflagged approvals within the limits).
+- **Bug 11:** nothing paged while checks were skipped. New `VelocityChecksSkipped` alert.
+- **Bug 12:** Redis took 4 s to come back after a restart (a 65 MB uncompacted AOF). It now compacts at 8 MB.
+- **Bug 13:** the simulator crashed if removing the toxic failed at teardown.
+- **Bug 14:** after an outage every card got a fresh allowance (51-55 over-limit approvals). The hold expiry worker now backfills flagged approvals into the windows.
+
+All 11 scenarios pass; 985 tests, ruff, pyright and promtool pass. Not sure about: the backfill touches velocity state (owner review, own commit); the default 50/s run fails the overload rule on this shared box, on main too; a Redis near the 50 ms timeout effectively turns the limits off.
