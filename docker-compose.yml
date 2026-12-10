@@ -501,6 +501,44 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # One-off (profile load): a k6 load test of POST /authorizations, one rate
+  # step. scripts/load_test.sh runs it once per rate, empties authz_stack
+  # between steps and samples CPU and database connections; by hand:
+  #   RATE=20 docker compose run --rm loadtest
+  # k6 runs in this container, so there is nothing to install on the host.
+  # It shares the host's CPUs with the stack, so its own CPU use is recorded
+  # too (design-notes/load-testing.md). The settings are loadtest/
+  # authorizations.js's; empty means its default.
+  loadtest:
+    image: grafana/k6:1.4.2
+    profiles: [load]
+    # The host user, so the summary it writes into loadtest-runs/ is yours.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      BASE_URL: http://api:8000
+      RECEIVER_URL: http://receiver:9000
+      RATE: ${RATE:-}
+      RAMP_S: ${RAMP_S:-}
+      HOLD_S: ${HOLD_S:-}
+      CARDS: ${CARDS:-}
+      HOT_CARD_SHARE: ${HOT_CARD_SHARE:-}
+      WEBHOOKS: ${WEBHOOKS:-}
+      SUMMARY_FILE: /results/${SUMMARY_NAME:-summary}.json
+      # No anonymous usage report from k6.
+      K6_NO_USAGE_REPORT: "true"
+    volumes:
+      - ./loadtest:/scripts:ro
+      - ./loadtest-runs:/results
+    command: ["run", "--quiet", "/scripts/authorizations.js"]
+    depends_on:
+      api:
+        condition: service_healthy
+      delivery:
+        condition: service_healthy
+      receiver:
+        condition: service_healthy
+    restart: "no"
+
 volumes:
   pgdata:
   redisdata:

@@ -565,8 +565,8 @@ API's cold start.) This shared 4-vCPU box runs Postgres, Redis, 4 API workers, t
 delivery workers, the observability stack and the simulator at once, and it can't
 decide 99% of swipes within 100 ms at this rate. Traces show the latency is
 CPU-bound, not lock-bound ("Finding (not fixed)" in
-[design-notes/bugs.md](design-notes/bugs.md)). The next step is measuring on
-separate machines with k6, not tuning on this box.
+[design-notes/bugs.md](design-notes/bugs.md)). The k6 load test below puts a
+number on it.
 
 | Panel | Shows |
 |---|---|
@@ -664,6 +664,38 @@ Every request and response goes to `simulator-runs/<timestamp>-<run id>.jsonl`
 `status`, `response`, `error`, `latency_ms`, ...), and a closing `summary` line.
 Network IDs look like `sim-<run id>-req-17`, so runs never collide in a database
 that isn't wiped between them.
+
+## Load test (k6)
+
+k6 runs in a Compose container, so there's nothing to install. It drives
+`POST /authorizations` with the `ramping-arrival-rate` executor (an open model:
+the rate holds however slow the answers get) and unique network IDs. A step
+passes when its steady phase has a p99 under 100 ms, errors under 0.1% and no
+dropped iterations.
+
+```bash
+scripts/load_test.sh                        # steps 10 15 20 25 30 40/s; empties authz_stack
+scripts/load_test.sh --rates "10 12 15"     # your own steps
+RATE=20 docker compose run --rm loadtest    # one step, k6 alone
+```
+
+Baseline on this shared 4-vCPU box, with the whole stack on it
+([design-notes/load-testing.md](design-notes/load-testing.md)):
+
+| swipes/s | p50 | p95 | p99 | errors | SLO |
+|---|---|---|---|---|---|
+| 10 | 27.5 ms | 53.8 ms | 69.4 ms | 0% | pass |
+| 12 | 24.8 ms | 51.7 ms | 70.5 ms | 0% | pass (2 of 2 runs) |
+| 15 | 27.4 ms | 60.7 ms | 107.8 ms | 0% | edge (1 of 3 runs passed) |
+| 20 | 27.4 ms | 65.3 ms | 134.9 ms | 0% | fail |
+| 30 | 45.6 ms | 255.4 ms | 532.2 ms | 0.83% (shed) | fail |
+| 40 | 81.3 ms | 444.6 ms | 743.5 ms | 6.8% | fail |
+
+The highest rate that passes every time is **12/s**. Postgres is never the
+limit: at most 2 connections are active at once. The tail comes from CPU
+scheduling stalls, in which every span of a slow swipe is several times slower.
+Turning tracing off let 25/s pass in a single run. The note has CPU per service,
+connections, the comparisons and follow-ups.
 
 ## Invariant checker
 
