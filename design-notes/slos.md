@@ -1,6 +1,6 @@
 # SLOs and alerts
 
-**What:** two service level objectives, recording rules that measure them, burn-rate alerts on each, alerts for the failures the SLIs can't see (a stalled or stopped delivery worker, dead deliveries, the API's metrics going missing), and Alertmanager to route them. Built on the metrics in `design-notes/metrics.md`.
+**What:** two service level objectives, recording rules that measure them, burn-rate alerts on each, alerts for the failures the SLIs can't see (a stalled or stopped delivery worker, dead deliveries, the API's metrics going missing, a stalled hold expiry worker), and Alertmanager to route them. Built on the metrics in `design-notes/metrics.md`.
 
 | SLO | objective | error budget |
 |---|---|---|
@@ -13,8 +13,9 @@
 - `docker/prometheus/rules/tests/alerts.test.yml`: promtool unit tests; `scripts/test_alert_rules.sh` runs them (CI job `alert-rules`)
 - `tests/unit/test_alert_rules.py`: the thresholds are real histogram bucket edges, and every alert has a severity and a runbook section that exists
 - `docker/alertmanager/alertmanager.yml`, plus the `alertmanager` service in `docker-compose.yml`
-- `src/authz/backlog_metrics.py`, `src/authz/api/metrics.py`: the API serves the webhook backlog too (see "The key problem" below)
+- `src/authz/backlog_metrics.py`, `src/authz/api/metrics.py`: the API serves the webhook backlog and the overdue holds too (see "The key problem" below)
 - `scripts/check_alerts.sh`: end to end. Stop the delivery workers, the alerts fire; start them, they resolve.
+- After editing a rule file: `docker compose restart prometheus`. The rules are bind-mounted and read at startup, and the lifecycle reload endpoint is off, so `docker compose up` alone (nothing in the service's config changed) keeps the old rules.
 - Dashboard: three stat panels at the bottom (both SLIs over the last hour, and the number of alerts firing)
 
 ```bash
@@ -99,7 +100,8 @@ The **burn rate** is how fast the budget is going: 1 means exactly the budget is
 | Clock skew between worker and database | the lag histogram clamps at 0; `oldest waiting` uses Postgres's clock | as in metrics.md |
 | Le label format | `le=~"60(\\.0*)?"` | Prometheus 3 stores `le="60"`, older versions the client's `"60.0"`; the regex takes both and no other bucket (unit-tested) |
 | API's metrics missing | `ApiScrapeDown` (page) | the decision SLI, the stall alert and the dead count all read the API. Without it they'd go quiet, and quiet is not fine |
-| API scrape during pool exhaustion | the backlog read waits for a pooled connection; past Prometheus's 4 s timeout that scrape fails | `ApiScrapeDown` needs a full minute of failures, so a short spike doesn't page. A dedicated small pool for scrapes would remove the coupling |
+| API scrape during pool exhaustion | the scrape answers at once, backlog included | the backlog read has its own pool (`db.get_metrics_engine`: 1 connection, 1 spare, 1 s `pool_timeout`), so it never waits behind swipes for a request connection. Before, it queued on the request pool and, past Prometheus's 4 s timeout, the whole scrape failed while the API was overloaded, which is when the decision SLO matters most. If the scrape pool itself is stuck, that one scrape leaves the backlog out after 1 s and serves the rest (`tests/integration/test_api_metrics.py`) |
+| Hold expiry worker stopped or failing | `HoldExpiryStalled` (ticket) after 10 minutes of overdue holds | that worker exports no metrics, so the signal is the work it left undone: `authz_holds_overdue`, pending holds past `HOLD_EXPIRY_SECONDS`, read from the database by the API and the delivery workers (partial index `ix_holds_pending_created_at`, so a scrape stays cheap). A healthy worker clears them within one interval (60 s), so the gauge only blips; the promtool tests check that blips don't fire. It's a ticket because the window is days long: a stall costs a customer more time with money held, not a declined swipe now |
 | Prometheus or Alertmanager down | nothing alerts | nothing watches the watcher in a single-machine stack. A real deployment adds an external dead man's switch (an always-firing alert that pages when it *stops* arriving) |
 | Low traffic | one slow event out of 50 is 2%, over the delivery fast-burn line | burn rates are noisy on small numbers. At this stack's load it hasn't mattered. Under real low traffic, require a minimum event count per window |
 
@@ -139,8 +141,15 @@ Deliveries used up every attempt (`DELIVERY_MAX_ATTEMPTS`).
 ### ApiScrapeDown
 Prometheus can't scrape `api:8000/metrics`.
 1. `docker compose ps api` and `curl -s localhost:8080/readyz`. If the API is down, swipes are failing: that's the incident.
-2. API up but the scrape fails: http://localhost:9090/targets shows the error. A timeout under load means the backlog read is waiting for a database connection (see Edge cases).
+2. API up but the scrape fails: http://localhost:9090/targets shows the error. The backlog read has its own small pool and gives up after 1 s, so a timeout points at the process itself: every threadpool thread busy, or the event loop starved for CPU (`docker stats`).
 3. While this fires, the decision SLO, the stall alert and the dead count are blind.
+
+### HoldExpiryStalled
+Pending holds are past the expiry window (`HOLD_EXPIRY_SECONDS`, 7 days by default) and nothing is releasing them. Their cents are still subtracted from the cards' `available_cents`.
+1. `docker compose ps hold-expiry`: is it running and healthy? Its heartbeat file drives the health check.
+2. `docker compose logs --no-log-prefix hold-expiry | jq -c 'select(.level=="ERROR")'`: a failing run logs `hold expiry run failed` with the cause and retries every interval.
+3. Running but behind: `authz_holds_overdue` falling means it is catching up (a batch at a time, `HOLD_EXPIRY_BATCH_SIZE`). Flat means it is stuck. `SELECT pid, state, wait_event, query FROM pg_stat_activity WHERE query ILIKE '%holds%'` shows whether its batch is waiting on locks.
+4. The alert resolves once the count is back to 0. `authz_hold_oldest_overdue_seconds` on the dashboard shows how late the worst hold is.
 
 ## Not done
 - No real receiver: Alertmanager's `page` and `ticket` receivers are empty. Add a webhook, Slack or PagerDuty receiver, with its URL or key in a file (`url_file`), not in the config.

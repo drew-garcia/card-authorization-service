@@ -10,7 +10,14 @@ from authz.settings import get_settings
 from authz.tracing import instrument_engine
 
 _engine: Engine | None = None
+_metrics_engine: Engine | None = None
 _engine_lock = threading.Lock()
+
+# The scrape pool (get_metrics_engine): one connection, one spare, and a
+# 1 s wait for either, well inside Prometheus's 4 s scrape_timeout.
+METRICS_POOL_SIZE = 1
+METRICS_MAX_OVERFLOW = 1
+METRICS_POOL_TIMEOUT_SECONDS = 1.0
 
 
 def get_engine() -> Engine:
@@ -49,13 +56,47 @@ def get_engine() -> Engine:
     return _engine
 
 
+def get_metrics_engine() -> Engine:
+    """A second, tiny engine per process, used only by GET /metrics.
+
+    The scrape reads the webhook backlog from the database. Through the
+    request pool, that read queued behind swipes whenever the pool was
+    exhausted, which is exactly an overload. Past Prometheus's 4 s scrape
+    timeout the whole scrape failed, and the decision SLO, the stall alert
+    and the dead count went blind while they mattered most
+    (design-notes/slos.md, "API scrape during pool exhaustion"). With its own
+    pool the scrape never waits for a swipe's connection, and if its own
+    connection is somehow stuck, pool_timeout gives up after 1 s; the read
+    then fails, and the backlog series are left out of that one scrape while
+    the rest of /metrics is still served.
+
+    It costs up to 2 more connections per API worker (8 for 4 workers;
+    Compose's Postgres allows 200). Same lazy, locked build as get_engine().
+    """
+    global _metrics_engine
+    if _metrics_engine is None:
+        with _engine_lock:
+            if _metrics_engine is None:
+                _metrics_engine = create_engine(
+                    get_settings().database_url,
+                    pool_pre_ping=True,
+                    pool_size=METRICS_POOL_SIZE,
+                    max_overflow=METRICS_MAX_OVERFLOW,
+                    pool_timeout=METRICS_POOL_TIMEOUT_SECONDS,
+                )
+                instrument_engine(_metrics_engine)
+    return _metrics_engine
+
+
 def dispose_engine() -> None:
-    """Close the engine's connections and forget it; the next call builds a new one."""
-    global _engine
+    """Close both engines' connections and forget them; the next call builds new ones."""
+    global _engine, _metrics_engine
     with _engine_lock:
-        if _engine is not None:
-            _engine.dispose()
+        for built in (_engine, _metrics_engine):
+            if built is not None:
+                built.dispose()
         _engine = None
+        _metrics_engine = None
 
 
 def get_session() -> Iterator[Session]:
@@ -65,4 +106,16 @@ def get_session() -> Iterator[Session]:
     session to the route, then runs the rest (closing it) after the response.
     """
     with Session(get_engine()) as session:
+        yield session
+
+
+def get_metrics_session() -> Iterator[Session]:
+    """FastAPI dependency for GET /metrics: a session on the scrape pool.
+
+    A dependency rather than a direct get_metrics_engine() call, so tests can
+    swap in their own engine through app.dependency_overrides, as they do for
+    get_session. A Session only takes a connection at its first query, so
+    nothing waits here.
+    """
+    with Session(get_metrics_engine()) as session:
         yield session

@@ -10,7 +10,12 @@ import pytest
 from sqlalchemy import Engine
 from sqlalchemy.pool import QueuePool
 
-from authz.db import dispose_engine, get_engine
+from authz.db import (
+    METRICS_POOL_TIMEOUT_SECONDS,
+    dispose_engine,
+    get_engine,
+    get_metrics_engine,
+)
 from authz.settings import get_settings
 
 DUMMY_URL = "postgresql+psycopg://user:pass@localhost:1/none"
@@ -76,3 +81,23 @@ def test_concurrent_first_calls_share_one_engine() -> None:
         t.join()
 
     assert len({id(e) for e in engines}) == 1
+
+
+def test_the_scrape_pool_is_small_separate_and_quick_to_give_up() -> None:
+    """GET /metrics reads through its own pool, so a scrape never queues behind
+    swipes for a connection, and gives up well inside Prometheus's 4 s timeout."""
+    metrics_engine = get_metrics_engine()
+    pool = metrics_engine.pool
+    assert isinstance(pool, QueuePool)
+    assert metrics_engine is not get_engine()
+    assert pool.size() == 1
+    assert pool._max_overflow == 1  # pyright: ignore[reportPrivateUsage]
+    assert pool.timeout() == METRICS_POOL_TIMEOUT_SECONDS < 4
+    assert get_metrics_engine() is metrics_engine
+
+
+def test_dispose_forgets_both_engines() -> None:
+    first = (get_engine(), get_metrics_engine())
+    dispose_engine()
+    assert get_engine() is not first[0]
+    assert get_metrics_engine() is not first[1]

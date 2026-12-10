@@ -279,3 +279,73 @@ def test_a_run_with_no_shedding_reports_none(tmp_path: Path) -> None:
     s = _summary_of(tmp_path, [(200, 40.0)])
     assert s["shed"] == 0
     assert s["shed_latency_ms"] == {"p50": None, "p99": None}
+
+
+def _summary_with_decisions(tmp_path: Path, decisions: dict[str, int]) -> Any:
+    """A summary whose tracker saw these decisions (decline reason or decision)."""
+    t = _tracker(10_000)
+    t.decisions.update(decisions)
+    with Recorder(tmp_path / "log.jsonl") as r:
+        return summarize(
+            r.attempts,
+            t,
+            target_rate=50,
+            swipes_sent=sum(decisions.values()),
+            swipe_seconds=1.0,
+            max_lag_ms=0,
+            cards_checked=0,
+            abandoned=0,
+            interrupted=False,
+        )
+
+
+def test_a_run_swamped_by_velocity_declines_warns(tmp_path: Path) -> None:
+    """At the bug bash's sizing (500 cards at 25/s for 10 minutes), 83% of swipes
+    stopped at the velocity limit and the money paths were barely exercised.
+    The run still passes, since testing the limits can be the point, but says so."""
+    s = _summary_with_decisions(tmp_path, {"approved": 17, "velocity_exceeded": 83})
+    assert s["velocity_exceeded_share"] == 0.83
+    assert any(
+        "83% of swipes were declined velocity_exceeded" in w for w in s["warnings"]
+    )
+    assert Report(path=tmp_path, summary=s).ok
+
+
+def test_a_run_with_few_velocity_declines_does_not_warn(tmp_path: Path) -> None:
+    s = _summary_with_decisions(
+        tmp_path,
+        {"approved": 60, "insufficient_funds": 10, "velocity_exceeded": 30},
+    )
+    assert s["velocity_exceeded_share"] == 0.3
+    assert not any("velocity_exceeded" in w for w in s["warnings"])
+
+
+def test_exactly_half_velocity_declines_does_not_warn(tmp_path: Path) -> None:
+    s = _summary_with_decisions(tmp_path, {"approved": 50, "velocity_exceeded": 50})
+    assert s["warnings"] == []
+
+
+def test_a_run_with_no_decisions_has_no_velocity_share(tmp_path: Path) -> None:
+    s = _summary_with_decisions(tmp_path, {})
+    assert s["velocity_exceeded_share"] is None
+    assert s["warnings"] == []
+
+
+def test_summarizing_leaves_the_trackers_warnings_alone(tmp_path: Path) -> None:
+    t = _tracker(10_000)
+    t.warnings.append("earlier warning")
+    t.decisions.update({"velocity_exceeded": 9, "approved": 1})
+    with Recorder(tmp_path / "log.jsonl") as r:
+        s = summarize(
+            r.attempts,
+            t,
+            target_rate=50,
+            swipes_sent=10,
+            swipe_seconds=1.0,
+            max_lag_ms=0,
+            cards_checked=0,
+            abandoned=0,
+            interrupted=False,
+        )
+    assert s["warnings"][0] == "earlier warning" and len(s["warnings"]) == 2
+    assert t.warnings == ["earlier warning"]

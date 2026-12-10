@@ -9,11 +9,13 @@ from fastapi import Depends
 from fastapi.routing import APIRoute
 from sqlmodel import Session
 
-from authz.db import get_session
+from authz.db import get_metrics_session, get_session
 
 # Routes declare `session: SessionDep` to get one database session per request.
 # Tests swap the session in through app.dependency_overrides[get_session].
 SessionDep = Annotated[Session, Depends(get_session)]
+# GET /metrics only: a session on its own small pool (db.get_metrics_engine).
+MetricsSessionDep = Annotated[Session, Depends(get_metrics_session)]
 
 
 class SessionClosingRoute(APIRoute):

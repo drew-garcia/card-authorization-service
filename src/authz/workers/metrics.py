@@ -30,8 +30,9 @@ class BacklogCollector(Collector):
     shows on the dashboard instead of a stale number.
     """
 
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, *, hold_expiry_seconds: int) -> None:
         self._engine = engine
+        self._hold_expiry_seconds = hold_expiry_seconds
 
     def describe(self) -> Iterable[GaugeMetricFamily]:
         # Without describe(), registering the collector would call collect()
@@ -39,14 +40,21 @@ class BacklogCollector(Collector):
         return families()
 
     def collect(self) -> Iterable[GaugeMetricFamily]:
-        return backlog_families(lambda: Session(self._engine))
+        return backlog_families(
+            lambda: Session(self._engine),
+            hold_expiry_seconds=self._hold_expiry_seconds,
+        )
 
 
 def serve_metrics(
-    port: int, engine: Engine, registry: CollectorRegistry = REGISTRY
+    port: int,
+    engine: Engine,
+    *,
+    hold_expiry_seconds: int,
+    registry: CollectorRegistry = REGISTRY,
 ) -> None:
     """Add the backlog collector and serve /metrics on `port` (all interfaces)."""
-    registry.register(BacklogCollector(engine))
+    registry.register(BacklogCollector(engine, hold_expiry_seconds=hold_expiry_seconds))
     start_http_server(port, registry=registry)
     logger.info("serving metrics on port %d", port)
 

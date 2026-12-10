@@ -103,3 +103,12 @@ Added Prometheus metrics: decisions by result, decision latency, load-shed 503s,
 ## 2026-12-09: SLOs and alerts
 
 Two SLOs: 99% of swipes decided in under 100 ms (shed 503s count as misses, owner's call), and 99.9% of webhooks delivered within 60 s. Recording rules compute each as error ratios over 5m to 6h, and multi-window burn-rate alerts (14.4× page, 6× ticket) watch them. Further alerts cover a stall (oldest event over 60 s), all delivery workers down, any dead delivery and the API's metrics missing. Alertmanager routes by severity and inhibits the stall while the workers are down (`design-notes/slos.md`, with a runbook per alert). The key fix: the backlog gauges were served only by the delivery worker, so stopping it made the stall alert go quiet. The API now serves them too. Checked by promtool unit tests (new CI job `alert-rules`), a unit test that the thresholds are real bucket edges, and `scripts/check_alerts.sh` on the live stack: stopping delivery fired DeliveryWorkersDown at 77 s and the stall alert at 128 s, and both resolved 16 s after the restart. Not sure about: the shed counter has no route label, so it counts every sheddable 503, not only swipes. Prometheus keeps 1 day, so there is no 30-day budget view or 3-day tier. Alertmanager has no real receiver yet. An API scrape can time out if the database pool is exhausted.
+
+## 2026-12-10: Simulation sizing, scrape pool, hold expiry alert (PR #37)
+
+Fixed bugs 7-9 in `design-notes/bugs.md`.
+- **Bug 7, the simulation.** Since velocity limits, the 10-minute run was 83% `velocity_exceeded`, so it barely tested money. Compose now passes `VELOCITY_*` through. The recipe raises the limits on the `run` command, because `run` recreates the api; my first try missed that. The simulator warns when velocity declines dominate a run. Afterwards: 11,582 approvals vs 2,493.
+- **Bug 8, the scrape.** `/metrics` reads the backlog through its own pool.
+- **Bug 9, hold expiry.** Overdue holds now have a gauge and a `HoldExpiryStalled` alert.
+
+Checks: 957 tests, ruff, pyright, promtool, `check_alerts.sh`, the 10-minute run and the checker all pass. Not sure about: the decision-latency target fails at 25/s with real traffic on this box (CPU-bound; a cap of 8 is still best), and the tracing-ratio effect needs repeated runs.

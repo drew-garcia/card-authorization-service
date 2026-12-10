@@ -300,7 +300,11 @@ def main() -> None:
     engine = get_engine()
     if settings.metrics_port is not None:
         # A daemon thread: it never holds up shutdown.
-        serve_metrics(settings.metrics_port, engine)
+        serve_metrics(
+            settings.metrics_port,
+            engine,
+            hold_expiry_seconds=settings.hold_expiry_seconds,
+        )
     totals = [0] * settings.delivery_concurrency
     # One client for the whole process, shared by the threads (httpx.Client
     # is thread-safe), so connections are kept alive and reused.

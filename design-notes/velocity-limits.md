@@ -107,6 +107,28 @@ The other concurrency tests run with limits they can't reach (`server_env_unreac
 - The invariant checker passed every run on both.
 - A native run (`scripts/simulate_and_check.sh --reset --seconds 10`) passed: 390 approved, 143 `velocity_exceeded`, 4 `insufficient_funds`, all 7 rules hold, no fail-open warnings.
 
+## Sizing a simulation
+
+The limits cap how many approvals a run can get:
+
+    approvals ≤ cards × velocity_max_authorizations × (run length / velocity_window_seconds)
+
+The simulator picks a card uniformly for each swipe (plus bursts on hot cards), so a card gets about `rate × seconds / cards` swipes. At the bug bash's sizing (`SIM_RATE=25`, `SIM_CARDS=500`, 10 minutes), that's 30 swipes per card against a limit of 5. The first run after velocity limits landed got 2,493 approvals (the cap is 500 × 5 = 2,500) and 12,435 `velocity_exceeded`: 83% of swipes. Captures, reversals, partial captures and the ledger saw a sixth of the traffic the bug bash relied on, and `insufficient_funds` came up 23 times. All 7 rules held, but the run proved much less than it seemed to.
+
+Two ways to get a run that exercises money:
+
+- **Raise the limits for the run (the 10-minute recipe).** Compose passes the `VELOCITY_*` variables through from the shell or `.env`, defaulting to `settings.py`'s values. Put them on the `run` command itself:
+
+  ```bash
+  VELOCITY_MAX_AUTHORIZATIONS=1000 VELOCITY_DAILY_LIMIT_CENTS=100000000 \
+    SIM_SECONDS=600 SIM_RATE=25 SIM_CARDS=500 docker compose run --rm --build simulate
+  ```
+
+  `simulate` depends on the api, so `docker compose run` recreates the api with whatever limits that command sees before the simulator starts. That cuts both ways: raising them in a separate `docker compose up` and then running `simulate` without them silently puts the defaults back (found the hard way: the first try of this recipe was still 83% `velocity_exceeded`). The next plain `docker compose run --rm simulate` restores the defaults. The limiter still runs (Lua script, slot release, breaker); it just never says no. The short default runs (CI, `docker compose run --rm simulate`) keep the real limits, so `velocity_exceeded` stays covered. If the summary still shows the velocity warning, the limits didn't reach the api: `docker compose exec api env | grep VELOCITY`.
+- **Add cards.** Keep the limits and use about `120 × rate` cards (5 approvals per card per 10 minutes): 3,000 at 25/s. The daily $500 cap holds too, since the average swipe is about $50.
+
+The simulator's summary now warns when more than half the decisions are `velocity_exceeded` (`VELOCITY_WARNING_SHARE` in `simulator/checks.py`). It's a warning, not a failure, because a run that tests the limits on purpose is valid.
+
 ## Follow-ups (not in this PR)
 
 - **Attempt-rate limit** against card testing (decision 1).

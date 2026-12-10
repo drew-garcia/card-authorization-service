@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 from sqlmodel import Session
 
-from authz.db import get_session
+from authz.db import get_metrics_session, get_session
 from authz.main import app
 from authz.services.velocity import VelocityLimiter, get_velocity_limiter
 
@@ -40,6 +40,9 @@ def client(engine: Engine, client_limiter: VelocityLimiter) -> Iterator[TestClie
             yield s
 
     app.dependency_overrides[get_session] = test_session
+    # GET /metrics reads the backlog through its own pool in production; in
+    # tests it reads authz_test like everything else.
+    app.dependency_overrides[get_metrics_session] = test_session
     app.dependency_overrides[get_velocity_limiter] = lambda: client_limiter
     yield TestClient(app)
     app.dependency_overrides.clear()

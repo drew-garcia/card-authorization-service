@@ -24,7 +24,7 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Lint and format: `uv run ruff check .` and `uv run ruff format .`
 - Type check: `uv run pyright`
 - Databases only (for native dev and pytest): `docker compose up -d postgres redis`, then `uv run alembic upgrade head`
-- Whole stack in Docker: `docker compose up -d --wait`; simulate and check it end to end: `docker compose run --rm --build simulate` (empties the stack's own `authz_stack` database; `SIM_SECONDS`, `SIM_RATE`, `SIM_CARDS` set the run)
+- Whole stack in Docker: `docker compose up -d --wait`; simulate and check it end to end: `docker compose run --rm --build simulate` (empties the stack's own `authz_stack` database; `SIM_SECONDS`, `SIM_RATE`, `SIM_CARDS` set the run); for a 10-minute run, put `VELOCITY_MAX_AUTHORIZATIONS=1000 VELOCITY_DAILY_LIMIT_CENTS=100000000` on that same `run` command (it recreates the api with them), or most swipes stop at `velocity_exceeded` (`design-notes/velocity-limits.md`, "Sizing a simulation")
 - Stand-in run (Toxiproxy adds 1.5 s to swipes, the network approves up to $50 and sends advices): `docker compose run --rm --build simulate-stand-in` (`SIM_LATENCY_MS`, `SIM_TOXIC_STREAM=upstream|downstream`; `design-notes/stand-in-advices.md`)
 - New migration: `uv run alembic revision --autogenerate -m "<what changed>"`
 - Logs: JSON lines with a `request_id` (`src/authz/logging.py`); follow one swipe with `docker compose logs --no-log-prefix api delivery | jq -c 'select(.request_id=="<id>")'`

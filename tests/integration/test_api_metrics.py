@@ -9,6 +9,7 @@ after.
 
 import socket
 import threading
+import time
 import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -22,16 +23,22 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session, create_engine
 
 from authz.api.load_shedding import LoadShedMiddleware
-from authz.db import get_session
+from authz.db import get_metrics_session, get_session
 from authz.main import app
 from authz.schemas import WebhookEndpointCreated
 from authz.services.backlog import Backlog, read_backlog
 from authz.services.delivery import DeliveryError, Endpoint, OutboxMessage, fan_out
-from authz.settings import Settings
+from authz.services.holds import expire_holds
+from authz.settings import Settings, get_settings
 from authz.workers.delivery import run
 from authz.workers.metrics import BacklogCollector, serve_metrics
 
 MakeCard = Callable[[int], str]
+MakeHold = Callable[[str, int, int], str]
+
+# The expiry window the backlog tests read with: one hour, so a hold made
+# 2 hours old is overdue and one made 10 minutes old isn't.
+HOLD_EXPIRY_SECONDS = 3600
 SeedEvents = Callable[[int, int], list[UUID]]
 MakeEndpoint = Callable[..., WebhookEndpointCreated]
 
@@ -199,7 +206,7 @@ def test_metrics_endpoint_still_answers_when_the_database_is_down(
         with Session(unreachable) as s:
             yield s
 
-    app.dependency_overrides[get_session] = broken_session
+    app.dependency_overrides[get_metrics_session] = broken_session
     response = client.get("/metrics")
 
     assert response.status_code == 200
@@ -207,6 +214,72 @@ def test_metrics_endpoint_still_answers_when_the_database_is_down(
     names = {f.name for f in text_string_to_metric_families(response.text)}
     assert "authz_decisions" in names
     assert "could not read the webhook backlog" in caplog.text
+
+
+def _one_connection_engine(test_database_url: str, *, timeout: float) -> Engine:
+    """An engine whose whole pool is one connection, giving up after `timeout`."""
+    return create_engine(
+        test_database_url, pool_size=1, max_overflow=0, pool_timeout=timeout
+    )
+
+
+def test_a_scrape_does_not_wait_for_the_request_pool(
+    client: TestClient, test_database_url: str, seed_events: SeedEvents
+) -> None:
+    """During an overload every request connection is taken. The scrape reads
+    the backlog through its own pool, so it answers at once, backlog included,
+    instead of queueing behind swipes past Prometheus's 4 s timeout (which
+    made the whole API target look down and blinded the SLO alerts)."""
+    seed_events(1, 1)
+    request_pool = _one_connection_engine(test_database_url, timeout=10)
+
+    def exhausted_request_session() -> Iterator[Session]:
+        with Session(request_pool) as s:
+            yield s
+
+    app.dependency_overrides[get_session] = exhausted_request_session
+    held = request_pool.connect()  # the request pool's only connection
+    try:
+        started = time.monotonic()
+        response = client.get("/metrics")
+        elapsed = time.monotonic() - started
+    finally:
+        held.close()
+        request_pool.dispose()
+
+    assert response.status_code == 200
+    assert _backlog_samples(response.text)["authz_outbox_unpublished"] == [({}, 1.0)]
+    assert elapsed < 2
+
+
+def test_a_stuck_scrape_pool_drops_only_the_backlog_and_answers_in_time(
+    client: TestClient, test_database_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """If the scrape pool's own connection is stuck, the read gives up after its
+    pool_timeout: that scrape leaves the backlog out, still answers 200 with
+    every other metric, and does so well inside the 4 s scrape timeout."""
+    scrape_pool = _one_connection_engine(test_database_url, timeout=1)
+
+    def stuck_scrape_session() -> Iterator[Session]:
+        with Session(scrape_pool) as s:
+            yield s
+
+    app.dependency_overrides[get_metrics_session] = stuck_scrape_session
+    held = scrape_pool.connect()
+    try:
+        started = time.monotonic()
+        response = client.get("/metrics")
+        elapsed = time.monotonic() - started
+    finally:
+        held.close()
+        scrape_pool.dispose()
+
+    assert response.status_code == 200
+    assert all(not v for v in _backlog_samples(response.text).values())
+    names = {f.name for f in text_string_to_metric_families(response.text)}
+    assert "authz_decisions" in names
+    assert "could not read the webhook backlog" in caplog.text
+    assert elapsed < 3
 
 
 def _load_shedder() -> LoadShedMiddleware:
@@ -303,7 +376,7 @@ def _age_events(engine: Engine, seconds: int) -> None:
 
 def _read(engine: Engine) -> Backlog:
     with Session(engine) as session:
-        return read_backlog(session)
+        return read_backlog(session, hold_expiry_seconds=HOLD_EXPIRY_SECONDS)
 
 
 def test_backlog_is_empty_with_nothing_waiting(engine: Engine) -> None:
@@ -313,7 +386,9 @@ def test_backlog_is_empty_with_nothing_waiting(engine: Engine) -> None:
         backlog.dead_deliveries,
         backlog.unpublished_events,
         backlog.oldest_waiting_seconds,
-    ) == (0, 0, 0, 0.0)
+        backlog.overdue_holds,
+        backlog.oldest_overdue_hold_seconds,
+    ) == (0, 0, 0, 0.0, 0, 0.0)
 
 
 def test_backlog_counts_unpublished_then_pending_then_dead(
@@ -366,7 +441,11 @@ def test_backlog_leaves_the_connection_with_its_normal_timeout(engine: Engine) -
     """SET LOCAL ends with the transaction: the pooled connection isn't left
     with the scrape's 2 s statement_timeout."""
     with Session(engine) as session:
-        read_backlog(session, statement_timeout_ms=1234)
+        read_backlog(
+            session,
+            hold_expiry_seconds=HOLD_EXPIRY_SECONDS,
+            statement_timeout_ms=1234,
+        )
         timeout = session.execute(text("SHOW statement_timeout")).scalar_one()
     assert timeout != "1234ms"
 
@@ -385,9 +464,93 @@ def test_backlog_dead_count_uses_the_partial_index(engine: Engine) -> None:
     assert "ix_webhook_deliveries_dead" in plan
 
 
+# --- the hold expiry backlog ------------------------------------------------
+
+
+def test_backlog_counts_pending_holds_past_the_expiry_window(
+    engine: Engine, make_card: MakeCard, make_hold: MakeHold
+) -> None:
+    """Only pending holds older than the window count: the expiry worker should
+    have released them. A young hold isn't overdue yet."""
+    card_id = make_card(100_000)
+    make_hold(card_id, 1_000, 600)  # 10 min old: within the window
+    make_hold(card_id, 1_000, 2 * 3600)  # 2 h old: 1 h overdue
+    make_hold(card_id, 1_000, 3 * 3600)  # 3 h old: 2 h overdue
+
+    backlog = _read(engine)
+
+    assert backlog.overdue_holds == 2
+    assert 2 * 3600 - 5 <= backlog.oldest_overdue_hold_seconds < 2 * 3600 + 60
+
+
+def test_backlog_has_no_overdue_holds_when_none_are_pending(
+    engine: Engine, make_card: MakeCard, make_hold: MakeHold
+) -> None:
+    card_id = make_card(100_000)
+    make_hold(card_id, 1_000, 600)
+    backlog = _read(engine)
+    assert (backlog.overdue_holds, backlog.oldest_overdue_hold_seconds) == (0, 0.0)
+
+
+def test_expiring_the_overdue_holds_clears_the_gauge(
+    engine: Engine, make_card: MakeCard, make_hold: MakeHold
+) -> None:
+    """Settled holds aren't overdue, however old: once the worker catches up
+    (or a capture lands), the alert's input drops back to 0."""
+    card_id = make_card(100_000)
+    make_hold(card_id, 1_000, 2 * 3600)
+    assert _read(engine).overdue_holds == 1
+
+    with Session(engine) as session:
+        assert (
+            expire_holds(session, older_than_seconds=HOLD_EXPIRY_SECONDS, limit=100)
+            == 1
+        )
+
+    backlog = _read(engine)
+    assert (backlog.overdue_holds, backlog.oldest_overdue_hold_seconds) == (0, 0.0)
+
+
+def test_backlog_overdue_count_uses_the_partial_index(engine: Engine) -> None:
+    """A scrape every 5 s must cost the same however many settled holds pile up."""
+    with engine.connect() as conn:
+        conn.execute(text("SET enable_seqscan = off"))
+        plan = "\n".join(
+            conn.execute(
+                text(
+                    "EXPLAIN SELECT count(*) FROM holds WHERE status = 'pending'"
+                    " AND created_at < now() - make_interval(secs => 3600)"
+                )
+            ).scalars()
+        )
+    assert "ix_holds_pending_created_at" in plan
+
+
+def test_metrics_endpoint_serves_overdue_holds_without_the_expiry_worker(
+    client: TestClient, make_card: MakeCard, make_hold: MakeHold
+) -> None:
+    """The expiry worker serves no metrics, so the API reports what it has left
+    undone; with the default 7-day window, an 8-day-old pending hold counts."""
+    window = get_settings().hold_expiry_seconds
+    make_hold(make_card(100_000), 1_000, window + 24 * 3600)
+
+    families = {
+        f.name: f for f in text_string_to_metric_families(client.get("/metrics").text)
+    }
+
+    assert families["authz_holds_overdue"].samples[0].value == 1
+    overdue_age = families["authz_hold_oldest_overdue_seconds"].samples[0].value
+    assert 24 * 3600 - 5 <= overdue_age < 24 * 3600 + 60
+
+
 def test_collector_reports_the_backlog(engine: Engine, seed_events: SeedEvents) -> None:
     seed_events(2, 2)
-    families = {f.name: f for f in BacklogCollector(engine).collect()}
+    families = {
+        f.name: f
+        for f in BacklogCollector(
+            engine, hold_expiry_seconds=HOLD_EXPIRY_SECONDS
+        ).collect()
+    }
     assert families["authz_outbox_unpublished"].samples[0].value == 2
     statuses = {
         s.labels["status"]: s.value
@@ -406,7 +569,14 @@ def test_collector_yields_nothing_when_the_database_is_down(
         "postgresql+psycopg://nobody@127.0.0.1:1/none",
         connect_args={"connect_timeout": 1},
     )
-    assert list(BacklogCollector(unreachable).collect()) == []
+    assert (
+        list(
+            BacklogCollector(
+                unreachable, hold_expiry_seconds=HOLD_EXPIRY_SECONDS
+            ).collect()
+        )
+        == []
+    )
     assert "could not read the webhook backlog" in caplog.text
 
 
@@ -420,7 +590,9 @@ def test_serve_metrics_serves_counters_and_the_backlog(
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    serve_metrics(port, engine, registry=registry)
+    serve_metrics(
+        port, engine, hold_expiry_seconds=HOLD_EXPIRY_SECONDS, registry=registry
+    )
 
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as r:
         body = r.read().decode()
