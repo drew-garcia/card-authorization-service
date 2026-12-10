@@ -150,6 +150,92 @@ The server, not the simulator, is now what limits a 50/s run on this host.
 
 **Every run storms early.** Every run since bug 1 was fixed started its storm in the first 1-3 minutes; at 25 and 35/s it then ran clean. Early traffic is the heaviest: cards are full, so about 95% of swipes approve (60% by the end of a run), and the captures for those approvals follow 2-10 s later. In r035, minute 2 carried about 68 requests/s, against about 59/s for the rest of the run. Caches are cold too, because every run starts with a truncate and freshly recreated containers. Near its knee, that is enough to set off a retry storm. Since bug 4, the storms end on their own.
 
+## Bug 7: since velocity limits, a 10-minute run barely touches money
+
+Found re-running the bug bash's recipe on main after #36 (2026-12-09).
+
+**Symptom.** `SIM_SECONDS=600 SIM_RATE=25 SIM_CARDS=500` passed every check, but its decisions were 2,493 approved, 12,435 `velocity_exceeded` (83%) and 23 `insufficient_funds`.
+
+**Cause.** Velocity limits (#27, 5 approvals per card per 10 minutes) landed after this note's sizing rule. 500 cards × 5 = 2,500 approvals is the most a run can get, so captures, reversals, partial captures and the ledger saw about a sixth of the traffic the runs above relied on. A pass proved much less than it seemed to. The same goes for every load measurement taken since #27, including the load-shedding cap (`design-notes/load-shedding.md`), which was tuned on traffic that was 83% cheap velocity declines.
+
+**Fix.**
+- Compose passes the `VELOCITY_*` settings through (defaults unchanged).
+- The 10-minute recipe raises them on the `run` command. `docker compose run` recreates the api with the values it sees, so raising them on an earlier `up` is silently undone; the first try of the recipe fell into that trap.
+- The simulator warns when more than half the decisions are `velocity_exceeded`.
+- Sizing math: `design-notes/velocity-limits.md`, "Sizing a simulation".
+
+**Test.** `tests/unit/test_simulator_checks.py`: the warning at 83%, none at 30% or exactly 50%, no share with no decisions, and the tracker's own warnings unchanged.
+
+**Verified.** These are the same 10-minute runs at 25/s on 500 cards, before and after.
+
+| | default limits | raised limits |
+|---|---|---|
+| approved | 2,493 | 11,582 |
+| `insufficient_funds` | 23 | 3,121 |
+| `velocity_exceeded` | 12,435 | 0 |
+| captures answered 200 | 1,680 | 7,616 |
+| reversals answered 200 | 508 | 2,410 |
+| events delivered once | 17,461 | 26,378 |
+| holds expired after the run | 312 | 1,579 |
+| checker, both passes | all 7 rules hold | all 7 rules hold |
+
+## Bug 8: a scrape during pool exhaustion blinds the SLO alerts
+
+**Symptom.** Known since #36 (`design-notes/slos.md`, edge cases), not fixed then: the API's `/metrics` read the webhook backlog through the request pool.
+
+**Cause.** Under an overload every pooled connection is busy, so the scrape waited for one. Past Prometheus's 4 s timeout the whole scrape failed, decision metrics included, which is when the decision SLO matters most.
+
+**Fix.** The scrape reads through its own pool (`db.get_metrics_engine`: 1 connection, 1 spare, 1 s `pool_timeout`), up to 8 more Postgres connections for 4 workers.
+
+**Test.**
+- `tests/integration/test_api_metrics.py`: with the request pool's only connection held, the scrape answers in under 2 s with the backlog. This fails on the old wiring: it waited out the pool and dropped the backlog. With the scrape pool stuck, the scrape answers 200 in under 3 s without the backlog.
+- `tests/unit/test_db_pool.py`: the pool's size, its timeout, and that it is separate.
+
+## Bug 9: nothing notices a stopped hold expiry worker
+
+**Symptom.** The hold expiry worker serves no metrics, and no alert reads anything about it. If it stops or keeps failing, pending holds stay pending past `HOLD_EXPIRY_SECONDS`, and their cents stay subtracted from customers' cards, with no signal at all.
+
+**Fix.**
+- The backlog read also counts pending holds past the window, through the partial index `ix_holds_pending_created_at`. The API and the delivery workers serve the result as `authz_holds_overdue` and `authz_hold_oldest_overdue_seconds`.
+- `HoldExpiryStalled` (ticket) fires after 10 minutes of overdue holds. It has a runbook in `design-notes/slos.md` and a stat panel on the dashboard.
+
+**Test.**
+- promtool:
+  - it fires after 10 minutes;
+  - a healthy worker's once-a-minute blips never fire it;
+  - it resolves once the worker catches up.
+- `tests/integration/test_api_metrics.py`:
+  - only pending holds past the window count;
+  - expiring them clears the gauge;
+  - the count uses the partial index;
+  - the API serves the gauges with no expiry worker running.
+
+## Finding (not fixed): the decision latency SLO doesn't hold at 25/s on this box
+
+With traffic that really moves money (bug 7), the decision SLO's bad share was 15-36% in every minute of the 10-minute run, against a 1% budget. 2,095 requests were shed, and 287 of 500 cards could be balance-checked. Correctness held throughout. The causes, from traces and samples:
+
+- **CPU, not locks.**
+  - Slow swipes (over 100 ms) are about 10× slower in every part at once: a `SELECT` 16 ms against 1.3 ms, the Redis `EVALSHA` 9 ms against 0.9 ms, and 46 ms before the handler's first span against 5 ms.
+  - `pg_stat_activity` showed no lock waits.
+  - The run queue spiked to 6-7 on 4 vCPUs, while the API used about 15 ms of CPU per request and the delivery workers about 10 ms per webhook.
+  - A shed 503 took 60 ms to reach the client, against 0.2 ms of server work.
+- **The cap of 8 is still right.** These are 3-minute runs at 25/s with raised limits:
+
+  | cap | bad decisions | shed | swipe timeouts | swipe p50 / p99 |
+  |---|---|---|---|---|
+  | 8 (twice) | 34%, 43% | 958, 1,898 | 22, 73 | 93 / 781, 116 / 874 ms |
+  | 12 | 59% | 2,353 | 294 | 193 / 958 ms |
+  | 16 | 47% | 1,523 | 424 | 128 / 954 ms |
+
+  A higher cap lets more requests share a CPU-starved worker, so more of them reach the network's timeout.
+- **Tracing costs something, but the runs are noisy.** At the default cap these were single 3-minute runs: 100% sampling gave 43% bad and 1,898 shed; 10% gave 26% and 693; tracing off gave 34% and 1,120. `design-notes/tracing.md` already says to lower `TRACING_SAMPLE_RATIO` first if tracing hurts. That needs repeated runs before a default changes.
+
+What would move it, each a decision for the owner:
+- Profile an API worker's CPU per request (py-spy): logging, Pydantic, the ORM, OpenTelemetry.
+- Run the simulator and the observability stack off the box.
+- Lower the default sampling ratio.
+- Accept that this box's SLO-compliant rate is below 25/s with real traffic, and find that rate.
+
 ## Checked and fine
 
 - **No money was ever wrong.** Every checker pass that ran found all 7 rules holding, including r025's, where 1,128 requests failed. No deadlocks were counted (`pg_stat_database.deadlocks` stayed at 0).

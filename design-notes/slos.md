@@ -15,6 +15,7 @@
 - `docker/alertmanager/alertmanager.yml`, plus the `alertmanager` service in `docker-compose.yml`
 - `src/authz/backlog_metrics.py`, `src/authz/api/metrics.py`: the API serves the webhook backlog and the overdue holds too (see "The key problem" below)
 - `scripts/check_alerts.sh`: end to end. Stop the delivery workers, the alerts fire; start them, they resolve.
+- After editing a rule file: `docker compose restart prometheus`. The rules are bind-mounted and read at startup, and the lifecycle reload endpoint is off, so `docker compose up` alone (nothing in the service's config changed) keeps the old rules.
 - Dashboard: three stat panels at the bottom (both SLIs over the last hour, and the number of alerts firing)
 
 ```bash
