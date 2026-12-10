@@ -331,6 +331,62 @@ def test_an_unreachable_toxiproxy_is_an_error() -> None:
         asyncio.run(go())
 
 
+def test_a_failed_removal_warns_instead_of_losing_the_run(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Toxiproxy gone by teardown: the run's report must still be written."""
+    calls: list[tuple[str, str, Any]] = []
+    deletes = 0
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal deletes
+        calls.append((request.method, request.url.path, None))
+        if request.method == "POST":
+            return httpx.Response(200, json={})
+        deletes += 1
+        if deletes == 1:  # clearing a stale toxic before adding
+            return httpx.Response(404)
+        raise httpx.ConnectError("refused", request=request)
+
+    finished: list[bool] = []
+
+    async def go() -> None:
+        async with latency(
+            "http://t", "api", 1, "downstream", transport=httpx.MockTransport(answer)
+        ):
+            pass
+        finished.append(True)
+
+    asyncio.run(go())
+    assert finished == [True]
+    err = capsys.readouterr().err
+    assert "can't reach Toxiproxy" in err and "may still be on proxy 'api'" in err
+
+
+def test_a_failed_removal_doesnt_hide_the_blocks_own_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    deletes = 0
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal deletes
+        if request.method == "POST":
+            return httpx.Response(200, json={})
+        deletes += 1
+        # 404: no stale toxic before adding; then 500 when removing it.
+        return httpx.Response(404 if deletes == 1 else 500, text="boom")
+
+    async def go() -> None:
+        async with latency(
+            "http://t", "api", 1, "downstream", transport=httpx.MockTransport(answer)
+        ):
+            raise RuntimeError("the run broke")
+
+    with pytest.raises(RuntimeError, match="the run broke"):
+        asyncio.run(go())
+    assert "removing the latency toxic failed: 500" in capsys.readouterr().err
+
+
 def test_with_stand_in_shed_advices_are_an_overload() -> None:
     """A 503 to an advice settles nothing, so it doesn't count as answered."""
     attempts = [_attempt("swipe", 503)] * 10 + [_attempt("advice", 503)] * 10
