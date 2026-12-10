@@ -343,3 +343,102 @@ tests:
       - eval_time: 14m
         alertname: HoldExpiryStalled
         exp_alerts: []
+
+  # --- Velocity checks (Redis) ---------------------------------------------------
+  - name: Redis down for good fires VelocityChecksSkipped after 5 minutes
+    interval: 1m
+    input_series:
+      # 60 checks a minute; Redis goes away at minute 2 and every check after
+      # is skipped (the counters are per worker, summed by the rule).
+      - series: 'authz_velocity_checks_total{job="api", result="admitted", reason=""}'
+        values: '0+60x2 120x14'
+      - series: 'authz_velocity_checks_total{job="api", result="skipped", reason="circuit_open"}'
+        values: '0x2 0+60x14'
+    alert_rule_test:
+      - eval_time: 6m # skipping for 4 minutes: still pending
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: VelocityChecksSkipped
+        exp_alerts:
+          - exp_labels: { severity: page, component: velocity }
+            exp_annotations:
+              summary: Velocity limits are off; approvals are going through unchecked
+              description: >-
+                100% of velocity checks were skipped
+                over the last 5 minutes (Redis unavailable). Those approvals are
+                flagged velocity_unchecked for review.
+              runbook: design-notes/slos.md#velocitychecksskipped
+
+  - name: a Redis restart and a few timeouts never fire VelocityChecksSkipped
+    interval: 1m
+    input_series:
+      # 600 checks a minute. A restart skips 300 of them in minute 3, and 1%
+      # time out in a latency spike from minute 6 on.
+      - series: 'authz_velocity_checks_total{job="api", result="admitted", reason=""}'
+        values: '0+600x2 1500 2100+594x12'
+      - series: 'authz_velocity_checks_total{job="api", result="skipped", reason="error"}'
+        values: '0x2 300x13'
+      - series: 'authz_velocity_checks_total{job="api", result="skipped", reason="timeout"}'
+        values: '0x5 0+6x9'
+    alert_rule_test:
+      # Every minute, so an alert that fired and resolved in between is caught.
+      - eval_time: 3m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []
+
+  - name: VelocityChecksSkipped resolves once Redis is back
+    interval: 1m
+    input_series:
+      - series: 'authz_velocity_checks_total{job="api", result="admitted", reason=""}'
+        values: '0x10 0+60x10'
+      - series: 'authz_velocity_checks_total{job="api", result="skipped", reason="circuit_open"}'
+        values: '0+60x10 600x10'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: VelocityChecksSkipped
+        exp_alerts:
+          - exp_labels: { severity: page, component: velocity }
+            exp_annotations:
+              summary: Velocity limits are off; approvals are going through unchecked
+              description: >-
+                100% of velocity checks were skipped
+                over the last 5 minutes (Redis unavailable). Those approvals are
+                flagged velocity_unchecked for review.
+              runbook: design-notes/slos.md#velocitychecksskipped
+      - eval_time: 18m
+        alertname: VelocityChecksSkipped
+        exp_alerts: []

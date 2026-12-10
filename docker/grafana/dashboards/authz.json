@@ -869,6 +869,71 @@
         "justifyMode": "center",
         "orientation": "auto"
       }
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "Velocity checks skipped, last 5 min",
+      "description": "Share of velocity checks that didn't reach Redis (down, paused or slower than 50 ms): those swipes were decided on the balance alone and their approvals flagged velocity_unchecked. Above 5% for 5 minutes fires VelocityChecksSkipped (design-notes/slos.md, design-notes/redis-failure-policy.md).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 8,
+        "x": 8,
+        "y": 32
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(authz_velocity_checks_total{result=\"skipped\"}[5m])) / sum(rate(authz_velocity_checks_total[5m]))",
+          "refId": "A",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "noValue": "no traffic",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.05
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "orientation": "auto"
+      }
     }
   ]
 }

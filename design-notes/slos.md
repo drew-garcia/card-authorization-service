@@ -151,6 +151,13 @@ Pending holds are past the expiry window (`HOLD_EXPIRY_SECONDS`, 7 days by defau
 3. Running but behind: `authz_holds_overdue` falling means it is catching up (a batch at a time, `HOLD_EXPIRY_BATCH_SIZE`). Flat means it is stuck. `SELECT pid, state, wait_event, query FROM pg_stat_activity WHERE query ILIKE '%holds%'` shows whether its batch is waiting on locks.
 4. The alert resolves once the count is back to 0. `authz_hold_oldest_overdue_seconds` on the dashboard shows how late the worst hold is.
 
+### VelocityChecksSkipped
+More than 5% of velocity checks were skipped for 5 minutes: Redis is down, paused, out of memory or slower than the 50 ms timeout. Swipes are still decided on the balance alone, and every approval is flagged `velocity_unchecked` (design-notes/redis-failure-policy.md), so no money is wrong, but there is no limit on how often or how much a stolen card can spend.
+1. `docker compose ps redis` and `docker compose exec redis redis-cli ping`. `LOADING` means it is replaying its append-only file after a restart; that should take well under a second (bug 12 in design-notes/bugs.md).
+2. `sum by (reason) (rate(authz_velocity_checks_total{result="skipped"}[5m]))`: `error` is refused or broken connections, `timeout` is a slow or paused Redis, `circuit_open` is the breaker skipping calls after either. `authz_circuit_breaker_state{circuit="redis"}` shows each API worker's breaker.
+3. The review queue: `SELECT count(*) FROM authorizations WHERE review_reason = 'velocity_unchecked' AND created_at > now() - interval '1 hour'`.
+4. Once Redis is back the breakers close within about 5 s, and the hold expiry worker adds the flagged approvals to the windows (`velocity backfill`), so the outage's swipes count against each card's limits again.
+
 ## Not done
 - No real receiver: Alertmanager's `page` and `ticket` receivers are empty. Add a webhook, Slack or PagerDuty receiver, with its URL or key in a file (`url_file`), not in the config.
 - No dead man's switch for Prometheus and Alertmanager themselves.

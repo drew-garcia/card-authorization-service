@@ -114,6 +114,7 @@ def test_the_required_alerts_exist() -> None:
         "DeliveryWorkersDown",
         "WebhookDeliveriesDead",
         "HoldExpiryStalled",
+        "VelocityChecksSkipped",
     } <= names
 
 
