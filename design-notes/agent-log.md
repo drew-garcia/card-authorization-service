@@ -112,3 +112,7 @@ Fixed bugs 7-9 in `design-notes/bugs.md`.
 - **Bug 9, hold expiry.** Overdue holds now have a gauge and a `HoldExpiryStalled` alert.
 
 Checks: 957 tests, ruff, pyright, promtool, `check_alerts.sh`, the 10-minute run and the checker all pass. Not sure about: the decision-latency target fails at 25/s with real traffic on this box (CPU-bound; a cap of 8 is still best), and the tracing-ratio effect needs repeated runs.
+
+## 2026-12-10: Release v0.3 docs (PR #38)
+
+The README now covers usage (velocity) limits, the Redis policy (fail open and flag, a 50 ms timeout, the breaker, AOF with `noeviction`), fallback approvals and advices, load shedding, and metrics, SLOs and alerts. It has two dashboard screenshots (steady state, and Redis paused for 60 s with every breaker open) and a first "How I used a coding agent" section, written in your voice for you to edit. It also fixes stale facts: the dropped `available_cents >= 0` CHECK, checker rule 3's lower bound, and the services table and architecture diagram (now with Redis, advices and observability). Checked with both simulations behind the screenshots and `simulate-stand-in` (all 7 rules pass, every event delivered once), a link and anchor check, Mermaid rendered in Chromium, 957 tests, ruff and pyright. Not sure about: the Decision SLO tile is red in both screenshots (CPU-bound box, the PR #37 finding), and I kept it and explained it rather than retake on a quieter box. The agent section's "What I'd do differently" is my reading of the log, so check it's what you'd say.
