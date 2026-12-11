@@ -33,7 +33,8 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Traces: Jaeger UI at http://localhost:16686 with the stack up (find a swipe by tag `authz.request_id=<id>`); native runs trace when `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`
 - Metrics: Grafana dashboard at http://localhost:3000 and Prometheus at http://localhost:9090 with the stack up; raw: `curl localhost:8080/metrics`. Edit the dashboard JSON in the repository, not in the UI
 - Alerts: http://localhost:9090/alerts and Alertmanager at http://localhost:9093; rule unit tests: `scripts/test_alert_rules.sh` (Docker only); end to end (stop delivery, alerts fire, start, they resolve): `scripts/check_alerts.sh`
-- Load test: `scripts/load_test.sh` (step search over `--rates "10 15 20"`, `--hold`, `--name`; empties `authz_stack` each step, raises the velocity limits, samples CPU and DB connections), results in `loadtest-runs/<name>/results.md`; one step by hand: `RATE=20 docker compose run --rm loadtest`
+- Load test: `scripts/load_test.sh` (step search over `--rates "10 15 20"`, `--hold`, `--name`; empties `authz_stack` each step, raises the velocity limits, samples CPU and DB connections), results in `loadtest-runs/<name>/results.md`; one step by hand: `RATE=20 docker compose run --rm loadtest`; `--repeat N` runs each rate N times, `--profile` adds a py-spy flame graph (`step-*/flame.svg`), and every step saves its top statements from pg_stat_statements (`step-*/pg_stat_statements.csv`)
+- Compare two configurations: `scripts/ab_load_test.sh --name <x> --rate 25 --pairs 4 --a "VAR=1" --b "VAR=2"` (interleaved runs, because this box drifts; method and results in `design-notes/optimization-pass.md`)
 - Invariant checker: `uv run authz-check-invariants` (add `--log <run.jsonl>` after a simulator run); simulate and check end to end: `scripts/simulate_and_check.sh --reset` on a throwaway database (`--seconds`, `--rate`, `--cards`)
 
 ## Layout

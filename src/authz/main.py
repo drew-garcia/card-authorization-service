@@ -1,5 +1,6 @@
 """FastAPI application entry point."""
 
+import gc
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -33,15 +34,42 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     circuit breaker state), so a stopped worker doesn't linger on the
     dashboard as a breaker stuck in its last state. Its counters stay in
     the totals (design-notes/metrics.md).
+
+    Last, the objects built so far are frozen out of the garbage collector
+    (freeze_startup_objects).
     """
     settings = get_settings()
     configure_logging(settings.log_level)
     configure_tracing_from(settings, "authz-api")
+    if settings.gc_freeze_at_startup:
+        freeze_startup_objects()
     try:
         yield
     finally:
         shutdown_tracing()
         metrics.mark_process_dead(os.getpid())
+
+
+def freeze_startup_objects() -> None:
+    """Move every object alive now into the GC's permanent generation.
+
+    Python's cycle collector stops the whole process while it runs. A full
+    (generation 2) collection walks every tracked object, and most of a
+    worker's ~160,000 are startup objects that live as long as the process:
+    modules, classes, functions, SQLAlchemy and Pydantic metadata. Under
+    load each worker ran one about once a minute, and each paused the worker
+    for 90-120 ms: every swipe it was serving waited that long, which is a
+    p99 over 100 ms while the median stays near 20 ms.
+
+    gc.freeze() takes those objects out of every later collection, so a full
+    collection only walks what was allocated since. They were never going
+    to be freed anyway. gc.collect() first, so garbage left over from
+    startup is freed rather than frozen (frozen objects are never collected).
+    Objects created later (the engine and its pool, caches, requests) are
+    collected as usual. design-notes/optimization-pass.md, change 5.
+    """
+    gc.collect()
+    gc.freeze()
 
 
 app = FastAPI(title="Card authorization service", lifespan=lifespan)

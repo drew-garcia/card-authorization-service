@@ -30,7 +30,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, fields
 from itertools import pairwise
 from pathlib import Path
-from statistics import fmean
+from statistics import fmean, median
 from typing import Any
 
 # Services reported on their own; the rest are summed into "other".
@@ -78,6 +78,21 @@ class StepResult:
     db_connections: Usage | None
     db_active: Usage | None
     api_connections_peak: int | None
+
+    # A property, not a field: computed from two fields, so it can't
+    # disagree with them. dataclasses.fields() skips it; _flat adds it.
+    @property
+    def api_cpu_ms_per_swipe(self) -> float | None:
+        """API CPU time per steady-phase swipe, in milliseconds.
+
+        cpu_api.mean is percent of one core, so mean / 100 core-seconds are
+        spent each second, over achieved_rate swipes: mean * 10 / rate ms.
+        Much steadier than a p99 over ~1,000 requests, so it shows whether
+        a change made each swipe cheaper even when the tail is noisy.
+        """
+        if self.cpu_api is None or not self.achieved_rate:
+            return None
+        return round(self.cpu_api.mean * 10 / self.achieved_rate, 1)
 
 
 @dataclass(frozen=True)
@@ -296,8 +311,9 @@ def markdown_table(results: list[StepResult]) -> str:
     head = (
         "| step | rate (target / achieved) | p50 | p95 | p99 | p99 (200s) | errors | 503 / timeout"
         " / other | dropped | pass | API CPU % | Postgres CPU % | delivery CPU % |"
-        " k6 CPU % | host CPU % | DB conns total / active (peak) | API conns (peak) |\n"
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        " k6 CPU % | host CPU % | DB conns total / active (peak) | API conns (peak) |"
+        " API CPU ms / swipe |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
     )
     rows = [
         f"| {r.step} | {r.target_rate} / {r.achieved_rate:g} | {r.p50_ms:.1f} ms"
@@ -308,7 +324,8 @@ def markdown_table(results: list[StepResult]) -> str:
         f" | {_fmt_usage(r.cpu_postgres)} | {_fmt_usage(r.cpu_delivery)}"
         f" | {_fmt_usage(r.cpu_loadtest)} | {_fmt_usage(r.host_cpu)}"
         f" | {_peak(r.db_connections)} / {_peak(r.db_active)}"
-        f" | {'-' if r.api_connections_peak is None else r.api_connections_peak} |"
+        f" | {'-' if r.api_connections_peak is None else r.api_connections_peak}"
+        f" | {_fmt_number(r.api_cpu_ms_per_swipe)} |"
         for r in results
     ]
     note = (
@@ -318,6 +335,59 @@ def markdown_table(results: list[StepResult]) -> str:
         " core.\n"
     )
     return head + "\n".join(rows) + "\n" + note
+
+
+def _fmt_number(value: float | None) -> str:
+    return "-" if value is None else f"{value:.1f}"
+
+
+@dataclass(frozen=True)
+class RateSummary:
+    """Every run of one target rate (scripts/load_test.sh --repeat)."""
+
+    rate: int
+    runs: int
+    passed: int
+    p99_ms: list[float]
+    median_p99_ms: float
+    api_cpu_ms_per_swipe: float | None
+
+
+def by_rate(results: list[StepResult]) -> list[RateSummary]:
+    """Group the steps by target rate, in rate order."""
+    groups: dict[int, list[StepResult]] = defaultdict(list)
+    for r in results:
+        groups[r.target_rate].append(r)
+    summaries: list[RateSummary] = []
+    for rate in sorted(groups):
+        runs = groups[rate]
+        cpu = [r.api_cpu_ms_per_swipe for r in runs if r.api_cpu_ms_per_swipe]
+        summaries.append(
+            RateSummary(
+                rate=rate,
+                runs=len(runs),
+                passed=sum(r.passed for r in runs),
+                p99_ms=[r.p99_ms for r in runs],
+                median_p99_ms=round(median(r.p99_ms for r in runs), 1),
+                api_cpu_ms_per_swipe=round(fmean(cpu), 1) if cpu else None,
+            )
+        )
+    return summaries
+
+
+def rate_table(summaries: list[RateSummary]) -> str:
+    """One row per rate: how often it passed, and its p99 in each run."""
+    head = (
+        "| rate | passed | p99 per run | median p99 | API CPU ms / swipe (mean) |\n"
+        "|---|---|---|---|---|\n"
+    )
+    rows = [
+        f"| {s.rate} | {s.passed} of {s.runs}"
+        f" | {', '.join(f'{p:.1f}' for p in s.p99_ms)} ms | {s.median_p99_ms:.1f} ms"
+        f" | {_fmt_number(s.api_cpu_ms_per_swipe)} |"
+        for s in summaries
+    ]
+    return head + "\n".join(rows) + "\n"
 
 
 def _peak(u: Usage | None) -> str:
@@ -334,6 +404,8 @@ def _flat(r: StepResult) -> dict[str, object]:
             out[f"{f.name}_mean"] = out[f"{f.name}_peak"] = ""
         else:
             out[f.name] = "" if value is None else value
+    cpu_per_swipe = r.api_cpu_ms_per_swipe
+    out["api_cpu_ms_per_swipe"] = "" if cpu_per_swipe is None else cpu_per_swipe
     return out
 
 
@@ -378,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{args.run_dir}: no finished steps", file=sys.stderr)
         return 2
 
-    table = markdown_table(results)
+    table = markdown_table(results) + "\n" + rate_table(by_rate(results))
     best = highest_passing_rate(results)
     verdict = (
         f"Highest rate passing p99 < 100 ms and errors < 0.1%: {best}/s\n"

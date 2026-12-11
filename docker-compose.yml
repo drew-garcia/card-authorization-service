@@ -67,7 +67,17 @@ services:
     # The default max_connections (100) is too close to what the stack uses:
     # 4 API workers x 10 + 2 delivery workers x 10 + hold expiry 10, plus the
     # simulator and checker. See DB_POOL_SIZE in src/authz/settings.py.
-    command: ["postgres", "-c", "max_connections=200"]
+    # pg_stat_statements: per-statement call counts and server time, read
+    # by scripts/load_test.sh after each step (design-notes/optimization-pass.md).
+    # It has to be preloaded; the extension itself is created by the driver.
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
     environment:
       POSTGRES_USER: authz
       # Only applied when the volume is first created; changing it later
@@ -270,6 +280,14 @@ services:
       # empty every time the container starts, so a restart never mixes in
       # an old run's files (the docs require a clean directory at startup).
       PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus
+      # The API's request pool (src/authz/settings.py). Here and not in
+      # app-env: the delivery workers need their pool to fit their
+      # concurrency, so they keep settings.py's defaults.
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-0}
+      DB_POOL_PRE_PING: ${DB_POOL_PRE_PING:-true}
+      # GC freeze after startup (src/authz/main.py); false only to compare.
+      GC_FREEZE_AT_STARTUP: ${GC_FREEZE_AT_STARTUP:-true}
     tmpfs:
       - /tmp/prometheus:mode=1777,size=64m
     command:
@@ -536,6 +554,34 @@ services:
       delivery:
         condition: service_healthy
       receiver:
+        condition: service_healthy
+    restart: "no"
+
+  # One-off (profile `profile`): a py-spy flame graph of every API worker.
+  # scripts/load_test.sh --profile runs it during a step's steady phase.
+  # pid "service:api" shares the api container's process list, and
+  # SYS_PTRACE lets py-spy read another process's memory; nothing else
+  # gets either. py-spy only samples (no code is injected), but it still
+  # costs the api some CPU, so a profiled step isn't a measured one.
+  profile:
+    image: card-authorization-service:tools
+    build:
+      context: .
+      target: tools
+    profiles: [profile]
+    pid: "service:api"
+    cap_add: [SYS_PTRACE]
+    user: root
+    environment:
+      PROFILE_SECONDS: ${PROFILE_SECONDS:-60}
+      PROFILE_OUT: /results/${PROFILE_NAME:-profile}
+      HOST_UID: ${HOST_UID:-1000}
+      HOST_GID: ${HOST_GID:-1000}
+    volumes:
+      - ./loadtest-runs:/results
+    entrypoint: ["sh", "/app/scripts/profile_api.sh"]
+    depends_on:
+      api:
         condition: service_healthy
     restart: "no"
 

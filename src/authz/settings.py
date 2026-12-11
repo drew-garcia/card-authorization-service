@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     # workers * db_pool_size comfortably below max_connections.
     db_pool_size: int = 10
     db_max_overflow: int = 0
+    # Test each pooled connection with a round trip (SELECT 1) before handing
+    # it out, so a connection Postgres dropped (a restart, an idle timeout)
+    # is replaced instead of failing the request. A swipe checks a
+    # connection out twice (its idempotency read is rolled back before the
+    # Redis call), so this is two extra round trips per swipe.
+    db_pool_pre_ping: bool = True
 
     # Hold expiry (see workers/hold_expiry.py). A pending hold older than
     # hold_expiry_seconds is expired and its cents go back to the card. 7 days
@@ -138,6 +144,11 @@ class Settings(BaseSettings):
     # delivery follows its authorization's decision, so a trace is never
     # half there. Lower it if span export costs too much under load.
     tracing_sample_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+
+    # Freeze the API's startup objects out of the garbage collector, so a
+    # full collection no longer pauses a worker for ~100 ms (main.py,
+    # freeze_startup_objects). Off only to measure the difference.
+    gc_freeze_at_startup: bool = True
 
     # Log level for the API and the workers (see authz/logging.py). A
     # Literal, so a typo like LOG_LEVEL=INFOO fails at startup instead of

@@ -42,6 +42,7 @@ dev = [
     # The network simulator (simulator/), a separate package in this workspace.
     "card-network-simulator",
     "opentelemetry-proto>=1.45.2",
+    "py-spy>=0.4.4",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "pytest-repeat>=0.9.4",
