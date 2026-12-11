@@ -231,15 +231,19 @@ run_scenario() {
 
     # What the logs say happened: requests the API failed, and how loudly
     # the workers complained while Postgres was away.
-    local api_failed batch_failed
+    # "request failed" is a traceback (an error nothing handled);
+    # "database unavailable" is api/errors.py answering a lost connection.
+    local api_failed api_unavailable batch_failed
     api_failed="$(grep -c '"request failed"' "$dir/api.log")"
+    api_unavailable="$(grep -c '"database unavailable"' "$dir/api.log")"
     batch_failed="$(grep -c 'delivery batch failed' "$dir/delivery.log")"
     {
         echo "scenario: $name (pool pre-ping $preping)"
         echo "fault at: $fault_at  postgres back: $pg_back_at  ready: $pg_ready_at" \
             "(logged: ${logged_ready_at:--}, polled: $polled_ready_at)"
         echo "simulate_and_check exit: $status"
-        echo "api 'request failed' log lines: $api_failed; delivery 'batch failed' log lines: $batch_failed"
+        echo "api log lines: 'request failed' $api_failed, 'database unavailable' $api_unavailable;" \
+            "delivery 'batch failed' log lines: $batch_failed"
         echo
         echo "-- recovery"
         cat "$dir/recovery.txt"
