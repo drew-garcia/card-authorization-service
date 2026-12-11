@@ -110,6 +110,8 @@ A single 60 s step at 15/s has about 900 requests, so its p99 rests on the slowe
 
 ## Follow-ups (not done here; decisions for the owner)
 
+`design-notes/optimization-pass.md` picked up the first, second and fourth of these. It ran a py-spy profile and pg_stat_statements, then interleaved A/B runs of trace sampling and of 2, 4 and 6 workers, and found GC pauses in the tail. Its "Why interleaved A/B" section explains why one block of runs per setting, as in the comparisons above, can mislead on this box.
+
 - **Profile one API worker under 15/s with py-spy.** It would show what fills the ~15 ms outside spans, and how much the instrumentation, JSON logging and Pydantic cost.
 - **Decide the tracing default.** Repeat runs at 15–25/s with sampling at 100%, 10% and off. If the gain holds, consider head sampling below 100%, or a cheaper exporter setup (larger batches, a separate process via an OpenTelemetry collector sidecar).
 - **Measure off-box.** k6 on another machine, Jaeger/Prometheus/Grafana elsewhere, the same script. Terraform (on the roadmap) is a natural place to describe that setup.
