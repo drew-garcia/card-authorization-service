@@ -434,12 +434,13 @@ Delivery is at-least-once: a batch is marked delivered in the transaction that c
 |---|---|---|---|---|---|---|---|---|
 | kill | `docker kill` one of 2 workers mid-request, 10 s down | 2,013 | 2,031 / 2,013 / 2,013 | 18 (each twice) | 0 | 0 | 2 s | pass |
 | kill (rerun) | the same | 2,013 | 2,036 / 2,013 / 2,013 | 23 | 0 | 0 | 1 s | pass |
+| kill (rerun, from `chaos/`) | the same | 2,013 | 2,027 / 2,013 / 2,013 | 14 | 0 | 0 | 1 s | pass |
 | kill-all | `docker kill` both workers, 10 s down | 2,013 | 2,035 / 2,013 / 2,013 | 22 | 0 | 0 | 1 s, 0 s | pass |
 | pause | `docker pause` one worker mid-request, 11 s frozen | 2,002 | 2,002 / 2,002 / 2,002 | 0 | 0 | 0 | 6 s | pass |
 
 How to read it:
 
-- **Redelivery is the at-least-once edge, and it is bounded.** 18-23 events arrived twice: the ones the killed worker had sent (or was sending) in uncommitted batches. The receiver dedupes on `webhook-id`, so each was applied once. Every checker pass held all 7 rules, and no event was applied out of order: head-of-line ordering held across the crash, because a resent event is still the head of its authorization's line.
+- **Redelivery is the at-least-once edge, and it is bounded.** 14-23 events arrived twice: the ones the killed worker had sent (or was sending) in uncommitted batches. The receiver dedupes on `webhook-id`, so each was applied once. Every checker pass held all 7 rules, and no event was applied out of order: head-of-line ordering held across the crash, because a resent event is still the head of its authorization's line.
 - **Docker's restart policy doesn't restart a killed container.** The stack uses `restart: unless-stopped`, but `docker kill` counts as a manual stop: 3 s after each kill, the worker was still exited with `RestartCount` 0. In this stack, something has to start it again: the script, an operator, or an orchestrator. A worker that crashes by itself (its process exits) *is* restarted by the policy; that case is not this test.
 - **kill-all** loses nothing either: swipes keep committing their events to the outbox while no worker exists, and the backlog drains after the restart.
 
