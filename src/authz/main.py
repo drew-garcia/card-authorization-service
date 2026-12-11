@@ -7,10 +7,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from sqlalchemy.exc import OperationalError
 
 from authz import metrics
 from authz.api import advices, authorizations, cards, health, holds, webhooks
 from authz.api import metrics as metrics_route
+from authz.api.errors import database_unavailable_handler
 from authz.api.load_shedding import LoadShedMiddleware
 from authz.api.middleware import RequestIdMiddleware
 from authz.logging import configure_logging
@@ -78,6 +80,9 @@ app = FastAPI(title="Card authorization service", lifespan=lifespan)
 # a "request completed" log line.
 app.add_middleware(LoadShedMiddleware)
 app.add_middleware(RequestIdMiddleware)
+# A lost or refused database connection: a handled 500 with Retry-After,
+# so uvicorn keeps the client's connection open (api/errors.py).
+app.add_exception_handler(OperationalError, database_unavailable_handler)
 # A server span per request, continuing the caller's trace when it sends a
 # W3C traceparent. Added here, at import: middleware can't be added once the
 # app has started. Until configure_tracing installs a provider (in the
