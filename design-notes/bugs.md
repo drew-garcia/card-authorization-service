@@ -408,3 +408,68 @@ At 50 ms ± 10 ms, about half the checks time out. The breaker opens after 5 fai
 - The box is shared, so latency and 503 counts are noisy between runs. The pass/fail results aren't.
 - The policy checks need the API's limits. A dev database whose Redis was flushed without truncating Postgres will fail the limit checks; `--reset` empties both.
 - The plain `docker compose run --rm --build simulate` (10 s at its default 50 swipes/s) fails the simulator's overload rule on this box today, on unmodified `main` as well (33–47% of swipes answered within 1 s over six runs; 25–34% over five on this branch, interleaved). That rate is past the knee found in the first bug bash, and the box is shared. A per-swipe cost was ruled out: the new counter costs 4 µs, and the API's own durations were the same on both. At 35 swipes/s both pass every time (2 runs each; this branch shed 5 and 4 swipes, `main` 27 and 146). The stand-in run passes, and its new policy checks too.
+
+# Failure test 1: kill a delivery worker mid-delivery
+
+Delivery is at-least-once: a batch is marked delivered in the transaction that claimed it, after the customer's 2xx (`services/delivery.py`). A worker that dies between a 2xx and its COMMIT leaves those deliveries pending, and another worker sends them again. `tests/concurrency/test_delivery_workers.py` proved this for bare processes and seeded events. This test does it on the Compose stack, with live swipes, `docker kill` and a restart. **Done when:** zero events are lost, zero effects are duplicated, and `chaos/kill_delivery_worker.sh` prints PASS. It does, in all three scenarios.
+
+## Method
+
+- **Harness:** `chaos/kill_delivery_worker.sh [kill|kill-all|pause|all]` (`--list`). Each scenario is one `docker compose run --rm --no-deps simulate`: 60 s at 20 swipes/s on 200 cards, then both invariant checker passes and both delivery waits.
+  - `--no-deps` matters, as in the Redis bug bash: without it, compose would start the killed worker again itself (simulate depends on `delivery: service_healthy`).
+- **Landing mid-batch, on purpose.** The receiver answers each delivery after 200 ms (`FAKE_CUSTOMER_DELAY_MS`, a new environment default that survives the simulate run's `/reset`), and `/stats` has a new `in_flight` map: requests being answered right now, per worker. Twenty seconds in, the script polls it until a worker has a request in flight, then kills that worker's container straight away.
+- **Fault, then back.** The worker stays down for 10 s, then comes back with `docker start` (or `docker unpause`). The script waits for its heartbeat healthcheck.
+- **Verdict:** `python -m authz.simulator.chaos verdict` compares the database with the receiver.
+  - **Lost:** receiver `unique` must equal the outbox's events, and every delivery must be delivered (none pending, unpublished or dead).
+  - **Duplicated effects:** `applied` must equal `unique`.
+  - **Order:** `out_of_order` must be 0.
+  - **The kill must have cut a batch:** `total > unique`, no event more than once per kill, at most threads × batch size per killed worker. No redelivery at all means the kill missed, and that fails as INCONCLUSIVE, never passes.
+  - **pause:** no redelivery at all.
+  - **Back in service:** each target delivered again after it came back.
+- **Output:** `simulator-runs/chaos/<scenario>/` (gitignored). It has `result.txt`, the receiver's stats at the fault and at the restart, the killed worker's log and the simulate run's own files.
+
+## Runs
+
+| Scenario | Fault | Events | Receiver total / unique / applied | Redelivered | Lost | Duplicated effects | Back healthy after | Result |
+|---|---|---|---|---|---|---|---|---|
+| kill | `docker kill` one of 2 workers mid-request, 10 s down | 2,013 | 2,031 / 2,013 / 2,013 | 18 (each twice) | 0 | 0 | 2 s | pass |
+| kill (rerun) | the same | 2,013 | 2,036 / 2,013 / 2,013 | 23 | 0 | 0 | 1 s | pass |
+| kill-all | `docker kill` both workers, 10 s down | 2,013 | 2,035 / 2,013 / 2,013 | 22 | 0 | 0 | 1 s, 0 s | pass |
+| pause | `docker pause` one worker mid-request, 11 s frozen | 2,002 | 2,002 / 2,002 / 2,002 | 0 | 0 | 0 | 6 s | pass |
+
+How to read it:
+
+- **Redelivery is the at-least-once edge, and it is bounded.** 18-23 events arrived twice: the ones the killed worker had sent (or was sending) in uncommitted batches. The receiver dedupes on `webhook-id`, so each was applied once. Every checker pass held all 7 rules, and no event was applied out of order: head-of-line ordering held across the crash, because a resent event is still the head of its authorization's line.
+- **Docker's restart policy doesn't restart a killed container.** The stack uses `restart: unless-stopped`, but `docker kill` counts as a manual stop: 3 s after each kill, the worker was still exited with `RestartCount` 0. In this stack, something has to start it again: the script, an operator, or an orchestrator. A worker that crashes by itself (its process exits) *is* restarted by the policy; that case is not this test.
+- **kill-all** loses nothing either: swipes keep committing their events to the outbox while no worker exists, and the backlog drains after the restart.
+
+## Bug 15: a sender that died mid-request didn't count at the receiver
+
+**Symptom.** The first run killed a worker with 3 requests in flight at the receiver and saw 0 redeliveries.
+
+**Cause.** There were two. The script looked up the containers' hostnames with `docker inspect` *after* spotting the request in flight, which gave a 50 ms request time to finish before the kill. And the receiver slept *before* reading the body. Once the sender was gone, uvicorn answered the read with `http.disconnect`, so the event was never counted. The receiver silently hid the crash-after-receipt case: the one that causes redelivery. (The comment in the existing SIGKILL test said such a request "is counted". That test passed anyway, because earlier sends in the same batch were already duplicates.)
+
+**Fix.** The receiver reads the body first, then sleeps: a slow customer that has the event and is still working on it. A unit test drives the app as raw ASGI with a client that vanishes mid-delay, and fails on the old order. The script looks up hostnames before polling and kills straight after the match. The delay is 200 ms, longer than a `docker kill` takes. The simulate run is at 20 swipes/s: the simulator's default 50/s fails its own overload rule on this box (49% answered within 1 s on the first try), as noted in the Redis bug bash.
+
+## Finding (not fixed): a frozen worker holds its batch indefinitely
+
+In the pause run, Postgres showed the frozen worker's **4 transactions still open 13 s in**: one per busy thread, each holding its claimed deliveries' row locks and an endpoint slot. Nothing bounds that. `idle_in_transaction_session_timeout`, `statement_timeout` and `tcp_keepalives_idle` are all 0 (off), and the httpx timeout only applies while the worker runs. The other worker skips the locked rows (`SKIP LOCKED`), and head-of-line ordering holds back every later event of those authorizations too. Nothing is lost: on unpause the worker got its 2xx and committed, with no redelivery. But a worker frozen for good (a hung VM, a stuck page fault, a `SIGSTOP`) would hold them until someone kills it. `WebhookOldestWaiting` (> 60 s for 1 minute) would page.
+
+The obvious fix has a trap. Sends happen *between* statements of one transaction, so an `idle_in_transaction_session_timeout` would have to be longer than the worst-case batch, about 50 slow sends just under the 5 s timeout, roughly 4 minutes. Otherwise it would abort healthy batches and turn them into redeliveries. The options:
+- a timeout around 5 minutes on the delivery workers' connections only (bounds a freeze at 5 minutes; costs nothing healthy);
+- smaller batches, or a time budget per batch, to bring the bound down;
+- TCP keepalives, which only help when the worker's *host* vanishes, not a frozen process.
+
+That is a delivery-semantics decision for the owner, so it isn't changed here.
+
+## Checked and fine
+
+- **A kill during fan-out.** Fan-out is one statement under a transaction-scoped advisory lock. Postgres releases the lock when the connection drops, and the next fan-out takes the same events, since `published_at` was never committed. Covered by the same invariants (no event left unpublished); not aimed at separately.
+- **Slots.** Endpoint slots are `pg_try_advisory_xact_lock`s, so a killed worker's slots were free again as soon as Postgres saw its connection close. The surviving worker's deliveries didn't stall: every run drained within the delivery wait.
+- **The restarted worker took work again.** Each target delivered more after its restart, checked by the verdict through the receiver's per-worker counts. A restarted container keeps its hostname, so its User-Agent still matches (the verdict counts any PID under it).
+
+## Known limits
+
+- 60 s runs, one seed, one kill each. The verdict allows one redelivery per event per kill, so repeated kills in one run would also be judged correctly, but none were run.
+- A `docker kill` closes the worker's TCP connections cleanly (the kernel sends FIN), so Postgres notices at once. A host that loses power or its network doesn't; that is the pause finding again, made worse by keepalives being off.
+- The receiver is one process and keeps its dedupe set in memory. A real consumer must record the event id in the same transaction as the event's effect, or its own crash duplicates effects.
