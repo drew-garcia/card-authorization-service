@@ -6,6 +6,7 @@ and can fail each event's first N attempts.
 
 import asyncio
 import json
+import time
 from collections.abc import Iterator
 from uuid import uuid4
 
@@ -223,3 +224,54 @@ def test_in_flight_counts_requests_being_answered_per_worker(
     during, after = asyncio.run(scenario())
     assert during == {"authz-delivery/w1": 1}
     assert after == {}  # back down, and the worker's key is gone
+
+
+def test_an_event_whose_sender_dies_mid_request_still_counts(
+    customer: TestClient,
+) -> None:
+    """A worker killed while the customer works on its event: the customer
+    has the event and applies it, the worker never sees the 2xx and sends it
+    again. That is the redelivery a crash causes, so it must show in the
+    counts. Driven as raw ASGI so the client can vanish mid-request."""
+    customer.post("/config", json={"delay_ms": 50})
+    event_id = str(uuid4())
+    body = json.dumps(
+        {
+            "id": event_id,
+            "aggregate_id": str(uuid4()),
+            "created_at": "2026-12-02T12:00:00Z",
+        }
+    ).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/events",
+        "raw_path": b"/events",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"webhook-id", event_id.encode()),
+            (b"user-agent", b"authz-delivery/w1"),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 9000),
+    }
+    started = time.monotonic()
+
+    async def receive() -> dict[str, object]:
+        # The worker dies 20 ms in, inside the customer's 50 ms delay; after
+        # that, reading gets only a disconnect, as with uvicorn.
+        if time.monotonic() - started < 0.02:
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(_message: dict[str, object]) -> None:
+        return None  # nobody is listening
+
+    asyncio.run(app(scope, receive, send))  # pyright: ignore[reportArgumentType]
+    stats = customer.get("/stats").json()
+    assert (stats["total"], stats["applied"], stats["in_flight"]) == (1, 1, {})

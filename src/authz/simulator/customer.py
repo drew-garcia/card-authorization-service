@@ -169,9 +169,14 @@ async def receive_event(
 
 async def _receive(request: Request, webhook_id: str, user_agent: str) -> Response:
     global _failures, _out_of_order, _bad_signatures
+    # The body first, then the delay: a slow customer that has the event and
+    # is still working on it. The other way round, a sender that died during
+    # the delay would leave nothing to read (uvicorn answers http.disconnect
+    # once the client is gone) and the event would never count, which hides
+    # exactly the crash-after-receipt case the chaos test is after.
+    body = await request.body()
     if _config.delay_ms:
         await asyncio.sleep(_config.delay_ms / 1000)
-    body = await request.body()
     if _config.secret is not None:
         try:
             verify(_config.secret, request.headers, body)
