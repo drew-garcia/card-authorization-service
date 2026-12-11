@@ -4,15 +4,18 @@ It also verifies signatures when given a secret, applies each event once,
 and can fail each event's first N attempts.
 """
 
+import asyncio
 import json
+import time
 from collections.abc import Iterator
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from authz.services.signing import generate_secret, webhook_headers
-from authz.simulator.customer import app, bind_address
+from authz.simulator.customer import CustomerConfig, app, bind_address
 
 
 @pytest.fixture
@@ -164,3 +167,111 @@ def test_bind_address_comes_from_the_environment(
     monkeypatch.setenv("FAKE_CUSTOMER_HOST", "0.0.0.0")
     monkeypatch.setenv("FAKE_CUSTOMER_PORT", "9100")
     assert bind_address() == ("0.0.0.0", 9100)
+
+
+def test_delay_default_comes_from_the_environment_and_survives_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The simulate run's registration resets the receiver and replaces its
+    config, so a chaos run sets the delay here instead."""
+    monkeypatch.setenv("FAKE_CUSTOMER_DELAY_MS", "50")
+    client = TestClient(app)
+    try:
+        client.post("/reset")
+        assert client.post("/config", json={"secret": None}).json()["delay_ms"] == 50
+        client.post("/reset")
+        assert client.post("/config", json={}).json()["delay_ms"] == 50
+    finally:
+        monkeypatch.delenv("FAKE_CUSTOMER_DELAY_MS")
+        client.post("/reset")
+    assert client.post("/config", json={}).json()["delay_ms"] == 0
+
+
+def test_a_negative_delay_in_the_environment_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_CUSTOMER_DELAY_MS", "-5")
+    with pytest.raises(ValueError, match="FAKE_CUSTOMER_DELAY_MS"):
+        CustomerConfig()
+
+
+def test_in_flight_counts_requests_being_answered_per_worker(
+    customer: TestClient,
+) -> None:
+    """A chaos run waits for a worker to have a request in flight, then kills it."""
+    customer.post("/config", json={"delay_ms": 300})
+
+    async def scenario() -> tuple[dict[str, int], dict[str, int]]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://customer"
+        ) as client:
+            body = {
+                "id": str(uuid4()),
+                "aggregate_id": str(uuid4()),
+                "created_at": "2026-12-02T12:00:00Z",
+            }
+            headers = {"webhook-id": body["id"], "User-Agent": "authz-delivery/w1"}
+            sending = asyncio.create_task(
+                client.post("/events", json=body, headers=headers)
+            )
+            await asyncio.sleep(0.1)  # inside the receiver's 300 ms delay
+            during = (await client.get("/stats")).json()["in_flight"]
+            assert (await sending).status_code == 204
+            after = (await client.get("/stats")).json()["in_flight"]
+            return during, after
+
+    during, after = asyncio.run(scenario())
+    assert during == {"authz-delivery/w1": 1}
+    assert after == {}  # back down, and the worker's key is gone
+
+
+def test_an_event_whose_sender_dies_mid_request_still_counts(
+    customer: TestClient,
+) -> None:
+    """A worker killed while the customer works on its event: the customer
+    has the event and applies it, the worker never sees the 2xx and sends it
+    again. That is the redelivery a crash causes, so it must show in the
+    counts. Driven as raw ASGI so the client can vanish mid-request."""
+    customer.post("/config", json={"delay_ms": 50})
+    event_id = str(uuid4())
+    body = json.dumps(
+        {
+            "id": event_id,
+            "aggregate_id": str(uuid4()),
+            "created_at": "2026-12-02T12:00:00Z",
+        }
+    ).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/events",
+        "raw_path": b"/events",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"webhook-id", event_id.encode()),
+            (b"user-agent", b"authz-delivery/w1"),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 9000),
+    }
+    started = time.monotonic()
+
+    async def receive() -> dict[str, object]:
+        # The worker dies 20 ms in, inside the customer's 50 ms delay; after
+        # that, reading gets only a disconnect, as with uvicorn.
+        if time.monotonic() - started < 0.02:
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(_message: dict[str, object]) -> None:
+        return None  # nobody is listening
+
+    asyncio.run(app(scope, receive, send))  # pyright: ignore[reportArgumentType]
+    stats = customer.get("/stats").json()
+    assert (stats["total"], stats["applied"], stats["in_flight"]) == (1, 1, {})

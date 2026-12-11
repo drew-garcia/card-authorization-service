@@ -14,7 +14,11 @@ shows both views: `total` counts every accepted delivery, duplicates
 included, so it shows whether each event was *sent* exactly once; `applied`
 counts events applied, which must equal the unique events however many
 times they arrive. POST /config makes it slow or flaky, or fail each event's
-first N attempts, to test retries and shutdown.
+first N attempts, to test retries and shutdown. FAKE_CUSTOMER_DELAY_MS sets
+the delay's default, which, unlike POST /config, survives /reset (and so
+the simulate run's registration): chaos/kill_delivery_worker.sh uses it to
+keep batches long enough for a kill to land inside one. `in_flight` in
+/stats shows, per worker, the requests being answered right now.
 
 Run it as ONE process. The counters live in memory, and every handler is
 `async def`, so they all run on a single event-loop thread, one at a time
@@ -72,11 +76,20 @@ def _env_secret() -> str | None:
     return os.environ.get("FAKE_CUSTOMER_SECRET") or None
 
 
+def _env_delay_ms() -> int:
+    # Unset or empty: no delay. Checked here: Pydantic doesn't validate what
+    # a default_factory returns, so ge=0 below wouldn't catch a negative one.
+    delay_ms = int(os.environ.get("FAKE_CUSTOMER_DELAY_MS") or "0")
+    if delay_ms < 0:
+        raise ValueError(f"FAKE_CUSTOMER_DELAY_MS must be >= 0, got {delay_ms}")
+    return delay_ms
+
+
 class CustomerConfig(BaseModel):
     # Share of deliveries answered with 500 (counted as failures, not deliveries).
     fail_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     # Delay before answering each delivery, in milliseconds.
-    delay_ms: int = Field(default=0, ge=0)
+    delay_ms: int = Field(default_factory=lambda: _env_delay_ms(), ge=0)
     # Answer 500 to the first N attempts of every event, then accept it.
     fail_first_n: int = Field(default=0, ge=0)
     # The endpoint's whsec_ secret. None: signatures aren't checked.
@@ -107,6 +120,9 @@ class Stats(BaseModel):
     by_worker: dict[str, int]
     # Events applied after a newer one of the same authorization was applied.
     out_of_order: int
+    # Requests being answered right now, per worker (User-Agent); only
+    # workers with at least one. A chaos run kills a worker while it has one.
+    in_flight: dict[str, int]
 
 
 _config = CustomerConfig()
@@ -122,6 +138,8 @@ _applied: set[str] = set()
 # The newest created_at seen per authorization, to spot out-of-order arrivals.
 _latest: dict[UUID, datetime] = {}
 _out_of_order = 0
+# Requests inside receive_event right now, per User-Agent.
+_in_flight: Counter[str] = Counter()
 
 
 @app.post("/events", status_code=204)
@@ -135,10 +153,30 @@ async def receive_event(
     The body is read raw and verified before it is parsed: the signature
     covers the exact bytes, which re-serialised JSON might not match.
     """
+    # try/finally: the count comes down however the request ends. If the
+    # worker that sent it dies mid-request, uvicorn still runs this handler
+    # to the end (nothing awaits the closed socket), so the event is counted
+    # although the worker never sees the 2xx: that is the redelivery a crash
+    # causes.
+    _in_flight[user_agent] += 1
+    try:
+        return await _receive(request, webhook_id, user_agent)
+    finally:
+        _in_flight[user_agent] -= 1
+        if _in_flight[user_agent] <= 0:
+            del _in_flight[user_agent]
+
+
+async def _receive(request: Request, webhook_id: str, user_agent: str) -> Response:
     global _failures, _out_of_order, _bad_signatures
+    # The body first, then the delay: a slow customer that has the event and
+    # is still working on it. The other way round, a sender that died during
+    # the delay would leave nothing to read (uvicorn answers http.disconnect
+    # once the client is gone) and the event would never count, which hides
+    # exactly the crash-after-receipt case the chaos test is after.
+    body = await request.body()
     if _config.delay_ms:
         await asyncio.sleep(_config.delay_ms / 1000)
-    body = await request.body()
     if _config.secret is not None:
         try:
             verify(_config.secret, request.headers, body)
@@ -181,6 +219,7 @@ async def stats() -> Stats:
         duplicates={k: v for k, v in _counts.items() if v > 1},
         by_worker=dict(_by_worker),
         out_of_order=_out_of_order,
+        in_flight=dict(_in_flight),
     )
 
 

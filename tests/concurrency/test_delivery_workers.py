@@ -250,7 +250,7 @@ def test_sigkill_mid_batch_loses_nothing_but_resends_that_batch(
     _wait_for(lambda: _stats(customer)["total"] >= 5, 30, "some deliveries", workers)
     workers.crash(crashed)
     # A request in flight when the worker died still finishes at the customer
-    # (after its 40 ms delay), and is counted. The worker never saw its 2xx,
+    # (after its 40 ms delay), and is counted (the customer reads the body before its delay). The worker never saw its 2xx,
     # so it will be sent again too. Let it land before taking the count.
     time.sleep(0.5)
     sent_before_crash = _stats(customer)["total"]

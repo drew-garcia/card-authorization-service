@@ -119,7 +119,11 @@ _COUNTS_SQL = text(
 )
 
 
-def _counts(engine: Engine) -> tuple[int, int, int, int, int, int]:
+def database_counts(engine: Engine) -> tuple[int, int, int, int, int, int]:
+    """(events, unpublished, endpoints, pending, delivered, dead), one snapshot.
+
+    Public: the chaos verdict (authz.simulator.chaos) reads the same counts.
+    """
     with engine.connect() as conn:
         row = conn.execute(_COUNTS_SQL).one()
     events, unpublished, endpoints, pending, delivered, dead = (int(v) for v in row)
@@ -168,7 +172,7 @@ def wait_for_deliveries(
     """
     deadline = time.monotonic() + timeout
     while True:
-        counts = _counts(engine)
+        counts = database_counts(engine)
         _, unpublished, _, pending, _, _ = counts
         timed_out = time.monotonic() >= deadline
         if (unpublished == 0 and pending == 0) or timed_out:

@@ -135,3 +135,7 @@ Added a k6 load test of `POST /authorizations`: a `loadtest` Compose service (pi
 ## 2026-12-10: Optimization pass (PR #41)
 
 Optimization pass (PR #41): added pg_stat_statements per step, py-spy flame graphs (`--profile`), `--repeat` and an interleaved A/B driver; measured pre-ping, 2/4/6 workers, 10% sampling and a startup `gc.freeze()`. Adopted only the GC freeze (pauses 88–118 → 10–23 ms); 10% sampling won every pair but its default is the owner's call; no index or pool change was justified. Not sure about: the GC freeze's end-to-end k6 result was inconclusive in 5 pairs on a noisy shared box, so keeping it rests on the measured pause reduction. The 11 → 7 round-trip proposal touches `authorize()` and is left for the owner.
+
+## 2026-12-11: Failure test 1: kill a delivery worker mid-delivery (PR #42)
+
+Added failure test 1 (`chaos/kill_delivery_worker.sh`, with kill, kill-all and pause scenarios), the fake receiver's delay setting and in-progress count, a chaos check module, tests, and a section in bugs.md. Fixed the receiver reading the body after its delay, which hid crash redeliveries (bug 15); all runs pass with 0 lost and 0 duplicated effects. Not sure about: whether to put a timeout on the delivery workers' Postgres connections for frozen workers (it has to be about 4 minutes or more); I left that for you and wrote up the options.

@@ -373,6 +373,11 @@ services:
     environment:
       FAKE_CUSTOMER_HOST: 0.0.0.0
       FAKE_CUSTOMER_PORT: "9000"
+      # Delay before answering each delivery (0: none). The default for
+      # POST /config, so it survives the simulate run's reset of the
+      # receiver; chaos/kill_delivery_worker.sh raises it so batches last
+      # long enough for a kill to land inside one.
+      FAKE_CUSTOMER_DELAY_MS: ${FAKE_CUSTOMER_DELAY_MS:-0}
       # Its server span continues each delivery's trace (traceparent header),
       # so a trace in Jaeger ends at the customer.
       OTEL_EXPORTER_OTLP_ENDPOINT: ${STACK_OTLP_ENDPOINT-http://jaeger:4318}
