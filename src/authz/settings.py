@@ -145,6 +145,11 @@ class Settings(BaseSettings):
     # half there. Lower it if span export costs too much under load.
     tracing_sample_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
 
+    # Freeze the API's startup objects out of the garbage collector, so a
+    # full collection no longer pauses a worker for ~100 ms (main.py,
+    # freeze_startup_objects). Off only to measure the difference.
+    gc_freeze_at_startup: bool = True
+
     # Log level for the API and the workers (see authz/logging.py). A
     # Literal, so a typo like LOG_LEVEL=INFOO fails at startup instead of
     # silently logging at the wrong level. Upper case, as logging expects.

@@ -286,6 +286,8 @@ services:
       DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-0}
       DB_POOL_PRE_PING: ${DB_POOL_PRE_PING:-true}
+      # GC freeze after startup (src/authz/main.py); false only to compare.
+      GC_FREEZE_AT_STARTUP: ${GC_FREEZE_AT_STARTUP:-true}
     tmpfs:
       - /tmp/prometheus:mode=1777,size=64m
     command:
