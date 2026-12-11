@@ -141,3 +141,25 @@ def test_the_restarted_worker_must_deliver_again() -> None:
     stuck = _receiver(by_worker={f"authz-delivery/{HOST}-7": 60})
     problems = _judge(receiver=stuck, target_hosts=[HOST], at_restart=at_restart)
     assert problems == [f"worker {HOST} delivered nothing after it came back"]
+
+
+def test_a_postgres_restart_may_resend_but_need_not() -> None:
+    """restart mode: a COMMIT cut off by the restart resends its batch (allowed);
+    a restart that landed between batches resends nothing (also fine, not
+    INCONCLUSIVE: the fault was Postgres, not a worker)."""
+    assert _judge(mode="restart") == []
+    assert _judge(receiver=_receiver(duplicates={}), mode="restart") == []
+
+
+def test_a_postgres_restart_keeps_the_resend_bounds() -> None:
+    problems = _judge(receiver=_receiver(duplicates={"e1": 3}), mode="restart")
+    assert any("arrived 3 times" in p for p in problems)
+    dups = {f"e{i}": 2 for i in range(5)}
+    problems = _judge(receiver=_receiver(duplicates=dups), mode="restart", max_resend=4)
+    assert any("redeliveries, more than" in p for p in problems)
+
+
+def test_a_postgres_restart_still_fails_on_loss_and_duplicated_effects() -> None:
+    problems = _judge(receiver=_receiver(unique=99, applied=100), mode="restart")
+    assert any("1 events lost" in p for p in problems)
+    assert any("applied for 99 distinct events" in p for p in problems)
