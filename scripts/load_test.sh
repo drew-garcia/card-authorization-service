@@ -152,9 +152,15 @@ sample() {
 psql_stack() {
     docker compose exec -T postgres psql -U authz -d authz_stack -v ON_ERROR_STOP=1 "$@"
 }
-# The statements' server-side cost (pg_stat_statements): created once,
-# reset at each steady phase's start, read after the step.
-psql_stack -qc "CREATE EXTENSION IF NOT EXISTS pg_stat_statements" >/dev/null
+# The statements' server-side cost (pg_stat_statements): reset at each
+# steady phase's start, read after the step. The extension lives in the
+# `postgres` maintenance database, not authz_stack: its view covers every
+# database (filtered by dbid below), and in authz_stack its float columns
+# would fail the invariant checker's rule 1 (no fractional column types).
+psql_admin() {
+    docker compose exec -T postgres psql -U authz -d postgres -v ON_ERROR_STOP=1 "$@"
+}
+psql_admin -qc "CREATE EXTENSION IF NOT EXISTS pg_stat_statements" >/dev/null
 
 # k6's ramp starts once its setup has inserted every card, which takes a
 # few seconds; this waits for that (2 minutes at most).
@@ -171,11 +177,11 @@ wait_for_setup() {
 reset_statements_after() {
     wait_for_setup
     sleep "$1"
-    psql_stack -qc "SELECT pg_stat_statements_reset()" >/dev/null 2>&1 || true
+    psql_admin -qc "SELECT pg_stat_statements_reset()" >/dev/null 2>&1 || true
 }
 
 save_statements() {
-    psql_stack --csv -c "
+    psql_admin --csv -c "
         SELECT calls, round(total_exec_time::numeric, 1) AS total_ms,
                round(mean_exec_time::numeric, 3) AS mean_ms,
                round(max_exec_time::numeric, 1) AS max_ms, rows,
@@ -183,10 +189,12 @@ save_statements() {
                regexp_replace(query, '\s+', ' ', 'g') AS query
         FROM pg_stat_statements
         WHERE dbid = (SELECT oid FROM pg_database WHERE datname = 'authz_stack')
-        ORDER BY total_exec_time DESC LIMIT 25" >"$1/pg_stat_statements.csv" 2>/dev/null || true
+        ORDER BY total_exec_time DESC LIMIT 50" >"$1/pg_stat_statements.csv" 2>/dev/null || true
 }
 
-step=0
+# Steps already in the run directory are kept and numbered after, so
+# several invocations can add runs to one directory (scripts/ab_load_test.sh).
+step="$(find "$run_dir" -maxdepth 1 -type d -name 'step-*' | wc -l)"
 failures_in_a_row=0
 status=0
 for rate in $rates; do
