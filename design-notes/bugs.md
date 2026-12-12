@@ -559,6 +559,136 @@ It is rare: it needs the connection to drop in the instant between the commit's 
 
 ## Known limits
 
-- **No connect timeout.** The engine sets no `connect_timeout` and Postgres has no TCP keepalives. In `pause`, the requests that hung were on connections already open (nothing logged a connect failure); but a process that needs a *new* connection while Postgres is unreachable without a RST (a frozen host, a network partition, a security group change) would wait for the kernel's TCP connect timeout, about 2 minutes. Load shedding keeps such waits from piling up (they hold slots, the rest are shed). No run showed it, so no setting was added. A `connect_timeout` of a few seconds in `DATABASE_URL`, or a setting, is the fix when it matters.
+- **No connect timeout** (fixed since, in failure test 4). The engine set no `connect_timeout`, so a process that needed a *new* connection while Postgres was unreachable without a RST (a frozen host, a network partition) would have waited for the kernel's TCP connect timeout, about 2 minutes. `DB_CONNECT_TIMEOUT_SECONDS` (3) now bounds it, with `DB_POOL_TIMEOUT_SECONDS` (5) and server-side lock, statement and idle-in-transaction timeouts for the API.
 - 60 s runs, one seed, one fault each; three `restart` runs, one of every other scenario per configuration. The restart is a local container restart: a managed failover (DNS change, a new primary) adds its own delay before "ready", which this doesn't model.
 - Recovery time resolution is the simulator's interval (0.1 s at 10/s) and the run log's millisecond timestamps; "ready" is Postgres's own log line, so it is the moment it *accepted* connections, not the moment the API could reach it through Docker's DNS.
+
+# Failure test 3: stop Redis mid-run
+
+The policy (`redis-failure-policy.md`): while Redis can't answer, fail open (decide on the balance alone), flag every such approval `velocity_unchecked`, bring the limits back within seconds of Redis, and count the outage's approvals against them afterwards (the backfill, bug 14). The failure bug bash (`scripts/redis_fault_bash.sh`) had exercised the faults, but nothing judged the whole policy in one place, printed PASS, or checked what clients and workers went through. **Done when:** it prints PASS with the checker run after it. It does, in all four scenarios.
+
+## Method
+
+- **Harness:** `chaos/stop_redis.sh [stop|kill|flap|flush|all]` (`--list`). Each scenario is one `docker compose run --rm --no-deps simulate` on the plain stack (the api talks to Redis directly): 60 s at 15 swipes/s on 150 cards, about 6 swipes per card per minute, so the stack's 5-per-10-minutes limit bites in the healthy phases. Then both invariant checker passes and both delivery waits. `--no-deps`, or compose would start the stopped Redis itself.
+- **The fault**, 20 s in: `stop` (`docker compose stop redis`, 15 s down, start); `kill` (SIGKILL: the append-only file may lose its last second); `flap` (stop and start 3 times, 3 s down and 3 s up, so each API process's breaker goes through half-open while Redis is still flapping); `flush` (a control, below).
+- **Four moments per outage:** the command began, Redis was gone, the start command began, and Redis answered `PONG` (not `LOADING`).
+- **Policy verdict** (`python -m authz.simulator.redis_policy`, pure, on the host), against the authorizations (exported as CSV), the run log and the hold expiry worker's log:
+  1. nothing flagged before the fault;
+  2. every approval strictly inside an outage (1 s from each edge) flagged, and at least one there;
+  3. nothing flagged more than 10 s after Redis was ready (the breaker's 5 s reset plus a 5 s backfill pass); the recovery time is recorded;
+  4. no unflagged approval after recovery over either limit, counting every approval in the window, the outage's flagged ones included (the windows are 30 s short, as in the checker);
+  5. clients saw nothing: no 5xx other than a shed 503 in the whole run, and no more swipe timeouts in the outage than before it (2 points of tolerance); latency per phase is reported;
+  6. the API, delivery and hold expiry containers didn't restart and ended healthy, and the backfill added slots after Redis came back.
+- **Output:** `simulator-runs/chaos-redis/<scenario>/` (gitignored): `result.txt`, `policy.txt`, `authorizations.csv`, the api, hold-expiry and redis logs, and the run's own files.
+
+## Runs
+
+Every row: checker passed (both passes), every event delivered once, 0 5xx, workers 0 restarts and healthy.
+
+| Scenario | Redis away | Approvals in the outage (unflagged) | Flagged / backfilled after | Recovery (ready → last flag) | First unflagged after ready | Over a limit after | Swipe timeouts before / outage / after | Answered p99 before / outage / after | Result |
+|---|---|---|---|---|---|---|---|---|---|
+| stop | 16.2 s | 183 (0) | 234 / 234 | 0.16 s | +0.05 s | 0 | 0 / 0 / 0 | 147 / 236 / 233 ms | pass |
+| kill | 16.7 s | 182 (0) | 290 / 290 | 4.08 s | +2.10 s | 0 | 0 / 0 / 0 | 182 / 357 / 219 ms | pass |
+| flap | 3 × 4.3-4.7 s | 44 (0) | 243 / 87 after the last* | 3.78 s | +1.12 s | 0 | 0 / 0 / 0 | 218 / 352 / 205 ms | pass |
+| flush (control) | 0 (lost its data) | - | 0 / - | - | - | **103 (reported)** | 0 / - / 0 | 257 / - / 262 ms | pass: the checker caught it |
+
+\* The rest were backfilled between flaps, while Redis was briefly up.
+
+How to read it:
+
+- **The policy holds.** Inside every outage every approval was flagged; nothing was flagged before; the limits came back 0.2-4.1 s after Redis did (how long depends on where each process's 5 s breaker reset falls), and after that no card went over its limits with the outage's approvals counted.
+- **Failing open is invisible to clients**: no 5xx, no extra timeouts, p99 within the box's usual noise. The breaker skips Redis entirely after the first few failures (`velocity check skipped` 253-317 lines per run, almost all `circuit_open`).
+- **The workers ride it out.** The hold expiry worker logs `velocity backfill skipped: redis unavailable` each pass and carries on; the first pass after Redis is back adds the whole outage.
+
+## Finding (not fixed): Redis coming back empty gives every card a fresh allowance
+
+The `flush` control: `FLUSHALL` mid-run, as a lost volume, a failover to an empty replica or an eviction policy change would. Redis never stops answering, so nothing is flagged and the backfill has nothing to add: it restores only *flagged* approvals. Every card's earlier approvals are gone from its window, and **103 approvals after the flush took their card over a limit**. The invariant checker catches it on its own (its velocity policy rule is the run's only failure: 53 count-limit and 5 daily-limit violations by its own count), which is what the control requires to pass.
+
+Money is unaffected (the balance check is in Postgres). It is the bug 14 gap again, for data loss rather than an outage. Possible fixes, both in velocity code (owner review):
+- **Rebuild on an empty window:** have the backfill (or a startup check) notice a Redis that lost its data, for example with a sentinel key written at startup and checked each pass, and then re-add every approval of the last day from Postgres, not just flagged ones. `_BACKFILL` is already idempotent per `network_request_id`, so re-adding is safe.
+- **Fail closed briefly:** treat a missing sentinel as "Redis unavailable" until the rebuild finishes, so approvals are flagged instead of silently unlimited.
+
+## Checked and fine (and one false alarm)
+
+- **`kill` loses no slot that matters here:** with `appendfsync everysec` up to a second of slots can vanish, but no card ended over its limits.
+- **False alarm, recorded because the check worked:** in the first `all` run, `stop` and `kill` failed check 5 with 10 and 79 swipe timeouts, all inside the fault window. Captures and reversals, which never touch Redis, stalled as well, and `docker compose kill` itself took 2.4 s instead of 0.5-0.9. A controlled experiment (same load, killing an unrelated container, then Redis, with a `/healthz` probe every 50 ms) showed no stall, and reruns of both scenarios passed with 0 timeouts. The stalls lined up with when I was running pyright and pytest on this same 4-vCPU box. So the cause was host CPU starvation, not the fail-open path. Keep the box otherwise idle while a chaos run is going.
+
+## Known limits
+
+- 60 s runs, one seed, one run per scenario in the final set; `stop` and `kill` also passed in two earlier runs each.
+- Container stop or kill only. A network partition that leaves connections open (no RST) is the bug bash's `blackhole` and `pause` scenarios: the 50 ms timeout and the breaker cover it the same way.
+- The 4 API processes each have their own breaker, so how long recovery takes is set by whichever process probes last.
+
+# Failure test 4: add 300 ms to Postgres
+
+A slow database is worse than a dead one in one way: nothing fails, everything just takes longer, and every request holds its thread, its connection and its load-shedding slot for that long. The test puts Toxiproxy between the api and Postgres, adds 300 ms to every packet one way, and checks that the safety mechanisms (timeouts, the network's fallback approvals and load shedding) behave. **Done when:** it prints PASS with the checker run after it. It does, in all three scenarios.
+
+## Before the test: the API had no database timeouts
+
+There was nothing on the Postgres path at all: no `connect_timeout`, no `statement_timeout` or `lock_timeout`, and `pool_timeout` was SQLAlchemy's 30 s (failure test 2 noted the connect timeout under Known limits). Added first, as settings (`settings.py`, `db.py`), with tests in `tests/integration/test_db_timeouts.py`:
+
+| Setting | Default | API in Compose | What it bounds |
+|---|---|---|---|
+| `DB_CONNECT_TIMEOUT_SECONDS` | 3 | 3 | opening a connection (TCP and the startup handshake) |
+| `DB_POOL_TIMEOUT_SECONDS` | 5 | 5 | waiting for a pooled connection |
+| `DB_LOCK_TIMEOUT_MS` | off | 2000 | each wait for a row or table lock |
+| `DB_STATEMENT_TIMEOUT_MS` | off | 5000 | each statement's run time inside Postgres |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | off | 10000 | a session idle inside an open transaction (a hung client holding row locks) |
+
+- The server-side three go in libpq's `options`, so every pooled connection has them with no extra round trip. They are off by default because the delivery worker holds a transaction open while it POSTs (up to 5 s per request); the settings refuse an idle limit shorter than `delivery_timeout_seconds`.
+- **A lock or statement timeout is a 503 with `Retry-After: 1`** (`api/errors.py`, `database timeout` in the log). Postgres cancelled one statement on a healthy connection and the whole transaction rolled back. Nothing happened, and the outcome is known, which is exactly the shed contract. (A *lost* connection stays a 500: there the outcome of a `COMMIT` is unknown, bug 16.) `authorize()` releases its velocity slot on any exception, so a timed-out swipe leaves nothing behind; the integration test sends it again and it is approved once.
+- **None of these can bound network latency.** `statement_timeout` and `lock_timeout` count time inside Postgres. A query and its answer spending 300 ms each on the wire never trip them, and the test checks that they don't.
+
+## Method
+
+- **Harness:** `chaos/pg_latency.sh [latency-300|latency-300-up|locked-cards|all]` (`--list`), with `docker-compose.pg-faults.yml`: a `postgres-proxy` in front of Postgres for the **api only**. Migrations, the workers, the simulator's reset and the invariant checker stay direct, so the checker reads the truth however slow the api's path is.
+- Each scenario is one `docker compose run --rm --no-deps simulate` with stand-in on (new `SIM_STAND_IN_LIMIT_CENTS` on the simulate service: the network approves up to $50 itself for a swipe we don't answer within 1 s, declines the rest, and sends an advice): 60 s at 8 swipes/s on 200 cards (healthy load: the box passes 12/s, `load-testing.md`).
+- **The fault**, 15 s into the swipes (after setup, whose `POST /cards` can't survive a timeout), for 20 s: `latency-300` adds 300 ms to every answer from Postgres; `latency-300-up` to every query going to it; `locked-cards` adds no latency but holds every card's row lock in one transaction for 8 s, to make `lock_timeout` fire.
+- **Verdict** (`python -m authz.simulator.pg_latency`, pure, on the host), against the run log and the api's log:
+  - **timeouts:** the network times swipes out during the fault and not before; no `database timeout` outside the fault; for `locked-cards` they must fire, each answered within 2 × `lock_timeout` + 1 s (see below); no `request failed`, no 500, no pool timeout anywhere;
+  - **fallback approvals:** the network stands in during the fault, never approves over its limit, and every stand-in's advice ends up recorded (an answer below 500);
+  - **load shedding:** at least one shed during the fault, shed p99 under 50 ms, no `/healthz` or `/readyz` ever shed;
+  - **recovery:** on-time answers again within 10 s of the fault coming off, and then at most 2% of swipe attempts late or failed (sheds after recovery are reported: the simulator's 5-15-swipe bursts shed a few on a healthy API too, before the fault as well);
+  - plus the run's own exit code: both checker passes, both delivery checks (every event delivered once).
+- **One accepted simulator failure.** At +300 ms the API serves about a tenth of its usual rate, and most advice *attempts* are shed and resent (with backoff, up to 10 times). The simulator's stand-in rule (at least half of advice attempts answered) then calls the run OVERLOADED. That rule is a proxy for "the run could still check things"; the verdict checks it directly (every advice recorded, 159-171 of 200 cards balance-checked). So the script accepts exactly that flag: an advice-side OVERLOADED with no violation, both checker passes at 0 and both delivery checks at 0. A swipe-side OVERLOADED, a violation or any other failure still fails. The result file says when it applied.
+- **Output:** `simulator-runs/chaos-pg-latency/<scenario>/` (gitignored): `result.txt`, `verdict.txt`, the api and proxy logs, and the run's own files. `latency-300-rate8` is the first, pre-calibration run, kept for the numbers below.
+
+## Runs
+
+Every row: checker passed (both passes), every event delivered once, 0 `request failed`, 0 500s, 0 pool timeouts, 0 probes shed, 0 overspending stand-ins.
+
+| Scenario | Fault | Swipe timeouts (fault) | DB timeouts during / outside | Stand-ins (approved) | Advices: attempts / shed / never recorded | Shed during the fault (server) | Shed p99 | Recovery | Cards checked | Result |
+|---|---|---|---|---|---|---|---|---|---|---|
+| latency-300 | 20.4 s | 16 of 173 sent | 4 / 0 | 177 (102) | 987 / 790 / 0 | 1,096 | 3 ms | 0.78 s | 159 of 200 | pass* |
+| latency-300-up | 20.5 s | 19 of 174 | 2 / 0 | 169 (95) | 1,017 / 827 / 0 | 1,106 | 3 ms | 0.91 s | 164 of 200 | pass* |
+| locked-cards | 9.5 s | 7 of 78 | **55** / 0, slowest 3.9 s | 65 (37) | 280 / 210 / 0 | 333 | 8 ms | 0.00 s | 171 of 200 | pass* |
+
+\* With the advice-side OVERLOADED flag accepted (19%, 18% and 24% of advice attempts answered).
+
+How to read it:
+
+- **A request at +300 ms takes about 3.35 s** on the server (`/authorizations` p50, from the api's log in `latency-300-rate8`), about 11 round trips, the count the optimization pass found. So the network gives up on every swipe that gets in, and most don't get in: 4 processes × 8 slots ÷ 3.35 s is about 9.5 requests a second for everything, against 8 swipes plus their advices, captures and reversals.
+- **Timeouts behave.** The network's 1 s fires and it stands in. The swipe timeouts in the table are the few that got a slot; the rest were shed and stood in for at once. The API's own database timeouts don't fire on latency: the 2-4 per latency run were real lock waits (a capture or advice queued behind a 3 s transaction on the same card), and none fired outside the fault. With the cards locked they fired 55 times, and each became a 503 rather than a hang.
+- **Fallback approvals behave.** The network stood in for 169-177 swipes per latency run, never over $50, and every advice was recorded in the end, every reconciliation outcome checked by the checker. None overspent (balances are $200-$2,000).
+- **Load shedding behaves.** About 1,100 requests shed per latency run, in 3 ms at p99; probes never. The critical tier's reserve got every advice through eventually, though about 80% of advice *attempts* were shed.
+- **Recovery is immediate.** Within a second of the toxic coming off, the requests holding slots finish and swipes are answered on time again; 0 late or failed after that.
+- **`locked-cards` timing:** requests answered by a lock timeout took 2.0-3.9 s. See the next finding.
+
+## Finding: `lock_timeout` bounds each wait, not the request
+
+The verdict first expected every lock-timeout 503 within `lock_timeout` + 1 s, and failed on a swipe that took 4.03 s and captures up to 3.8 s. Postgres applies `lock_timeout` to each lock wait separately. A capture, reversal or advice locks its hold and then its card (two waits); a swipe waits on its card's row and then, if a duplicate of it is mid-insert, on that row's unique key. So the bound is 2 × `lock_timeout`, and the verdict now uses that (well under `statement_timeout`, and far from the old "forever").
+
+Postgres 17's `transaction_timeout` would bound the whole transaction, but it *terminates the session* rather than cancelling. The client would see a lost connection (a 500 with unknown outcome) instead of a clean rollback (a 503), so it isn't used. If the 2× matters, lower `lock_timeout` to 1 s: past the network's 1 s a lock wait is wasted anyway.
+
+## Finding (not fixed): the API keeps working on swipes the network has abandoned
+
+Under latency every accepted swipe takes about 3.35 s, and the network gives up after 1 s and stands in. So **every swipe the API decided during the fault was decided after the network had already stood in** (at 8/s, 14 of them in 20 s: work that only produced an `approved_override` or a `matched` advice), and each held a slot for 3 s while advices, captures and reversals were shed for want of one. That is why about 80% of advice attempts were shed.
+
+Proposal for the owner (it touches the swipe path): a **swipe deadline**. Record when the request arrived (the middleware already has `started`), and in `authorize()`, before the write transaction, refuse with a 503 if more than about 900 ms has passed. Nothing has happened yet at that point (the Redis slot would need releasing, which the existing `finally` does), so it keeps the shed contract, and the network is standing in anyway. The slots it frees go to advices and captures. A test that would show it: under `latency-300`, the share of advice attempts answered should rise well above the current 18-24%, with every advice still recorded and the checker passing.
+
+## Known limits
+
+- One latency value (300 ms) at one rate. Higher latency only stretches the same picture; lower latency (under about 90 ms, where 11 round trips fit in 1 s) would test the zone where swipes are slow but still answered, which this doesn't.
+- Latency on the api's path only. The workers and the checker go direct; a slow database for the delivery worker is covered by its own timeouts (`delivery_timeout_seconds`) and by failure test 1.
+- `SIM_RATE` 8 is below the box's healthy limit, so the fault is the only cause of overload. At the simulator's default 50/s the plain run is overloaded on this box anyway (on `main` too).
+- Toxiproxy's latency toxic delays each chunk of data, not each query. A query and its answer are one chunk each here, so the model holds.
