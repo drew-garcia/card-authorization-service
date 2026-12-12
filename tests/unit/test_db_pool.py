@@ -12,6 +12,7 @@ from sqlalchemy.pool import QueuePool
 
 from authz.db import (
     METRICS_POOL_TIMEOUT_SECONDS,
+    connect_args,
     dispose_engine,
     get_engine,
     get_metrics_engine,
@@ -110,3 +111,28 @@ def test_pre_ping_is_on_by_default() -> None:
 def test_pre_ping_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DB_POOL_PRE_PING", "false")
     assert get_engine().pool._pre_ping is False  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_a_request_waits_at_most_the_pool_timeout_for_a_connection() -> None:
+    pool = get_engine().pool
+    assert isinstance(pool, QueuePool)
+    assert pool.timeout() == 5.0
+
+
+def test_by_default_only_the_connect_timeout_is_sent() -> None:
+    assert connect_args(get_settings()) == {"connect_timeout": 3}
+
+
+def test_server_side_timeouts_go_in_the_session_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DB_CONNECT_TIMEOUT_SECONDS", "4")
+    monkeypatch.setenv("DB_STATEMENT_TIMEOUT_MS", "5000")
+    monkeypatch.setenv("DB_LOCK_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", "10000")
+    get_settings.cache_clear()
+    assert connect_args(get_settings()) == {
+        "connect_timeout": 4,
+        "options": "-c statement_timeout=5000 -c lock_timeout=2000"
+        " -c idle_in_transaction_session_timeout=10000",
+    }

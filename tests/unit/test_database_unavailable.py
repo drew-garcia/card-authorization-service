@@ -19,8 +19,10 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, create_engine
 
 from authz.api.errors import (
+    DATABASE_TIMEOUT_DETAIL,
     DATABASE_UNAVAILABLE_DETAIL,
     database_unavailable_handler,
+    is_database_timeout,
     is_database_unavailable,
 )
 from authz.api.load_shedding import SHED_DETAIL
@@ -119,3 +121,54 @@ def test_the_handler_raises_what_it_does_not_recognise() -> None:
     request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
     with pytest.raises(OperationalError):
         asyncio.run(database_unavailable_handler(request, exc))
+
+
+@pytest.mark.parametrize(
+    "orig",
+    [
+        psycopg.errors.LockNotAvailable("canceling statement due to lock timeout"),
+        psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_lock_and_statement_timeouts_are_timeouts(orig: Exception) -> None:
+    assert is_database_timeout(_operational(orig))
+
+
+@pytest.mark.parametrize(
+    "orig",
+    [
+        psycopg.errors.DeadlockDetected("deadlock detected"),
+        psycopg.errors.AdminShutdown("terminating connection"),
+        psycopg.OperationalError("connection failed: Connection refused"),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_other_errors_are_not_timeouts(orig: Exception) -> None:
+    assert not is_database_timeout(_operational(orig))
+
+
+def test_a_timeout_on_a_connection_that_died_is_unavailable_not_a_timeout() -> None:
+    """The transaction's outcome is unknown then: a 500, not a 503's promise."""
+    exc = _operational(psycopg.errors.QueryCanceled("canceled"), invalidated=True)
+    assert not is_database_timeout(exc)
+    assert is_database_unavailable(exc)
+
+
+def test_a_timeout_is_a_503_with_retry_after(json_logs: Any) -> None:
+    exc = _operational(psycopg.errors.LockNotAvailable("lock timeout"))
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": []})
+    response = asyncio.run(database_unavailable_handler(request, exc))
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "1"
+    assert DATABASE_TIMEOUT_DETAIL.encode() in bytes(response.body)
+    lines = [line for line in json_logs() if line["msg"] == "database timeout"]
+    assert len(lines) == 1
+    assert lines[0]["level"] == "WARNING"
+    assert lines[0]["error"] == "LockNotAvailable"
+
+
+def test_a_timeout_is_not_mistaken_for_load_shedding_in_the_logs() -> None:
+    """Same status and promise as a shed, but a different detail, so a 503
+    can be traced to its cause."""
+    assert DATABASE_TIMEOUT_DETAIL != SHED_DETAIL

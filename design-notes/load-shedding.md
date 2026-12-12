@@ -109,6 +109,10 @@ A burst of 300 requests to a path that doesn't exist (`/nope`, a 404 with no rou
 - **Swipes:** a 503 is retried like any 5xx (or, with stand-in on, the network stands in), unchanged.
 - **Setup and final checks** (`POST /cards`, `GET /cards/{id}`, `GET /openapi.json`) go through `Sender.send_until_admitted`. A 503 is sent again, with capped backoff, up to 25 times. A timeout or a 500 is still final, because it may have created the card. Before this change, the first shed `POST /cards` ended the run in setup.
 
+## Under a slow database
+
+Failure test 4 (`chaos/pg_latency.sh`, `bugs.md`, "Failure test 4") adds 300 ms to every Postgres round trip, so each request holds its slot about 3.3 s. The cap fills, sheds in a few milliseconds, never sheds a probe, and the critical tier's reserve gets every advice recorded in the end, though most advice *attempts* are shed and resent. The swipes that do hold slots are ones the network has already given up on: see the deadline proposal there.
+
 ## Tests
 
 - `tests/unit/test_load_shedding.py`: the tiers, a quick 503 past the soft cap, the reserve, probes when full, slots freed on an exception or a disconnect, disabled, and non-HTTP scopes. A per-test timeout turns a broken middleware into a failure instead of a hang. Each mutation tried (an off-by-one in the limit, no decrement, no reserve) fails them.

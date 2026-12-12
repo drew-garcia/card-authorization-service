@@ -86,6 +86,8 @@ Done since, in the failure bug bash (`bugs.md`, "Failure bug bash", bugs 10–14
 - **The invariant checker checks this policy.** Only approvals are flagged, the event carries the same flag as the row, and the unflagged approvals stay within both limits. A lost slot, or an approval that skipped the check without its flag, fails the run.
 - **Restart time.** Redis replays its append-only file on start and answers `LOADING` until it's done. The stack now compacts the file at 8 MB, not 64 MB, so that takes well under a second instead of up to 4.
 
+Failure test 3 (`chaos/stop_redis.sh`, `bugs.md`, "Failure test 3") checks the whole policy end to end with Redis stopped, killed or flapping mid-run, including how long the limits take to come back and that clients see no errors or extra timeouts. Its `flush` control shows the one gap it found: Redis coming back *empty* restores only the flagged approvals.
+
 Still open:
 
 - **A review endpoint or report** reading the queue (`GET /authorizations?review_reason=...`), and a way to mark a flagged authorization as reviewed.

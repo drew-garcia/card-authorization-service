@@ -286,6 +286,18 @@ services:
       DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-0}
       DB_POOL_PRE_PING: ${DB_POOL_PRE_PING:-true}
+      # Server-side database timeouts (settings.py; design-notes/bugs.md,
+      # "Failure test 4"), for the API only: the workers' batches may
+      # legitimately run long. The network gives up on a swipe after 1 s,
+      # so waiting 2 s for a row lock is already wasted work: past it the
+      # transaction rolls back and the API answers 503 + Retry-After
+      # (api/errors.py). A swipe's statements take milliseconds, so 5 s is
+      # a backstop for a runaway query. 10 s idle in a transaction means a
+      # hung request holding row locks; it must outlast a delivery's 5 s
+      # HTTP timeout (the settings refuse less).
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-5000}
+      DB_LOCK_TIMEOUT_MS: ${DB_LOCK_TIMEOUT_MS:-2000}
+      DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: ${DB_IDLE_IN_TRANSACTION_TIMEOUT_MS:-10000}
       # GC freeze after startup (src/authz/main.py); false only to compare.
       GC_FREEZE_AT_STARTUP: ${GC_FREEZE_AT_STARTUP:-true}
     tmpfs:
@@ -412,6 +424,11 @@ services:
       SIM_RATE: ${SIM_RATE:-}
       SIM_CARDS: ${SIM_CARDS:-}
       SIM_MIGRATIONS_BASE: ${SIM_MIGRATIONS_BASE:-}
+      # Set (in cents): the network stands in for a swipe we don't answer
+      # within 1 s, approving up to this amount and sending an advice, as
+      # simulate-stand-in does but without its Toxiproxy in front of the
+      # API. chaos/pg_latency.sh uses it. Empty: off, as before.
+      SIM_STAND_IN_LIMIT_CENTS: ${SIM_STAND_IN_LIMIT_CENTS:-}
       HOST_UID: ${HOST_UID:-1000}
       HOST_GID: ${HOST_GID:-1000}
     volumes:
@@ -431,7 +448,8 @@ services:
         --api-url http://api:8000 --receiver-url http://receiver:9000 --repo /repo
         --seconds "$$SIM_SECONDS" --seed "$$SIM_SEED" --out simulator-runs/compose
         $${SIM_RATE:+--rate "$$SIM_RATE"} $${SIM_CARDS:+--cards "$$SIM_CARDS"}
-        $${SIM_MIGRATIONS_BASE:+--migrations-base "$$SIM_MIGRATIONS_BASE"};
+        $${SIM_MIGRATIONS_BASE:+--migrations-base "$$SIM_MIGRATIONS_BASE"}
+        $${SIM_STAND_IN_LIMIT_CENTS:+-- --stand-in-limit-cents "$$SIM_STAND_IN_LIMIT_CENTS"};
         status=$$?;
         chown -R "$$HOST_UID:$$HOST_GID" simulator-runs/compose 2>/dev/null;
         exit $$status
