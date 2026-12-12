@@ -32,6 +32,33 @@ class Settings(BaseSettings):
     # Redis call), so this is two extra round trips per swipe.
     db_pool_pre_ping: bool = True
 
+    # Timeouts on the Postgres path (design-notes/bugs.md, "Failure test 4").
+    # Without them a slow or unreachable database holds a request, its
+    # load-shedding slot and its pooled connection for as long as it likes.
+    #
+    # How long a new connection may take to open (libpq's connect_timeout,
+    # whole seconds; libpq treats anything under 2 as 2). Every process.
+    db_connect_timeout_seconds: int = Field(default=3, ge=2)
+    # How long a request waits for a free pooled connection before it fails.
+    # SQLAlchemy's default is 30 s, far past the network's 1 s. Every process.
+    db_pool_timeout_seconds: float = Field(default=5.0, gt=0)
+    # Server-side limits, sent as session settings when a connection opens.
+    # None (the default) leaves Postgres's own default: no limit. Compose
+    # sets them for the API only (docker-compose.yml): the workers run long
+    # batches on purpose, and the tests keep the old behaviour.
+    # - statement_timeout: Postgres cancels one statement running longer.
+    # - lock_timeout: it gives up waiting for one row or table lock.
+    # - idle_in_transaction_session_timeout: it ends a session that sat in
+    #   an open transaction, sending nothing, this long (a client that hung
+    #   or died mid-transaction, still holding its row locks).
+    # Either of the first two rolls the transaction back, and the API
+    # answers 503 with Retry-After (api/errors.py): nothing was done.
+    # None of them can bound network latency: they count time inside
+    # Postgres, not the time a query or its answer spends on the wire.
+    db_statement_timeout_ms: int | None = Field(default=None, gt=0)
+    db_lock_timeout_ms: int | None = Field(default=None, gt=0)
+    db_idle_in_transaction_timeout_ms: int | None = Field(default=None, gt=0)
+
     # Hold expiry (see workers/hold_expiry.py). A pending hold older than
     # hold_expiry_seconds is expired and its cents go back to the card. 7 days
     # is a common network default for how long an authorization stays valid.
@@ -163,6 +190,21 @@ class Settings(BaseSettings):
             raise ValueError(
                 "load_shed_reserved_slots must be less than max_in_flight_requests, "
                 "or every new swipe would be shed"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _idle_timeout_outlasts_a_delivery(self) -> Self:
+        # A delivery batch keeps its transaction open, sending no SQL, while
+        # it POSTs to the customer (up to delivery_timeout_seconds per
+        # request). An idle-in-transaction limit shorter than that would end
+        # the session under a healthy worker that is just waiting on HTTP.
+        idle = self.db_idle_in_transaction_timeout_ms
+        if idle is not None and idle <= self.delivery_timeout_seconds * 1000:
+            raise ValueError(
+                "db_idle_in_transaction_timeout_ms must be longer than "
+                "delivery_timeout_seconds, or a delivery batch waiting on a "
+                "slow endpoint would lose its session"
             )
         return self
 

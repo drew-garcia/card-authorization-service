@@ -32,6 +32,11 @@ def _no_worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "LOAD_SHEDDING_ENABLED",
         "MAX_IN_FLIGHT_REQUESTS",
         "LOAD_SHED_RESERVED_SLOTS",
+        "DB_CONNECT_TIMEOUT_SECONDS",
+        "DB_POOL_TIMEOUT_SECONDS",
+        "DB_STATEMENT_TIMEOUT_MS",
+        "DB_LOCK_TIMEOUT_MS",
+        "DB_IDLE_IN_TRANSACTION_TIMEOUT_MS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -181,3 +186,49 @@ def test_load_shedding_limits_are_refused_when_nonsense(
     monkeypatch.setenv("LOAD_SHED_RESERVED_SLOTS", reserved)
     with pytest.raises(ValidationError):
         _settings()
+
+
+def test_database_timeout_defaults() -> None:
+    """Connect and pool waits are bounded everywhere; the server-side limits
+    are off unless set (Compose sets them for the API only)."""
+    s = _settings()
+    assert s.db_connect_timeout_seconds == 3
+    assert s.db_pool_timeout_seconds == 5.0
+    assert s.db_statement_timeout_ms is None
+    assert s.db_lock_timeout_ms is None
+    assert s.db_idle_in_transaction_timeout_ms is None
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("DB_CONNECT_TIMEOUT_SECONDS", "1"),  # libpq would quietly make it 2
+        ("DB_POOL_TIMEOUT_SECONDS", "0"),
+        ("DB_STATEMENT_TIMEOUT_MS", "0"),  # 0 means "no limit" to Postgres
+        ("DB_LOCK_TIMEOUT_MS", "-5"),
+    ],
+)
+def test_database_timeouts_are_refused_when_nonsense(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError):
+        _settings()
+
+
+@pytest.mark.parametrize("idle_ms", ["1000", "5000"])
+def test_an_idle_timeout_a_delivery_could_outlast_is_refused(
+    monkeypatch: pytest.MonkeyPatch, idle_ms: str
+) -> None:
+    """A delivery batch sits idle in its transaction while it sends (up to
+    delivery_timeout_seconds, 5 s by default)."""
+    monkeypatch.setenv("DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", idle_ms)
+    with pytest.raises(ValidationError):
+        _settings()
+
+
+def test_an_idle_timeout_longer_than_a_delivery_is_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", "10000")
+    assert _settings().db_idle_in_transaction_timeout_ms == 10_000

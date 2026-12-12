@@ -2,11 +2,12 @@
 
 import threading
 from collections.abc import Iterator
+from typing import Any
 
 from sqlalchemy import Engine
 from sqlmodel import Session, create_engine
 
-from authz.settings import get_settings
+from authz.settings import Settings, get_settings
 from authz.tracing import instrument_engine
 
 _engine: Engine | None = None
@@ -18,6 +19,31 @@ _engine_lock = threading.Lock()
 METRICS_POOL_SIZE = 1
 METRICS_MAX_OVERFLOW = 1
 METRICS_POOL_TIMEOUT_SECONDS = 1.0
+
+
+def connect_args(settings: Settings) -> dict[str, Any]:
+    """What psycopg is told when it opens each connection (the timeouts).
+
+    connect_timeout bounds the TCP connect and Postgres's startup
+    handshake. The server-side limits go in `options`, the libpq parameter
+    that runs `SET name = value` for the session as it starts, so every
+    pooled connection has them without an extra round trip per request.
+    Values are milliseconds (Postgres reads a bare number as ms).
+    """
+    args: dict[str, Any] = {"connect_timeout": settings.db_connect_timeout_seconds}
+    session_settings = {
+        "statement_timeout": settings.db_statement_timeout_ms,
+        "lock_timeout": settings.db_lock_timeout_ms,
+        "idle_in_transaction_session_timeout": settings.db_idle_in_transaction_timeout_ms,
+    }
+    options = " ".join(
+        f"-c {name}={value}"
+        for name, value in session_settings.items()
+        if value is not None
+    )
+    if options:
+        args["options"] = options
+    return args
 
 
 def get_engine() -> Engine:
@@ -43,12 +69,14 @@ def get_engine() -> Engine:
                 # pool_size and max_overflow: see the comment on them in
                 # settings.py. A request waiting for a connection holds no row
                 # locks yet, so waiting can't deadlock; it gives up after
-                # pool_timeout (30 s by default).
+                # pool_timeout (settings.db_pool_timeout_seconds).
                 _engine = create_engine(
                     settings.database_url,
                     pool_pre_ping=settings.db_pool_pre_ping,
                     pool_size=settings.db_pool_size,
                     max_overflow=settings.db_max_overflow,
+                    pool_timeout=settings.db_pool_timeout_seconds,
+                    connect_args=connect_args(settings),
                 )
                 # A span per SQL statement. Listeners on this engine only;
                 # they cost nothing while tracing is off (no provider).
@@ -77,12 +105,14 @@ def get_metrics_engine() -> Engine:
     if _metrics_engine is None:
         with _engine_lock:
             if _metrics_engine is None:
+                settings = get_settings()
                 _metrics_engine = create_engine(
-                    get_settings().database_url,
+                    settings.database_url,
                     pool_pre_ping=True,
                     pool_size=METRICS_POOL_SIZE,
                     max_overflow=METRICS_MAX_OVERFLOW,
                     pool_timeout=METRICS_POOL_TIMEOUT_SECONDS,
+                    connect_args=connect_args(settings),
                 )
                 instrument_engine(_metrics_engine)
     return _metrics_engine
