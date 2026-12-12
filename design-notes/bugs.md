@@ -474,3 +474,91 @@ That is a delivery-semantics decision for the owner, so it isn't changed here.
 - 60 s runs, one seed, one kill each. The verdict allows one redelivery per event per kill, so repeated kills in one run would also be judged correctly, but none were run.
 - A `docker kill` closes the worker's TCP connections cleanly (the kernel sends FIN), so Postgres notices at once. A host that loses power or its network doesn't; that is the pause finding again, made worse by keepalives being off.
 - The receiver is one process and keeps its dedupe set in memory. A real consumer must record the event id in the same transaction as the event's effect, or its own crash duplicates effects.
+
+# Failure test 2: restart Postgres under load
+
+Every swipe needs Postgres, so while it is gone the API can only fail. What matters is what happens around that: money stays correct (a transaction cut off mid-way, even at `COMMIT`, must leave no trace or a whole one), the API serves again by itself as soon as Postgres is back, and no request after that meets a connection the restart killed. `DB_POOL_PRE_PING` was already on (`settings.py`, kept by the optimization pass), but only `tests/integration/test_pool_reconnect.py` had tested it, with `pg_terminate_backend` rather than a real restart. **Done when:** the invariant checker passes and the recovery time is recorded. It does, in all seven scenarios; recovery time (Postgres ready → API serving) is **0.11-0.31 s** for a restart.
+
+## Method
+
+- **Harness:** `chaos/restart_postgres.sh [restart|stop|kill|pause|restart-no-preping|idle-restart|idle-restart-no-preping|all]` (`--list`). The five load scenarios are each one `docker compose run --rm --no-deps simulate`: 60 s at 10 swipes/s on 200 cards, then both invariant checker passes and both delivery waits. 10/s, not failure test 1's 20/s: at 20/s this box sheds and times out on its own every 30-40 s (the k6 baseline passes 12/s), and that noise landed in the measurement.
+- **The fault**, 20 s in: `restart` is `docker compose restart postgres` (a fast shutdown: active transactions aborted, then start); `stop` keeps it down 10 s; `kill` is SIGKILL then start (crash recovery replays WAL); `pause` freezes it 10 s with every connection open.
+- **Three moments:** the fault; the container back; and **Postgres ready**, taken from its own log line "database system is ready to accept connections" (to the millisecond; a `pg_isready` poll through `compose exec` landed 0.2-0.8 s late). For `pause`, ready is the unpause.
+- **Recovery verdict** (`python -m authz.simulator.pg_recovery`, pure, on the host) lines the simulator's run log up with those moments. An attempt's send time is `ts - latency_ms` (the recorder writes `ts` after the response).
+  - **Recovery time:** Postgres ready → the first answer to a request sent after the outage's last failure. At most 5 s (`MAX_LAG`).
+  - **Outage seen by clients:** fault → the same moment.
+  - **Stale connections:** any request *sent* more than 0.5 s after ready that failed with a 5xx or a connection error fails the run (the controls only report it).
+  - A 503 is load shedding and isn't a failure. Outside the outage a client timeout is reported, not failed: it is the box short of CPU, which the simulator's own overload rule judges.
+- **Delivery verdict:** `python -m authz.simulator.chaos --mode restart`: no event lost, no effect duplicated. A delivery whose `COMMIT` the restart cut off is resent (allowed, bounded as for a kill, not required).
+- **Pre-ping A/B:** see "What pre-ping buys" below for why the idle pair exists.
+- **Output:** `simulator-runs/chaos-postgres/<scenario>/` (gitignored): `result.txt`, `recovery.txt`, `readyz.log` (a `/readyz` poll every 0.1 s), the api, delivery and postgres logs, and the simulate run's own files.
+
+## Runs
+
+Before bug 16's fix, then after it. Every row: invariant checker passed (both passes), 0 events lost, 0 effects duplicated.
+
+| Scenario | Postgres down | Recovery time (ready → serving) | Outage seen by clients | /readyz back after ready | Failed (fault → ready) | Failed after ready | Redelivered | Result |
+|---|---|---|---|---|---|---|---|---|
+| restart (20/s, first run) | 2.95 s | 1.36 s | 4.31 s | 0.07 s | 500 ×91, ReadError ×35, timeout ×27 | timeout ×20 (load) | 5 | pass (after rejudging, see Method) |
+| restart | 1.77 s | 0.59 s | 2.36 s | 0.11 s | 500 ×54, ReadError ×4, timeout ×6 | 0 | 0 | pass |
+| stop | 11.76 s | 0.18 s | 11.94 s | 0.01 s | 500 ×487, ReadError ×13, timeout ×1 | 0 | 1 | pass |
+| kill | 2.44 s | 0.15 s | 2.59 s | 0.10 s | 500 ×95, ReadError ×7, timeout ×3 | 0 | 0 | pass |
+| pause | 10.5 s (frozen) | 0.0 s* | 11.16 s | 0.0 s | timeout ×24 (+577 shed) | 0 | 0 | pass |
+| restart-no-preping | 1.27 s | 0.38 s | 1.65 s | 0.54 s | 500 ×44, timeout ×2 | 0 | 0 | pass |
+| **after the fix:** restart | 1.46 s | **0.13 s** | 1.60 s | 0.02 s | 500 ×60, timeout ×2 | 0 | 0 | pass |
+| restart (rerun) | 0.98 s | **0.11 s** | 1.09 s | - | 500 ×22, timeout ×1 | 0 | 0 | pass |
+| restart (rerun) | 1.03 s | **0.31 s** | 1.35 s | - | 500 ×30, timeout ×2 | 0 | 0 | pass |
+| stop | 11.44 s | 0.14 s | 11.58 s | 0.0 s | 500 ×502 | 0 | 0 | pass |
+| kill | 1.52 s | 0.13 s | 1.64 s | 0.02 s | 500 ×62 | 0 | 0 | pass |
+| pause | 10.5 s (frozen) | 0.54 s | 11.04 s | 0.0 s | timeout ×28 (+604 shed) | 0 | 0 | pass |
+| restart-no-preping | 1.04 s | 0.22 s | 1.27 s | 0.31 s | 500 ×4 | 0 | 0 | pass |
+
+\* Measured against the late `pg_isready` poll in that run; the unpause time is used from then on (the after-fix 0.54 s).
+
+| Idle pair: restart with the API idle, then 400 × `GET /cards/<unknown>` | Pre-ping | Failed after Postgres was back |
+|---|---|---|
+| idle-restart (before / after the fix) | on | **0 / 0** of 400 |
+| idle-restart-no-preping (before / after the fix) | off | **4 / 4** of 400 (500s) |
+
+How to read it:
+
+- **The API recovers by itself, about as fast as Postgres does.** In every scenario the first request after Postgres was ready was served, within 0.1-0.6 s (one simulator interval or so at 10/s), and `/readyz` turned 200 within 0.1 s. Nothing needed a restart. The client-visible outage is Postgres's own downtime plus that.
+- **No request failed after Postgres was ready**, in any judged run: every 500 was *sent* while Postgres was down or shutting down (some answered just after, with latencies of 0.2-0.9 s).
+- **Money stayed correct across cut transactions.** Postgres's fast shutdown aborted transactions mid-statement, including a `COMMIT` (its log: `STATEMENT: COMMIT` on a terminated backend). Both checker passes held all 7 invariants after every run, and the run-log checks found no answer that disagreed with the database: the simulator retried each 5xx with the same network ID, and idempotency replayed whatever had committed.
+- **Webhooks:** 0 lost everywhere. Two runs resent one or five events: a delivery batch whose `COMMIT` the restart cut off after the customer's 2xx. Each was applied once.
+- **`pause` is absorbed by load shedding.** With Postgres frozen, the first requests in each process hung on their connections and held all 8 in-flight slots; every other request got an immediate 503 (about 600). The 24-28 client timeouts are those first requests. On unpause the hung ones finished normally (no 500s at all), and the API served at once.
+
+## What pre-ping buys
+
+The load-scenario control (`restart-no-preping`) **also had zero failures after ready**. Under steady load every API process meets a dead connection *during* the outage, and SQLAlchemy then invalidates that process's whole pool (every connection checked out before the error is discarded at its next checkout). By the time Postgres is back, the pools are already clean. Pre-ping only matters for a process that served nothing while Postgres was away, and with 4 workers at 10/s that never happens.
+
+So the idle pair tests it directly: fill the pools with a burst, restart Postgres while nothing calls the API, then send 400 requests. **Without pre-ping, exactly 4 failed, one per uvicorn worker**: each process's first checkout got a dead connection, the error invalidated its pool, and its next request connected afresh. With pre-ping: 0. That is the case it exists for: a restart or failover during a quiet period (a night, or a process that was idle), where the first swipe after it would otherwise get a 500. Two round trips per swipe (the optimization pass found no measurable cost), so it stays on.
+
+## Bug 16: a lost database connection made uvicorn drop the client's connection
+
+**Symptom.** During every restart, besides the expected 500s, the simulator got `ReadError`s: the server closed the connection without an answer. There were 4-13 per outage at 10/s and 35 at 20/s, all while Postgres was down. Each also left two tracebacks in the API log ("request failed" and uvicorn's "Exception in ASGI application"), so a 12 s outage logged about 1,000 tracebacks.
+
+**Cause.** A database error escaped the route. `RequestIdMiddleware` sends a bare 500 and re-raises, so uvicorn sees the exception. Because the response had already started, uvicorn closes the connection instead of answering it. The client (httpx, like a network's connection pool) had already picked that keep-alive connection for its next request, and that request failed at the transport level. It never reached the app, so nothing was done twice, but every failed request cost a second failure and a reconnect.
+
+**Fix.** `api/errors.py`: an exception handler for SQLAlchemy's `OperationalError` that recognises a lost database. That means a connection SQLAlchemy saw die, a psycopg error with no SQLSTATE (refused, name not resolved, closed unexpectedly: all client-side), class 08, or Postgres's shutdown codes 57P01-57P03. It answers with a JSON 500 `{"detail": "database unavailable, retry later"}` and `Retry-After: 1`, and logs one WARNING line with the error class and SQLSTATE. Anything else (a deadlock, a lock or statement timeout: errors from a healthy database, possibly bugs) is re-raised and handled as before. After the fix: **0 ReadErrors and 0 tracebacks** in every scenario. **Test.** `tests/unit/test_database_unavailable.py`: a request against an unreachable database gets the handled 500 with Retry-After and one WARNING; each error the restart runs raised is recognised; deadlock, lock timeout and statement timeout are not and are re-raised.
+
+**Why 500 and not 503.** A 503 would be the textbook status, and the plan said so. But in this service a 503 means *shed: nothing was done, sending it again is always safe* (`api/load_shedding.py`). The simulator relies on that and resends a 503'd `POST /cards`, which has no idempotency key. A connection lost at `COMMIT` leaves the outcome unknown, and a 500 already says exactly that to a network: retry with the same network ID, and the idempotency key sorts it out. A distinct 503 would need a second contract ("unavailable, outcome unknown"). That is a call for the owner, not this fix.
+
+## Finding (not fixed): a velocity slot is released when COMMIT fails after committing
+
+In `authorize()` (`services/authorizations.py`), `verdict.approved` is set only after `session.commit()` returns. If the connection drops *during* `COMMIT` after Postgres has made the commit durable, which this test's fast shutdown can produce, `commit()` raises. The `finally` then sees `approved` false and releases the card's Redis slot. The network retries with the same `network_request_id`, takes the `_find` → `_replay` fast path and never reserves again. The approval stands but is missing from the card's velocity window. It isn't flagged `velocity_unchecked`, so the backfill won't add it back either. Money is unaffected: velocity limits under-count by one approval per such swipe until it leaves the window.
+
+It is rare: it needs the connection to drop in the instant between the commit's WAL flush and its reply. The runs above don't measure it: nothing compares Redis windows with approvals. It is in the owner's correctness core, so it isn't changed here. A test that would catch it: in an integration test, wrap the session so `commit()` commits and then raises `OperationalError`, call `authorize()` and expect the error, then assert the card's window still holds the swipe's slot (and that a retry replays the approval). Possible fixes: on a commit error, check whether the row exists before releasing; or have the fast path re-reserve an approved swipe's slot idempotently (`reserve` is already keyed by `network_request_id`).
+
+## Checked and fine
+
+- **Workers ride it out.** Delivery threads catch the error, log "delivery batch failed; retrying next interval" and try again 1 s later. That is 6-167 log lines per outage (each thread once a second), noisy but bounded, and the backlog drained in every run. Hold expiry's loop catches the error the same way and retries after its interval (from the code; its log wasn't collected). No worker container exited in any run: each scenario's `compose up --wait` found them all healthy.
+- **`/readyz` tracks Postgres closely:** 503 within 0.2-0.6 s of the fault, 200 within 0.1 s of ready. The compose healthcheck (every 5 s, 5 retries) needs about 25 s of failures to mark the API unhealthy, longer than any outage here; and Compose doesn't restart unhealthy containers anyway, which is right: restarting the API wouldn't help.
+- **Kill (crash recovery)** took no longer than a clean restart here: WAL replay of a few seconds of swipes is quick.
+- **Pools rebuild themselves.** No run needed `dispose_engine()` or an API restart: after the outage, requests ran at the pre-fault rate with no failures to the end of the run.
+
+## Known limits
+
+- **No connect timeout.** The engine sets no `connect_timeout` and Postgres has no TCP keepalives. In `pause`, the requests that hung were on connections already open (nothing logged a connect failure); but a process that needs a *new* connection while Postgres is unreachable without a RST (a frozen host, a network partition, a security group change) would wait for the kernel's TCP connect timeout, about 2 minutes. Load shedding keeps such waits from piling up (they hold slots, the rest are shed). No run showed it, so no setting was added. A `connect_timeout` of a few seconds in `DATABASE_URL`, or a setting, is the fix when it matters.
+- 60 s runs, one seed, one fault each; three `restart` runs, one of every other scenario per configuration. The restart is a local container restart: a managed failover (DNS change, a new primary) adds its own delay before "ready", which this doesn't model.
+- Recovery time resolution is the simulator's interval (0.1 s at 10/s) and the run log's millisecond timestamps; "ready" is Postgres's own log line, so it is the moment it *accepted* connections, not the moment the API could reach it through Docker's DNS.

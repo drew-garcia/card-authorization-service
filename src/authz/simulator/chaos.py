@@ -21,7 +21,10 @@ and may not change:
   fault, and no more than the killed workers could have had in flight
   (`--max-resend`). With no duplicate at all the kill missed, and the run
   proves nothing: that fails too. pause: a frozen worker resumes and
-  commits what it sent, so nothing may arrive twice.
+  commits what it sent, so nothing may arrive twice. restart (Postgres was
+  restarted, chaos/restart_postgres.sh): a worker whose COMMIT was cut off
+  resends its batch, so redelivery is allowed, within the same bounds as a
+  kill, but not required: a restart between batches resends nothing.
 - Each target worker delivered again after it came back.
 
 Exit codes as for the stack check: 0 pass, 1 a check failed, 2 couldn't run.
@@ -36,7 +39,7 @@ from typing import Any, Literal
 
 import httpx
 
-Mode = Literal["kill", "pause"]
+Mode = Literal["kill", "pause", "restart"]
 
 
 @dataclass(frozen=True)
@@ -150,8 +153,8 @@ def judge(
         problems.append(f"{receiver['bad_signatures']} deliveries had bad signatures")
     # Did the fault hit a batch, and was the damage bounded?
     redelivered = total - unique
-    if mode == "kill":
-        if redelivered == 0:
+    if mode in ("kill", "restart"):
+        if mode == "kill" and redelivered == 0:
             problems.append(
                 "INCONCLUSIVE: nothing was redelivered, so no kill landed "
                 "mid-batch (raise DELAY_MS, or rerun)"
@@ -187,7 +190,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
     v = sub.add_parser("verdict", help="check a chaos run against the database")
     v.add_argument("--receiver-url", required=True)
-    v.add_argument("--mode", choices=["kill", "pause"], required=True)
+    v.add_argument("--mode", choices=["kill", "pause", "restart"], required=True)
     v.add_argument("--faults", type=int, required=True)
     v.add_argument("--max-resend", type=int, required=True)
     v.add_argument("--target-host", action="append", default=[])

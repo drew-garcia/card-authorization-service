@@ -39,6 +39,8 @@
 
 set -uo pipefail
 
+# The script's own path, absolute: --help reads it after the cd below.
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
 
 SIM_SECONDS="${SIM_SECONDS:-60}"
@@ -266,7 +268,7 @@ case "${1:-kill}" in
         for s in "${SCENARIOS[@]}"; do printf '%-10s %s\n' "${s%%|*}" "${s#*|}"; done
         exit 0 ;;
     -h|--help)
-        sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,35p' "$SELF" | sed 's/^# \{0,1\}//'
         exit 0 ;;
 esac
 selected=("${@:-kill}")
