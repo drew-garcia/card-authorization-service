@@ -424,6 +424,11 @@ services:
       SIM_RATE: ${SIM_RATE:-}
       SIM_CARDS: ${SIM_CARDS:-}
       SIM_MIGRATIONS_BASE: ${SIM_MIGRATIONS_BASE:-}
+      # Set (in cents): the network stands in for a swipe we don't answer
+      # within 1 s, approving up to this amount and sending an advice, as
+      # simulate-stand-in does but without its Toxiproxy in front of the
+      # API. chaos/pg_latency.sh uses it. Empty: off, as before.
+      SIM_STAND_IN_LIMIT_CENTS: ${SIM_STAND_IN_LIMIT_CENTS:-}
       HOST_UID: ${HOST_UID:-1000}
       HOST_GID: ${HOST_GID:-1000}
     volumes:
@@ -443,7 +448,8 @@ services:
         --api-url http://api:8000 --receiver-url http://receiver:9000 --repo /repo
         --seconds "$$SIM_SECONDS" --seed "$$SIM_SEED" --out simulator-runs/compose
         $${SIM_RATE:+--rate "$$SIM_RATE"} $${SIM_CARDS:+--cards "$$SIM_CARDS"}
-        $${SIM_MIGRATIONS_BASE:+--migrations-base "$$SIM_MIGRATIONS_BASE"};
+        $${SIM_MIGRATIONS_BASE:+--migrations-base "$$SIM_MIGRATIONS_BASE"}
+        $${SIM_STAND_IN_LIMIT_CENTS:+-- --stand-in-limit-cents "$$SIM_STAND_IN_LIMIT_CENTS"};
         status=$$?;
         chown -R "$$HOST_UID:$$HOST_GID" simulator-runs/compose 2>/dev/null;
         exit $$status

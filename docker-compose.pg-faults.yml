@@ -1,0 +1,40 @@
+# Overlay for failure test 4 (design-notes/bugs.md, "Failure test 4"): puts
+# a Toxiproxy between the API and Postgres, so a run can add latency to the
+# API's queries alone.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.pg-faults.yml up -d --wait
+#   chaos/pg_latency.sh                 # does that for you, then the test
+#
+# Only the api goes through the proxy. Migrations, the delivery and hold
+# expiry workers, the simulator's reset and the invariant checker keep
+# talking to Postgres directly: the test is about the swipe path, and the
+# checker must read the truth however slow the API's path is. Compose
+# merges maps key by key, so the api keeps everything else it has. Without
+# this file the stack talks to Postgres directly, as before. It is separate
+# from docker-compose.faults.yml (Redis), so neither test changes the other.
+
+services:
+  # Proxy "postgres" listens on 5432 and forwards to postgres:5432
+  # (docker/toxiproxy/postgres-proxies.json). Its control API (8474) is how
+  # chaos/pg_latency.sh adds and removes toxics, through `docker compose
+  # exec`. Nothing is published to the host.
+  postgres-proxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0", "-config=/config/postgres-proxies.json"]
+    volumes:
+      - ./docker/toxiproxy:/config:ro
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
+  api:
+    environment:
+      DATABASE_URL: postgresql+psycopg://authz:${POSTGRES_PASSWORD:-authz}@postgres-proxy:5432/authz_stack
+    depends_on:
+      postgres-proxy:
+        condition: service_healthy
