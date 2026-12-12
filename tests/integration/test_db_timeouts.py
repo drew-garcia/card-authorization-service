@@ -211,7 +211,9 @@ def silent_server() -> Iterator[int]:
 def test_connect_timeout_gives_up_on_a_server_that_never_answers(
     silent_server: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@127.0.0.1:1/x")
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql+psycopg://user:pass@127.0.0.1:1/none"
+    )
     get_settings.cache_clear()
     try:
         args = connect_args(get_settings())
@@ -219,7 +221,7 @@ def test_connect_timeout_gives_up_on_a_server_that_never_answers(
         get_settings.cache_clear()
     assert args["connect_timeout"] == 3
     silent = create_engine(
-        f"postgresql+psycopg://u:p@127.0.0.1:{silent_server}/x",
+        f"postgresql+psycopg://user:pass@127.0.0.1:{silent_server}/none",
         connect_args=args,
     )
     started = time.monotonic()
