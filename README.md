@@ -810,7 +810,7 @@ the Alembic migrations on every run and empty the tables after each test.
 
 I'm learning Python and backend engineering by building this, with a coding agent
 (Claude Code) doing much of the typing. Every task ends with a short entry in
-[design-notes/agent-log.md](design-notes/agent-log.md), 34 of them so far. This
+[design-notes/agent-log.md](design-notes/agent-log.md), 35 of them so far. This
 section is what that log taught me.
 
 **The split.** I write the correctness core: anything that locks rows, changes a
