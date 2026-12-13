@@ -20,11 +20,15 @@
 #                    run, as the API's own metrics saw them
 #   results.md       the tables (uv run simulator-report <folder>)
 #
-# Sizing (design-notes/results-100k.md):
-#   - a card runs dry after about 30 approvals, so --cards is about
-#     rate x seconds / 30;
-#   - the velocity limits are raised so they don't decline most swipes, but
-#     --velocity-max (default 10 per 10 minutes) still trips on bursts.
+# Sizing (design-notes/results-100k.md). The default --cards meets two
+# limits, whichever needs more cards:
+#   - funding: a card runs dry after about 30 approvals, so at least
+#     rate x seconds / 30 cards;
+#   - velocity: --velocity-max approvals per card per 10 minutes (default
+#     10, raised from 5). An average card should see a third of that per
+#     window, so at least rate x 600 x 3 / velocity-max cards; then only hot
+#     cards with bursts trip it. A 10-minute run sized by funding alone
+#     packs 30 swipes per card into one window: 63% velocity_exceeded.
 # The limits are put on the compose run itself, which recreates the api
 # with them (design-notes/velocity-limits.md); the api is recreated again
 # with the defaults afterwards.
@@ -82,8 +86,8 @@ for pair in "rate:$rate" "seconds:$seconds" "velocity-max:$velocity_max" \
     fi
 done
 if [[ -z "$cards" ]]; then
-    # About 30 approvals empty a card (see above); round up.
-    cards=$(python3 -c "import math; print(max(100, math.ceil($rate * $seconds / 30)))")
+    # The larger of the funding and velocity sizes (see above), rounded up.
+    cards=$(python3 -c "import math; print(max(100, math.ceil($rate * $seconds / 30), math.ceil($rate * 600 * 3 / $velocity_max)))")
 fi
 
 cd "$(dirname "$0")/.."
