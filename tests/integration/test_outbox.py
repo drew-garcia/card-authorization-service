@@ -6,6 +6,7 @@ a commit that Postgres itself refuses after every row is written; and an event
 write that fails part way, which must undo the balance change as well.
 """
 
+import json
 from collections.abc import Callable, Iterator
 from typing import Any
 from uuid import UUID, uuid4
@@ -533,3 +534,47 @@ def _decided() -> AuthorizationDecided:
         decision="declined",
         decline_reason="card_not_found",
     )
+
+
+@pytest.mark.parametrize(
+    ("event_type", "key", "value"),
+    [
+        ("authorization.captured", "capture_id", str(uuid4())),
+        ("authorization.reversed", "reversal_id", str(uuid4())),
+        ("authorization.expired", "hold_id", str(uuid4())),
+        ("authorization.advised", "advice_record_id", str(uuid4())),
+        # Not a UUID at all: reported as missing, not a crash of the check.
+        ("authorization.captured", "capture_id", "not-a-uuid"),
+    ],
+)
+def test_invariants_report_an_event_about_a_missing_capture_reversal_hold_or_advice(
+    engine: Engine,
+    make_card: MakeCard,
+    make_hold: MakeHold,
+    event_type: str,
+    key: str,
+    value: str,
+) -> None:
+    """Each event type's lookup (the joins in invariants._OUTBOX_CHECKS)."""
+    authorization_id = make_hold(make_card(BALANCE_CENTS), HOLD_CENTS, 0)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO outbox_events (id, aggregate_type, aggregate_id, "
+                "event_type, payload) VALUES (:id, 'authorization', :agg, :type, "
+                "CAST(:payload AS jsonb))"
+            ),
+            {
+                "id": uuid4(),
+                "agg": authorization_id,
+                "type": event_type,
+                "payload": json.dumps({key: value}),
+            },
+        )
+
+    with Session(engine) as s:
+        problems = check_invariants(s)
+    # Only the orphan: the hold's own decision event still finds its row.
+    [problem] = problems
+    assert problem.startswith("outbox: event ")
+    assert problem.endswith("describes a change that doesn't exist")
