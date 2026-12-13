@@ -27,6 +27,8 @@ from typing import Any, Literal, Self
 # duplicate_*: the network sending the same request again on purpose.
 # advice: the network's stand-in decision, sent after it stood in.
 # health, card, balance: the simulator's own setup and final checks.
+# resend: after the run, a request that never got an answer, sent again
+# with its network ID and body until it does (Simulation.reconcile).
 Kind = Literal[
     "swipe",
     "duplicate_swipe",
@@ -39,6 +41,7 @@ Kind = Literal[
     "health",
     "card",
     "balance",
+    "resend",
 ]
 
 

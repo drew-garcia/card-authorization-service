@@ -43,8 +43,23 @@ SETUP_CONCURRENCY = 20
 SETUP_SHED_ATTEMPTS = 25
 # httpx clients the requests are spread over (see ShardedClient).
 CLIENT_SHARDS = 8
-# All final balance reads together must finish within this.
-FINAL_CHECK_SECONDS = 20.0
+# Sends of one unanswered request after the run (each one admitted past
+# shedding, with the setup timeout) before its card is given up on.
+RECONCILE_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class Outstanding:
+    """A request that may still need an answer after the run: everything
+    needed to send it again with the same network ID and body."""
+
+    path: str
+    body: dict[str, Any]
+    card: int
+    # Swipes only: the amount the card's book is debited if it's approved.
+    amount_cents: int = 0
+    # Capture/reversal races only: the other request's network ID.
+    contested_with: str | None = None
 
 
 class SetupError(Exception):
@@ -107,6 +122,10 @@ class Simulation:
         # Advice delays and duplicates. Whether a swipe times out isn't
         # reproducible anyway, so this needn't come from the plan's seed.
         self.rng = random.Random(seed)
+        # Requests sent but not answered yet, by network ID (see reconcile).
+        # An entry is dropped once its request is answered, so this stays
+        # small however long the run is.
+        self.outstanding: dict[str, Outstanding] = {}
 
     def spawn(self, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(coro)
@@ -235,9 +254,26 @@ class Simulation:
             self.spawn(later())
             await send
 
+    def _remember(self, network_id: str, request: Outstanding) -> None:
+        if self.config.reconcile and self.config.stand_in_limit_cents is None:
+            self.outstanding[network_id] = request
+
+    def _forget_if_answered(self, network_id: str) -> None:
+        if self.tracker.answered(network_id):
+            self.outstanding.pop(network_id, None)
+
     async def _swipe_flow(self, swipe: Swipe) -> None:
         body = self._swipe_body(swipe)
         self.tracker.expect(swipe.network_request_id, swipe.card_index)
+        self._remember(
+            swipe.network_request_id,
+            Outstanding(
+                path="/authorizations",
+                body=body,
+                card=swipe.card_index,
+                amount_cents=swipe.amount_cents,
+            ),
+        )
 
         stand_in = self.config.stand_in_limit_cents is not None
 
@@ -264,6 +300,7 @@ class Simulation:
             authorization_id = self.tracker.authorization(
                 swipe.network_request_id, swipe.card_index, swipe.amount_cents, outcome
             )
+            self._forget_if_answered(swipe.network_request_id)
             # Only the first approval of this network ID plans a settlement,
             # whether it came from the original or the duplicate.
             if authorization_id is not None:
@@ -379,6 +416,7 @@ class Simulation:
             kind=kind, network_id=network_id, method="POST", path=path, body=body
         )
         self.tracker.settlement(network_id, card, outcome, contested=contested)
+        self._forget_if_answered(network_id)
         return outcome
 
     async def _capture(
@@ -388,6 +426,7 @@ class Simulation:
         network_id = plan.network_capture_id
         body = self._capture_body(plan, authorization_id)
         self.tracker.expect(network_id, card)
+        self._remember(network_id, Outstanding("/captures", body, card))
 
         async def one(kind: Kind) -> None:
             await self._send_settlement(kind, network_id, "/captures", body, card)
@@ -403,6 +442,7 @@ class Simulation:
         network_id = plan.network_reversal_id
         body = self._reversal_body(plan, authorization_id)
         self.tracker.expect(network_id, card)
+        self._remember(network_id, Outstanding("/reversals", body, card))
 
         async def one(kind: Kind) -> None:
             await self._send_settlement(kind, network_id, "/reversals", body, card)
@@ -416,22 +456,28 @@ class Simulation:
         must let exactly one of them move the hold out of pending."""
         assert plan.network_capture_id is not None
         assert plan.network_reversal_id is not None
-        self.tracker.expect(plan.network_capture_id, card)
-        self.tracker.expect(plan.network_reversal_id, card)
+        capture_id, reversal_id = plan.network_capture_id, plan.network_reversal_id
+        capture_body = self._capture_body(plan, authorization_id)
+        reversal_body = self._reversal_body(plan, authorization_id)
+        self.tracker.expect(capture_id, card)
+        self.tracker.expect(reversal_id, card)
+        self._remember(
+            capture_id,
+            Outstanding("/captures", capture_body, card, contested_with=reversal_id),
+        )
+        self._remember(
+            reversal_id,
+            Outstanding("/reversals", reversal_body, card, contested_with=capture_id),
+        )
         capture, reversal = await asyncio.gather(
             self._send_settlement(
-                "capture",
-                plan.network_capture_id,
-                "/captures",
-                self._capture_body(plan, authorization_id),
-                card,
-                contested=True,
+                "capture", capture_id, "/captures", capture_body, card, contested=True
             ),
             self._send_settlement(
                 "reversal",
-                plan.network_reversal_id,
+                reversal_id,
                 "/reversals",
-                self._reversal_body(plan, authorization_id),
+                reversal_body,
                 card,
                 contested=True,
             ),
@@ -460,13 +506,96 @@ class Simulation:
             await asyncio.wait(set(self.tasks))
         return abandoned
 
+    async def reconcile(self) -> tuple[int, int]:
+        """Send every request that never got an answer again, until it does.
+
+        A request whose every attempt timed out or was shed leaves its card
+        uncertain: the server may or may not have applied it, so the card's
+        expected balance is unknown and the final balance check skips it.
+        In a short run that's a handful of cards; in a long one, one such
+        request per card is enough to skip most of them.
+
+        A real network resolves this the same way: it sends the request
+        again with the same network ID. Idempotency makes that safe. If the
+        server applied the first copy, it returns that original answer; if
+        it never saw one, it decides now. Either way the answer says exactly
+        what happened, so the card can be checked. A swipe approved here
+        gets no settlement (its hold stays pending, for the expiry pass);
+        a race whose two sides both end up accepted is still a violation.
+
+        Each request gets up to RECONCILE_ATTEMPTS sends, each admitted past
+        shedding and given the setup timeout, and all of them share
+        Config.final_check_deadline. Returns (requests resent, answered).
+        """
+        todo = [
+            (network_id, request)
+            for network_id, request in self.outstanding.items()
+            if not self.tracker.answered(network_id)
+        ]
+        if not todo:
+            return 0, 0
+        gate = asyncio.Semaphore(SETUP_CONCURRENCY)
+
+        async def resend(network_id: str, request: Outstanding) -> None:
+            async def send() -> Outcome:
+                return await self.sender.send_until_admitted(
+                    kind="resend",
+                    network_id=network_id,
+                    method="POST",
+                    path=request.path,
+                    body=request.body,
+                    shed_attempts=SETUP_SHED_ATTEMPTS,
+                    timeout=SETUP_TIMEOUT_SECONDS,
+                )
+
+            async with gate:
+                outcome = await send()
+                for _ in range(1, RECONCILE_ATTEMPTS):
+                    if outcome.definite:
+                        break
+                    outcome = await send()
+            if request.path == "/authorizations":
+                # The returned authorization id would plan a settlement;
+                # the run is over, so the hold is left pending instead.
+                self.tracker.authorization(
+                    network_id, request.card, request.amount_cents, outcome
+                )
+            else:
+                self.tracker.settlement(
+                    network_id,
+                    request.card,
+                    outcome,
+                    contested=request.contested_with is not None,
+                )
+
+        try:
+            async with asyncio.timeout(self.config.final_check_deadline):
+                await asyncio.gather(*(resend(n, r) for n, r in todo))
+        except TimeoutError:
+            pass  # still unanswered: those cards stay uncertain
+        resent_ids = {network_id for network_id, _ in todo}
+        for network_id, request in todo:
+            partner = request.contested_with
+            # Each race once (by the capture's side when both were resent).
+            if partner is None or (
+                partner in resent_ids and request.path != "/captures"
+            ):
+                continue
+            if self.tracker.accepted(network_id) and self.tracker.accepted(partner):
+                self.tracker.violations.append(
+                    f"race {network_id} / {partner}: both the capture and the "
+                    "reversal were accepted (seen after resending)"
+                )
+        answered = sum(1 for n in resent_ids if self.tracker.answered(n))
+        return len(todo), answered
+
     async def final_balances(self) -> dict[int, int]:
         """The available balance of every card that can be checked.
 
         Cards with an unanswered request are skipped: their expected balance
         is unknown, so reading it would prove nothing. Each read is one
         attempt, and all of them share one deadline, so an overloaded server
-        delays the end of a run by at most FINAL_CHECK_SECONDS rather than
+        delays the end of a run by at most Config.final_check_deadline rather than
         by a retried timeout per card.
         """
         uncertain = self.tracker.uncertain_cards()
@@ -495,7 +624,7 @@ class Simulation:
                 unreadable.append(index)
 
         try:
-            async with asyncio.timeout(FINAL_CHECK_SECONDS):
+            async with asyncio.timeout(self.config.final_check_deadline):
                 await asyncio.gather(*(fetch(i, c) for i, c in wanted))
         except TimeoutError:
             pass  # the cards not read yet are reported below
@@ -506,7 +635,7 @@ class Simulation:
             self.tracker.warnings.append(
                 f"{missing} card balances couldn't be read "
                 f"({len(unreadable)} errors, the rest past the "
-                f"{FINAL_CHECK_SECONDS:.0f}s deadline)"
+                f"{self.config.final_check_deadline:.0f}s deadline)"
             )
         return balances
 
@@ -595,6 +724,7 @@ async def run(config: Config, *, handle_signals: bool = True) -> Report:
                 # Settlements and advices don't go through the proxy anyway.
                 swipe_seconds = await sim.schedule()
                 abandoned = await sim.drain()
+            resent, resent_answered = await sim.reconcile()
             balances = await sim.final_balances()
             checked = sim.tracker.check_balances(balances)
             summary = {
@@ -612,6 +742,8 @@ async def run(config: Config, *, handle_signals: bool = True) -> Report:
                     abandoned=abandoned,
                     interrupted=sim.stopping.is_set(),
                     stand_in=config.stand_in_limit_cents is not None,
+                    resent=resent,
+                    resent_answered=resent_answered,
                 ),
             }
             recorder.summary(summary)

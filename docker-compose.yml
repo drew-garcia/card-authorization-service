@@ -429,6 +429,16 @@ services:
       # simulate-stand-in does but without its Toxiproxy in front of the
       # API. chaos/pg_latency.sh uses it. Empty: off, as before.
       SIM_STAND_IN_LIMIT_CENTS: ${SIM_STAND_IN_LIMIT_CENTS:-}
+      # Long runs (scripts/long_run.sh). SIM_RUN_NAME: the output goes to
+      # simulator-runs/<name>/ instead of simulator-runs/compose/ (which the
+      # chaos scripts read), so a long run isn't overwritten by the next one.
+      # Letters, digits, dot, dash, underscore and one "/" level only.
+      # SIM_DELIVERY_TIMEOUT: seconds each wait for webhooks may take
+      # (simulate_and_check.sh --delivery-timeout). SIM_EXTRA_ARGS: more
+      # simulator flags, split on spaces ("--final-check-seconds 120").
+      SIM_RUN_NAME: ${SIM_RUN_NAME:-compose}
+      SIM_DELIVERY_TIMEOUT: ${SIM_DELIVERY_TIMEOUT:-120}
+      SIM_EXTRA_ARGS: ${SIM_EXTRA_ARGS:-}
       HOST_UID: ${HOST_UID:-1000}
       HOST_GID: ${HOST_GID:-1000}
     volumes:
@@ -440,18 +450,30 @@ services:
     # $$ is a literal $ for the shell; a single $ is compose's interpolation.
     # It runs as root (it writes into the bind mount, which Docker may have
     # created as root), so the output is handed to HOST_UID afterwards.
+    # sim_args is a bash array, so each simulator flag stays one word.
     command:
       - bash
       - -c
       - >-
+        if ! [[ "$$SIM_RUN_NAME" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$$ ]]
+        || [[ "$$SIM_RUN_NAME" == *..* ]]; then
+        echo "SIM_RUN_NAME must be a plain folder name, got '$$SIM_RUN_NAME'" >&2;
+        exit 2; fi;
+        out="simulator-runs/$$SIM_RUN_NAME";
+        sim_args=();
+        if [ -n "$$SIM_STAND_IN_LIMIT_CENTS" ]; then
+        sim_args+=(--stand-in-limit-cents "$$SIM_STAND_IN_LIMIT_CENTS"); fi;
+        read -ra more <<< "$$SIM_EXTRA_ARGS";
+        sim_args+=("$${more[@]}");
         scripts/simulate_and_check.sh --reset
         --api-url http://api:8000 --receiver-url http://receiver:9000 --repo /repo
-        --seconds "$$SIM_SECONDS" --seed "$$SIM_SEED" --out simulator-runs/compose
+        --seconds "$$SIM_SECONDS" --seed "$$SIM_SEED" --out "$$out"
+        --delivery-timeout "$$SIM_DELIVERY_TIMEOUT"
         $${SIM_RATE:+--rate "$$SIM_RATE"} $${SIM_CARDS:+--cards "$$SIM_CARDS"}
         $${SIM_MIGRATIONS_BASE:+--migrations-base "$$SIM_MIGRATIONS_BASE"}
-        $${SIM_STAND_IN_LIMIT_CENTS:+-- --stand-in-limit-cents "$$SIM_STAND_IN_LIMIT_CENTS"};
+        -- "$${sim_args[@]}";
         status=$$?;
-        chown -R "$$HOST_UID:$$HOST_GID" simulator-runs/compose 2>/dev/null;
+        chown -R "$$HOST_UID:$$HOST_GID" "$$out" 2>/dev/null;
         exit $$status
     depends_on:
       api:
