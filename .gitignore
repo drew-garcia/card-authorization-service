@@ -33,3 +33,16 @@ playground/
 # Network simulator request logs (uv run simulator)
 simulator-runs/
 loadtest-runs/
+
+# Terraform (infra/terraform/): providers, state, saved plans and variable
+# files stay local. State can hold resource details; the lock file
+# (.terraform.lock.hcl) is committed so everyone gets the same providers.
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+*.tfplan
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log

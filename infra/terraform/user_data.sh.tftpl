@@ -1,0 +1,142 @@
+#!/bin/bash
+# First-boot bootstrap for the card-authz Compose host. cloud-init runs this
+# once, as root, on the instance's first boot.
+#
+# This is a Terraform template (templatefile() in ec2.tf). Terraform fills in
+# the four template variables used just below (region, name, repo_url,
+# git_ref). Anywhere bash itself needs a dollar sign followed by a brace, the
+# dollar is doubled so Terraform passes it through untouched. Plain $var and
+# $(cmd) need no escaping.
+#
+# It prepares the host but does NOT start the stack: a script does that later
+# over SSM, so a failed start can be retried without replacing the instance.
+set -euo pipefail
+
+# Send everything this script prints (and its errors) to a log file as well
+# as the console. Read it with: sudo cat /var/log/card-authz-bootstrap.log
+exec > >(tee -a /var/log/card-authz-bootstrap.log) 2>&1
+echo "card-authz bootstrap starting at $(date --iso-8601=seconds)"
+
+REGION="${region}"
+PARAM_PREFIX="/${name}"
+REPO_URL="${repo_url}"
+GIT_REF="${git_ref}"
+APP_DIR=/opt/card-authz
+
+export DEBIAN_FRONTEND=noninteractive # apt must never stop to ask a question
+# On first boot, cloud-init and unattended-upgrades may hold the apt lock for
+# a few minutes; wait for it instead of failing.
+APT_GET="apt-get -o DPkg::Lock::Timeout=600"
+
+# Retry a command a few times. Right after boot, the instance profile's
+# credentials or the network can take a few seconds to be ready.
+retry() {
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if "$@"; then
+      return 0
+    fi
+    echo "attempt $attempt failed: $1 ... (retrying in 6 s)" >&2
+    sleep 6
+  done
+  return 1
+}
+
+# --- Base packages ---------------------------------------------------------
+retry $APT_GET update -q
+retry $APT_GET install -y -q ca-certificates curl git unzip
+
+# --- Docker CE from Docker's own apt repository ------------------------------
+# Ubuntu's docker.io package lacks the buildx plugin; the Dockerfile needs
+# BuildKit, and `docker compose build` uses buildx for it.
+install -m 0755 -d /etc/apt/keyrings
+retry curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+# signed-by pins this repository to Docker's key only. dpkg gives arm64 or
+# amd64; os-release gives the Ubuntu codename (noble for 24.04).
+. /etc/os-release
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $${UBUNTU_CODENAME:-$VERSION_CODENAME} stable" \
+  > /etc/apt/sources.list.d/docker.list
+retry $APT_GET update -q
+retry $APT_GET install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+systemctl enable --now docker
+docker version
+docker compose version
+
+# --- AWS CLI v2 (official installer; Ubuntu 24.04's apt has no awscli) -------
+case "$(uname -m)" in
+  aarch64) cli_arch=aarch64 ;;
+  x86_64) cli_arch=x86_64 ;;
+  *)
+    echo "unsupported architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+cli_tmp=$(mktemp -d)
+retry curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$cli_arch.zip" -o "$cli_tmp/awscliv2.zip"
+unzip -q "$cli_tmp/awscliv2.zip" -d "$cli_tmp"
+"$cli_tmp/aws/install" --update
+rm -rf "$cli_tmp"
+aws --version
+
+# --- The repository, at exactly the commit Terraform was given ---------------
+# Full history (no --depth): the invariant checker reads git history.
+if [ ! -d "$APP_DIR/.git" ]; then
+  retry git clone "$REPO_URL" "$APP_DIR"
+fi
+cd "$APP_DIR"
+# A full clone already has origin/main; fetching it explicitly makes sure,
+# whatever the repository's default branch is.
+retry git fetch origin main
+# Detached HEAD at the SHA: the checkout can't drift from what was planned.
+git -c advice.detachedHead=false checkout --detach "$GIT_REF"
+echo "checked out $(git rev-parse HEAD)"
+
+# --- RDS CA bundle -------------------------------------------------------------
+# RDS for Postgres 15+ requires TLS. Containers mount this file to verify the
+# server's certificate (sslmode=verify-full), so it must be world-readable.
+install -m 0755 -d /opt/rds-ca
+retry curl -fsSL https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem -o /opt/rds-ca/global-bundle.pem
+chmod 0644 /opt/rds-ca/global-bundle.pem
+
+# --- Secrets and settings from SSM -> .env --------------------------------------
+# --with-decryption decrypts SecureString values (the plain String endpoint is
+# unaffected). Values are captured into variables, never echoed, so they stay
+# out of this log.
+get_param() {
+  aws ssm get-parameter \
+    --region "$REGION" \
+    --name "$PARAM_PREFIX/$1" \
+    --with-decryption \
+    --query Parameter.Value \
+    --output text
+}
+postgres_password=$(retry get_param postgres_password)
+grafana_admin_password=$(retry get_param grafana_admin_password)
+rds_endpoint=$(retry get_param rds_endpoint)
+
+# docker compose reads .env from the project directory automatically.
+# COMPOSE_FILE layers the AWS overrides on top of the base file, so a plain
+# `docker compose up` uses both. HOST_UID/HOST_GID 0: the tool containers
+# chown their output to this user, and on this host everything runs as root.
+# umask 077 makes the file 0600 from the moment it exists (chmod alone would
+# leave a brief window where it is readable).
+(
+  umask 077
+  cat > "$APP_DIR/.env" <<EOF
+POSTGRES_PASSWORD=$postgres_password
+GRAFANA_ADMIN_PASSWORD=$grafana_admin_password
+RDS_ENDPOINT=$rds_endpoint
+COMPOSE_FILE=docker-compose.yml:docker-compose.aws.yml
+HOST_UID=0
+HOST_GID=0
+EOF
+)
+chown root:root "$APP_DIR/.env"
+chmod 600 "$APP_DIR/.env"
+unset postgres_password grafana_admin_password
+
+# --- Done ------------------------------------------------------------------------
+# The deploy script waits for this file before starting the stack.
+touch /var/lib/card-authz-bootstrap.done
+echo "card-authz bootstrap finished at $(date --iso-8601=seconds)"
