@@ -170,6 +170,28 @@ Workers have no HTTP port, so they touch a heartbeat file while all their thread
 are alive, and the health check fails when it goes stale. Plain Docker Compose only
 reports `unhealthy`; it restarts a container when its process exits.
 
+## On AWS (Terraform)
+
+The same stack on one EC2 instance, with Postgres on RDS and the passwords in SSM
+Parameter Store (`infra/terraform/`). No inbound ports and no SSH key: commands
+and the Grafana tunnel go through SSM Session Manager. The deploy goes up, runs a
+short simulation, gets a dashboard screenshot, and comes down again, at about
+$0.09/hour. A $20 AWS Budgets alert, created by hand, is required before anything
+is applied.
+
+```bash
+scripts/aws_demo.sh preflight && scripts/aws_demo.sh plan   # read the plan
+scripts/aws_demo.sh apply && scripts/aws_demo.sh wait && scripts/aws_demo.sh up
+scripts/aws_demo.sh simulate && scripts/aws_demo.sh screenshot
+scripts/aws_demo.sh destroy                                 # then checks nothing is left
+```
+
+`docker-compose.aws.yml` is the override that swaps the Postgres container for RDS
+(TLS with `verify-full`, 2 API workers to fit db.t4g.micro's ~80 connections). The
+Terraform has offline tests against a mocked provider (`terraform test`, run in CI).
+Design, the review of the delegated first draft, cost, runbook and what doesn't work
+there yet: [design-notes/aws-deploy.md](design-notes/aws-deploy.md).
+
 ## Running locally
 
 Needs [uv](https://docs.astral.sh/uv/) and Docker.

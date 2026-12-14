@@ -14,7 +14,7 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Metrics: prometheus-client (multiprocess mode in the API) scraped by Prometheus, shown on a Grafana dashboard provisioned from `docker/grafana/dashboards/authz.json` (`src/authz/metrics.py`, `design-notes/metrics.md`)
 - SLOs and alerts: 99% of decisions under 100 ms, 99.9% of webhooks within 60 s; recording and alert rules in `docker/prometheus/rules/`, routed by Alertmanager (`design-notes/slos.md`)
 - Load testing: k6 (in a Compose container, `grafana/k6`) on POST /authorizations, ramping-arrival-rate with p99 < 100 ms and errors < 0.1% thresholds; baseline in `design-notes/load-testing.md` (`loadtest/authorizations.js`, `scripts/load_test.sh`)
-- Coming later: Terraform
+- AWS: Terraform (`infra/terraform/`, local state) for one EC2 instance running the Compose stack with `docker-compose.aws.yml` on top, RDS Postgres db.t4g.micro and secrets in SSM Parameter Store; no inbound ports, SSM only (`design-notes/aws-deploy.md`)
 
 ## Commands
 
@@ -39,6 +39,7 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Postgres restart (failure test 2): `chaos/restart_postgres.sh` restarts Postgres 20 s into a 60 s simulate-and-check and records the recovery time (Postgres ready to the API serving; PASS needs at most `MAX_LAG` 5 s, no request failing after Postgres is ready, the checker, and no webhook lost); `all` adds `stop`, `kill`, `pause`, `restart-no-preping` and the `idle-restart` pre-ping A/B (`--list`; `SIM_SECONDS`, `SIM_RATE`, `DOWN_FOR`), results in `simulator-runs/chaos-postgres/` (`design-notes/bugs.md`, "Failure test 2")
 - Stop Redis (failure test 3): `chaos/stop_redis.sh` stops Redis 20 s into a 60 s simulate-and-check for 15 s and judges the fail-open policy (nothing flagged before, every approval in the outage flagged, limits back within `RECOVERY_SECONDS` 10 s, no card over its limits afterwards with the outage counted, no 5xx or extra timeouts, workers healthy) plus the checker; `all` adds `kill`, `flap` and the `flush` control (Redis loses its windows: the checker must catch it) (`--list`; `SIM_RATE`, `DOWN_FOR`), results in `simulator-runs/chaos-redis/` (`design-notes/bugs.md`, "Failure test 3"). Keep the box otherwise idle while it runs: CPU-heavy work alongside (pyright, pytest) shows up as timeouts
 - Postgres latency (failure test 4): `chaos/pg_latency.sh` adds 300 ms between the api and Postgres (Toxiproxy, `docker-compose.pg-faults.yml`) for 20 s of a 60 s simulate-and-check with stand-in on, and judges timeouts, fallback approvals, load shedding and recovery plus the checker; `all` adds `latency-300-up` and `locked-cards` (every card row locked 8 s: `lock_timeout` fires) (`--list`; `SIM_RATE`, `LATENCY_MS`, `FAULT_FOR`), results in `simulator-runs/chaos-pg-latency/` (`design-notes/bugs.md`, "Failure test 4")
+- AWS demo: `scripts/aws_demo.sh preflight|plan|apply|check-state|wait|up|simulate|screenshot|destroy|verify-destroyed` (needs AWS credentials and a hand-made $20 budget; `apply` only applies the saved plan, so read `plan` first; always finish with `destroy`, which ends with `verify-destroyed`). Terraform checks offline: `cd infra/terraform && terraform fmt -check -recursive && terraform validate && terraform test`
 - Invariant checker: `uv run authz-check-invariants` (add `--log <run.jsonl>` after a simulator run); simulate and check end to end: `scripts/simulate_and_check.sh --reset` on a throwaway database (`--seconds`, `--rate`, `--cards`)
 
 ## Layout
@@ -51,6 +52,7 @@ Some of these don't exist yet. Create a folder only when a task needs it.
 - `src/authz/services/`: all business logic; each operation runs in one transaction
 - `src/authz/workers/`: background workers (delivery, hold expiry)
 - `tests/`: `unit/`, `integration/`, `concurrency/`
+- `infra/terraform/`: the AWS deployment; `tests/` holds its mocked-provider `terraform test` files
 - `design-notes/`: the owner's notes, including `agent-log.md`
 
 ## Hard rules
