@@ -30,6 +30,15 @@ resource "aws_ssm_parameter" "postgres_password" {
   # so the parameter and the database get the same value.
   value_wo         = ephemeral.random_password.db.result
   value_wo_version = var.secrets_version
+
+  lifecycle {
+    # Review fix: if the database is ever replaced (a change to one of its
+    # force-new arguments), the new one is created with this run's fresh
+    # password, but this parameter would keep the old one: the version didn't
+    # change, so nothing is resent. Replacing the parameter with the database
+    # sends it the same run's value, so the two can't drift apart.
+    replace_triggered_by = [aws_db_instance.this.id]
+  }
 }
 
 resource "aws_ssm_parameter" "grafana_admin_password" {

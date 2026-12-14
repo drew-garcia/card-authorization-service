@@ -20,3 +20,13 @@ output "grafana_tunnel_command" {
   description = "Run locally to reach Grafana at http://localhost:3000."
   value       = "aws ssm start-session --target ${aws_instance.this.id} --region ${var.region} --document-name AWS-StartPortForwardingSession --parameters '{\"portNumber\":[\"3000\"],\"localPortNumber\":[\"3000\"]}'"
 }
+
+output "git_ref" {
+  description = "The commit the instance checked out."
+  value       = var.git_ref
+}
+
+output "shell_command" {
+  description = "Run locally for a root shell on the instance (Session Manager, no SSH)."
+  value       = "aws ssm start-session --target ${aws_instance.this.id} --region ${var.region}"
+}

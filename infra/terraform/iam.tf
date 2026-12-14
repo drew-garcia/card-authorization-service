@@ -34,17 +34,40 @@ resource "aws_iam_role_policy_attachment" "ssm_core" {
   policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
+locals {
+  own_parameters_arn = "arn:${data.aws_partition.current.partition}:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter/${var.name}/*"
+}
+
 # Read this deployment's own parameters (/<name>/*) and nothing else.
 # SecureString parameters here are encrypted with the AWS-managed aws/ssm KMS
 # key, whose key policy already lets any principal in the account decrypt
 # through SSM, so no kms:Decrypt statement is needed. (A customer-managed key
 # would need one.)
+#
+# Review fix: AmazonSSMManagedInstanceCore (above) itself allows
+# ssm:GetParameter and ssm:GetParameters on "*", so the Allow alone scoped
+# nothing: the instance could read every parameter in the account and
+# region. An explicit Deny beats any Allow in IAM, so the second statement
+# denies every parameter read outside /<name>/*. (A custom copy of the managed
+# policy without those actions would work too, but would stop getting AWS's
+# updates to it.)
 data "aws_iam_policy_document" "read_own_parameters" {
   statement {
-    actions = ["ssm:GetParameter", "ssm:GetParameters"]
-    resources = [
-      "arn:${data.aws_partition.current.partition}:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter/${var.name}/*",
+    sid       = "ReadOwnParameters"
+    actions   = ["ssm:GetParameter", "ssm:GetParameters"]
+    resources = [local.own_parameters_arn]
+  }
+
+  statement {
+    sid    = "DenyEveryOtherParameter"
+    effect = "Deny"
+    actions = [
+      "ssm:GetParameter",
+      "ssm:GetParameters",
+      "ssm:GetParametersByPath",
+      "ssm:GetParameterHistory",
     ]
+    not_resources = [local.own_parameters_arn]
   }
 }
 

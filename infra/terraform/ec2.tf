@@ -75,13 +75,10 @@ resource "aws_instance" "this" {
     aws_iam_role_policy_attachment.ssm_core,
   ]
 
-  lifecycle {
-    # The "current" AMI parameter moves whenever Canonical publishes a new
-    # image (every few weeks), and a new AMI ID would replace the instance on
-    # the next apply even if nothing else changed. Ignore it; a new git_ref
-    # replaces the instance anyway and picks up the AMI current at that time.
-    ignore_changes = [ami]
-  }
+  # Review change: the draft ignored changes to `ami`, so a newer Canonical
+  # image wouldn't replace the instance. Dropped: this is a short-lived demo
+  # host, and a plan should say plainly that it would replace the instance
+  # rather than hide it.
 
   tags = { Name = var.name }
 }

@@ -10,12 +10,18 @@
 #
 # It prepares the host but does NOT start the stack: a script does that later
 # over SSM, so a failed start can be retried without replacing the instance.
-set -euo pipefail
+# -E: the ERR trap below also fires inside functions and subshells.
+set -Eeuo pipefail
 
 # Send everything this script prints (and its errors) to a log file as well
 # as the console. Read it with: sudo cat /var/log/card-authz-bootstrap.log
 exec > >(tee -a /var/log/card-authz-bootstrap.log) 2>&1
 echo "card-authz bootstrap starting at $(date --iso-8601=seconds)"
+
+# On any failure, leave a marker with the failing line, so the deploy script
+# (scripts/aws_demo.sh wait) stops at once instead of waiting for a .done
+# file that will never come.
+trap 'echo "bootstrap failed at line $LINENO" | tee /var/lib/card-authz-bootstrap.failed' ERR
 
 REGION="${region}"
 PARAM_PREFIX="/${name}"
@@ -44,7 +50,7 @@ retry() {
 
 # --- Base packages ---------------------------------------------------------
 retry $APT_GET update -q
-retry $APT_GET install -y -q ca-certificates curl git unzip
+retry $APT_GET install -y -q ca-certificates curl git
 
 # --- Docker CE from Docker's own apt repository ------------------------------
 # Ubuntu's docker.io package lacks the buildx plugin; the Dockerfile needs
@@ -63,20 +69,17 @@ systemctl enable --now docker
 docker version
 docker compose version
 
-# --- AWS CLI v2 (official installer; Ubuntu 24.04's apt has no awscli) -------
-case "$(uname -m)" in
-  aarch64) cli_arch=aarch64 ;;
-  x86_64) cli_arch=x86_64 ;;
-  *)
-    echo "unsupported architecture: $(uname -m)" >&2
-    exit 1
-    ;;
-esac
-cli_tmp=$(mktemp -d)
-retry curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$cli_arch.zip" -o "$cli_tmp/awscliv2.zip"
-unzip -q "$cli_tmp/awscliv2.zip" -d "$cli_tmp"
-"$cli_tmp/aws/install" --update
-rm -rf "$cli_tmp"
+# Container logs: Docker's default json-file driver never rotates, so cap
+# each container at 3 x 10 MB rather than let a long run fill the disk.
+echo '{"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}' \
+  > /etc/docker/daemon.json
+systemctl restart docker
+
+# --- AWS CLI v2 ----------------------------------------------------------------
+# From AWS's snap: Ubuntu 24.04's apt has no awscli, and snapd checks the
+# package's signature, which the plain zip download would leave to us.
+# Retried: snapd may still be seeding itself on first boot.
+retry snap install aws-cli --classic
 aws --version
 
 # --- The repository, at exactly the commit Terraform was given ---------------
@@ -115,22 +118,21 @@ postgres_password=$(retry get_param postgres_password)
 grafana_admin_password=$(retry get_param grafana_admin_password)
 rds_endpoint=$(retry get_param rds_endpoint)
 
-# docker compose reads .env from the project directory automatically.
-# COMPOSE_FILE layers the AWS overrides on top of the base file, so a plain
-# `docker compose up` uses both. HOST_UID/HOST_GID 0: the tool containers
-# chown their output to this user, and on this host everything runs as root.
+# docker compose reads .env from the project directory automatically. It
+# gets the committed AWS settings (docker/aws/stack.env: COMPOSE_FILE with
+# the RDS override, API_WORKERS, ...) and then the three values from SSM.
 # umask 077 makes the file 0600 from the moment it exists (chmod alone would
 # leave a brief window where it is readable).
 (
   umask 077
-  cat > "$APP_DIR/.env" <<EOF
-POSTGRES_PASSWORD=$postgres_password
-GRAFANA_ADMIN_PASSWORD=$grafana_admin_password
-RDS_ENDPOINT=$rds_endpoint
-COMPOSE_FILE=docker-compose.yml:docker-compose.aws.yml
-HOST_UID=0
-HOST_GID=0
-EOF
+  {
+    cat "$APP_DIR/docker/aws/stack.env"
+    echo
+    echo "# From SSM Parameter Store ($PARAM_PREFIX/*) at boot."
+    echo "POSTGRES_PASSWORD=$postgres_password"
+    echo "GRAFANA_ADMIN_PASSWORD=$grafana_admin_password"
+    echo "RDS_ENDPOINT=$rds_endpoint"
+  } > "$APP_DIR/.env"
 )
 chown root:root "$APP_DIR/.env"
 chmod 600 "$APP_DIR/.env"
