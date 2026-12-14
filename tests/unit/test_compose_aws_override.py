@@ -18,7 +18,14 @@ ROOT = Path(__file__).resolve().parents[2]
 STACK_ENV = ROOT / "docker" / "aws" / "stack.env"
 
 # Every service that connects to Postgres, in either profile.
-DB_SERVICES = ["migrate", "api", "delivery", "hold-expiry", "simulate", "simulate-stand-in"]
+DB_SERVICES = [
+    "migrate",
+    "api",
+    "delivery",
+    "hold-expiry",
+    "simulate",
+    "simulate-stand-in",
+]
 
 pytestmark = pytest.mark.skipif(
     shutil.which("docker") is None, reason="needs the docker compose CLI"
@@ -30,12 +37,20 @@ def _config(tmp_path: Path, secrets: str) -> subprocess.CompletedProcess[str]:
     env_file.write_text(STACK_ENV.read_text() + secrets)
     return subprocess.run(
         [
-            "docker", "compose",
+            "docker",
+            "compose",
             # Only this file: a developer's own .env must not leak in.
-            "--env-file", str(env_file),
-            "-f", "docker-compose.yml", "-f", "docker-compose.aws.yml",
-            "--profile", "sim",
-            "config", "--format", "json",
+            "--env-file",
+            str(env_file),
+            "-f",
+            "docker-compose.yml",
+            "-f",
+            "docker-compose.aws.yml",
+            "--profile",
+            "sim",
+            "config",
+            "--format",
+            "json",
         ],
         cwd=ROOT,
         capture_output=True,
@@ -49,7 +64,7 @@ def _config(tmp_path: Path, secrets: str) -> subprocess.CompletedProcess[str]:
 def services(tmp_path: Path) -> dict[str, Any]:
     result = _config(
         tmp_path,
-        "POSTGRES_PASSWORD=abc123\nGRAFANA_ADMIN_PASSWORD=x\n"
+        "POSTGRES_PASSWORD=pw\nGRAFANA_ADMIN_PASSWORD=x\n"
         "RDS_ENDPOINT=db.example.internal\n",
     )
     assert result.returncode == 0, result.stderr
@@ -73,7 +88,7 @@ def test_every_database_client_uses_rds_with_a_verified_certificate(
     service = services[name]
     url = service["environment"]["DATABASE_URL"]
     assert url.startswith(
-        "postgresql+psycopg://authz:abc123@db.example.internal:5432/authz_stack?"
+        "postgresql+psycopg://authz:pw@db.example.internal:5432/authz_stack?"
     )
     assert "sslmode=verify-full" in url
     assert "sslrootcert=/etc/rds-ca/global-bundle.pem" in url
@@ -96,7 +111,13 @@ def test_connections_fit_a_db_t4g_micro(services: dict[str, Any]) -> None:
         return int(services[name]["environment"].get("DB_POOL_SIZE", 10))
 
     delivery = pool("delivery") * int(services["delivery"]["deploy"]["replicas"])
-    total = workers * (api_pool + api_overflow + 2) + delivery + pool("hold-expiry") + 15 + 2
+    total = (
+        workers * (api_pool + api_overflow + 2)
+        + delivery
+        + pool("hold-expiry")
+        + 15
+        + 2
+    )
     assert total <= 70, total
 
 
