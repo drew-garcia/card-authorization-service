@@ -8,8 +8,12 @@ to know them. Each step starts from empty tables: otherwise every step adds
 rows, the indexes grow, and later (higher-rate) steps run against a bigger
 database than earlier ones, which skews the comparison.
 
-It refuses any database whose name doesn't end in _stack or _test, so a
-mistyped URL can't empty the dev database (authz).
+It refuses any database whose name doesn't end in _stack, _test or _sim, so
+a mistyped URL can't empty the dev database (authz).
+scripts/simulate_and_check.sh --reset goes through the same guard, first
+with --check (before it migrates anything), then for the reset itself: with
+the stack's database on RDS (design-notes/aws-deploy.md), a wrong
+DATABASE_URL is one typo away from a database that matters.
 """
 
 import argparse
@@ -21,7 +25,8 @@ from sqlmodel import SQLModel
 
 import authz.models  # noqa: F401  # registers the tables on SQLModel.metadata
 
-THROWAWAY_SUFFIXES = ("_stack", "_test")
+# _sim: README's native simulate-and-check uses authz_sim.
+THROWAWAY_SUFFIXES = ("_stack", "_test", "_sim")
 
 
 def is_throwaway_database(url: str) -> bool:
@@ -59,7 +64,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="empty the database even if its name doesn't end in _stack or _test",
+        help="empty the database even if its name doesn't end in _stack, _test or _sim",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="only check the database name (exit 0 or 2); connect to nothing",
     )
     args = parser.parse_args(argv)
 
@@ -70,8 +80,10 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     if not args.force and not is_throwaway_database(settings.database_url):
         name = make_url(settings.database_url).database
-        print(f"refusing to empty database {name!r}: not *_stack or *_test")
+        print(f"refusing to empty database {name!r}: not *_stack, *_test or *_sim")
         return 2
+    if args.check:
+        return 0
     count = empty_tables(get_engine())
     flushed = empty_velocity_windows(settings.redis_url)
     print(
