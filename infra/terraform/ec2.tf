@@ -49,6 +49,9 @@ resource "aws_instance" "this" {
     volume_size           = var.root_volume_gb
     encrypted             = true # with the account's default aws/ebs KMS key
     delete_on_termination = true
+    # Explicit: default_tags don't reach the root volume in every provider
+    # version, and verify-destroyed looks for leftover volumes by tag.
+    tags = merge(local.common_tags, { Name = "${var.name}-root" })
   }
 
   # templatefile() renders user_data.sh.tftpl with these variables; cloud-init

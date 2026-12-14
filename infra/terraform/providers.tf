@@ -4,11 +4,17 @@ provider "aws" {
   # Added to every resource this provider creates that supports tags, so the
   # whole deployment can be found (and costed) by tag in the AWS console.
   default_tags {
-    tags = {
-      Project   = "card-authz"
-      ManagedBy = "terraform"
-      Repo      = "drew-garcia/card-authorization-service"
-    }
+    tags = local.common_tags
+  }
+}
+
+locals {
+  # Project is what scripts/aws_demo.sh verify-destroyed searches for after a
+  # destroy, so it follows var.name.
+  common_tags = {
+    Project   = var.name
+    ManagedBy = "terraform"
+    Repo      = "drew-garcia/card-authorization-service"
   }
 }
 
