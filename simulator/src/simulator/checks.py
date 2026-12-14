@@ -111,6 +111,10 @@ class Tracker:
         """True once any copy of this request got a definite answer."""
         return network_id in self._resolved
 
+    def accepted(self, network_id: str) -> bool:
+        """True once any copy of this request got a 2xx answer."""
+        return network_id in self._first_ok
+
     def stood_in(self, network_id: str, advice_id: str, card_index: int) -> None:
         """The network decided this swipe itself; its advice now settles it.
 
@@ -250,6 +254,8 @@ def summarize(
     abandoned: int,
     interrupted: bool,
     stand_in: bool = False,
+    resent: int = 0,
+    resent_answered: int = 0,
 ) -> dict[str, Any]:
     by_kind: dict[str, Counter[str]] = {}
     latencies: dict[str, list[float]] = {}
@@ -316,6 +322,11 @@ def summarize(
         "decisions": dict(tracker.decisions),
         "velocity_exceeded_share": velocity_share,
         "unresolved": tracker.unresolved(),
+        # Requests still unanswered after the run, sent again (same ID, same
+        # body) until answered, so their cards can be checked (see
+        # Simulation.reconcile); and how many got an answer that way.
+        "resent": resent,
+        "resent_answered": resent_answered,
         # Share of swipe attempts (retries included) that got a definite
         # answer (below 500) before the timeout. A 503 from load shedding is
         # quick but isn't an answer: counting it would let a run that shed

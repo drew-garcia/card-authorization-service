@@ -141,6 +141,12 @@ def test_timeouts_and_same_id_retries_never_double_charge(
 
     assert s["timeouts"] > 0 and s["retries"] > 0, s
     assert s["violations"] == [], s["violations"]
+    # Requests whose 6 attempts all timed out were sent again after the run
+    # (same ID, same body, a long timeout), and their answers settled what
+    # the server had done, so every card's balance was still checked.
+    assert s["resent"] == s["resent_answered"], s
+    assert s["cards_uncertain"] == 0, s
+    assert s["cards_checked"] == BUSY["cards"], s
     # The money adds up inside the database, whatever the client saw.
     _assert_database_consistent(session, outbox_counts, engine, report.path)
 

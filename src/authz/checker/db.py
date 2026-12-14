@@ -286,14 +286,30 @@ def _checks(strict: bool) -> list[SqlCheck]:
             2,
             "a hold's status matches its captures and reversals",
             """
-            WITH settled AS (
+            -- Counted once per table, then joined: captures.hold_id and
+            -- reversals.hold_id have no index (the API never needs one), so
+            -- a COUNT subquery per hold scanned both tables once per hold:
+            -- 7 s at 11k holds, quadratic, and past the 60 s statement
+            -- timeout well before 100k swipes (design-notes/results-100k.md).
+            WITH caps AS (
+                SELECT hold_id, COUNT(*) AS n FROM captures GROUP BY hold_id
+            ),
+            revs AS (
+                SELECT hold_id, COUNT(*) AS n FROM reversals GROUP BY hold_id
+            ),
+            voids AS (
+                SELECT authorization_id, COUNT(*) AS n FROM advices
+                WHERE outcome = 'released_hold' GROUP BY authorization_id
+            ),
+            settled AS (
                 SELECT h.id, h.status,
-                       (SELECT COUNT(*) FROM captures c WHERE c.hold_id = h.id) AS caps,
-                       (SELECT COUNT(*) FROM reversals r WHERE r.hold_id = h.id) AS revs,
-                       (SELECT COUNT(*) FROM advices v
-                        WHERE v.authorization_id = h.authorization_id
-                          AND v.outcome = 'released_hold') AS voids
+                       COALESCE(caps.n, 0) AS caps,
+                       COALESCE(revs.n, 0) AS revs,
+                       COALESCE(voids.n, 0) AS voids
                 FROM holds h
+                LEFT JOIN caps ON caps.hold_id = h.id
+                LEFT JOIN revs ON revs.hold_id = h.id
+                LEFT JOIN voids ON voids.authorization_id = h.authorization_id
             )
             SELECT format('hold %s is %s with %s capture(s), %s reversal(s) '
                           'and %s releasing advice(s)', id, status, caps, revs, voids)

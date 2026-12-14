@@ -111,20 +111,34 @@ def capture_ledger_problems(session: Session) -> list[str]:
 def card_balance_problems(session: Session) -> list[str]:
     """Rules 3 and 4: each card's balance matches its holds and the ledger."""
     problems: list[str] = []
-    # Subqueries, not joins, for the two sums: joining holds and entries onto
-    # cards at once would repeat each hold once per entry and inflate both.
+    # Each sum is grouped by card on its own (held, spend), then joined onto
+    # cards. Joining holds and entries onto cards in one go would repeat each
+    # hold once per entry and inflate both sums. Grouping first, not a
+    # subquery per card: holds.card_id and ledger_entries.card_id have no
+    # index (the API never looks them up that way), so per-card subqueries
+    # scanned both tables once per card. That was 2.8 s for 3,400 cards and
+    # 11k holds, growing as cards x holds (design-notes/results-100k.md).
     cards = session.execute(
         text(
             """
+            WITH held AS (
+                SELECT card_id,
+                       SUM(amount_cents) FILTER (WHERE status = 'pending') AS pending,
+                       SUM(captured_cents) AS captured
+                FROM holds GROUP BY card_id
+            ),
+            spend AS (
+                SELECT card_id, -SUM(amount_cents) AS captured
+                FROM ledger_entries WHERE account = 'card_spend'
+                GROUP BY card_id
+            )
             SELECT c.id, c.limit_cents, c.available_cents,
-                   COALESCE((SELECT SUM(h.amount_cents) FROM holds h
-                             WHERE h.card_id = c.id AND h.status = 'pending'), 0),
-                   COALESCE((SELECT -SUM(e.amount_cents) FROM ledger_entries e
-                             WHERE e.card_id = c.id
-                               AND e.account = 'card_spend'), 0),
-                   COALESCE((SELECT SUM(h.captured_cents) FROM holds h
-                             WHERE h.card_id = c.id), 0)
+                   COALESCE(held.pending, 0),
+                   COALESCE(spend.captured, 0),
+                   COALESCE(held.captured, 0)
             FROM cards c
+            LEFT JOIN held ON held.card_id = c.id
+            LEFT JOIN spend ON spend.card_id = c.id
             """
         )
     ).all()
@@ -204,21 +218,35 @@ _OUTBOX_CHECKS = [
         "advice {id} has {count} advised events, or one on another authorization",
     ),
     (
+        # LEFT JOINs, not an EXISTS per event: id::text can't use the primary
+        # key's index, so each EXISTS scanned its whole table once per event
+        # (0.8 s at 25k events, quadratic: near the checker's 60 s statement
+        # timeout at 100k swipes). A join on the same text equality is hashed
+        # once per table. Each id is unique, so no event row is repeated, and
+        # a malformed payload id still just finds nothing (a ::uuid cast would
+        # raise instead of reporting it).
         """
         SELECT o.id, 1
         FROM outbox_events o
+        LEFT JOIN captures c
+            ON o.event_type = 'authorization.captured'
+           AND c.id::text = o.payload->>'capture_id'
+        LEFT JOIN reversals r
+            ON o.event_type = 'authorization.reversed'
+           AND r.id::text = o.payload->>'reversal_id'
+        LEFT JOIN holds h
+            ON o.event_type = 'authorization.expired'
+           AND h.id::text = o.payload->>'hold_id'
+        LEFT JOIN advices v
+            ON o.event_type = 'authorization.advised'
+           AND v.id::text = o.payload->>'advice_record_id'
+        LEFT JOIN authorizations a ON a.id = o.aggregate_id
         WHERE NOT CASE o.event_type
-            WHEN 'authorization.captured' THEN EXISTS
-                (SELECT 1 FROM captures c WHERE c.id::text = o.payload->>'capture_id')
-            WHEN 'authorization.reversed' THEN EXISTS
-                (SELECT 1 FROM reversals r WHERE r.id::text = o.payload->>'reversal_id')
-            WHEN 'authorization.expired' THEN EXISTS
-                (SELECT 1 FROM holds h WHERE h.id::text = o.payload->>'hold_id')
-            WHEN 'authorization.advised' THEN EXISTS
-                (SELECT 1 FROM advices v
-                 WHERE v.id::text = o.payload->>'advice_record_id')
-            ELSE EXISTS
-                (SELECT 1 FROM authorizations a WHERE a.id = o.aggregate_id)
+            WHEN 'authorization.captured' THEN c.id IS NOT NULL
+            WHEN 'authorization.reversed' THEN r.id IS NOT NULL
+            WHEN 'authorization.expired' THEN h.id IS NOT NULL
+            WHEN 'authorization.advised' THEN v.id IS NOT NULL
+            ELSE a.id IS NOT NULL
         END
         """,
         "event {id} describes a change that doesn't exist",

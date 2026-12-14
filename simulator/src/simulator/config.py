@@ -3,6 +3,9 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+# The floor of the final balance-read deadline (see Config.final_check_deadline).
+MIN_FINAL_CHECK_SECONDS = 20.0
+
 
 # frozen=True: a Config can't be changed after it's built, so every part of a
 # run sees the same settings. kw_only=True: fields must be passed by name,
@@ -82,9 +85,31 @@ class Config:
     max_in_flight: int = 500
     # After the run, how long to wait for requests and settlements still going.
     drain_seconds: float = 15.0
+    # How long all the final balance reads together may take. None: scale
+    # with the cards (see final_check_deadline), so a run with thousands of
+    # cards doesn't leave most of them unread behind a fixed deadline.
+    final_check_seconds: float | None = None
+    # After the run, send every request that never got an answer again (same
+    # network ID, same body) until it does, so the card it touches can still
+    # be balance-checked. Off: those cards are skipped, as before. Never
+    # used with stand-in, where advices settle unanswered swipes.
+    reconcile: bool = True
 
     # Where the JSONL log goes. None: simulator-runs/<timestamp>-<run id>.jsonl.
     out: Path | None = None
+
+    @property
+    def final_check_deadline(self) -> float:
+        """Seconds allowed for all the final balance reads together.
+
+        At least 20 s (what every run had before this was configurable),
+        plus 1 s per 50 cards past 1,000: 20 reads at a time at about 60 ms
+        each is about 300 cards a second, so this leaves room for shedding
+        and a busy box without letting a hung API stall the end for long.
+        """
+        if self.final_check_seconds is not None:
+            return self.final_check_seconds
+        return max(MIN_FINAL_CHECK_SECONDS, self.cards / 50)
 
     def __post_init__(self) -> None:
         """Reject settings that would make a run meaningless, before it starts."""
@@ -103,6 +128,8 @@ class Config:
             problems.append("--max-in-flight must be at least 1")
         if self.drain_seconds < 0:
             problems.append("--drain-seconds can't be negative")
+        if self.final_check_seconds is not None and self.final_check_seconds <= 0:
+            problems.append("--final-check-seconds must be positive")
         for name in (
             "duplicate_rate",
             "burst_card_fraction",

@@ -4,6 +4,9 @@
 
 A FastAPI and Postgres service that approves or declines card swipes in real time.
 
+It stays correct under concurrency, retries and failures: one run of 102,000
+simulated swipes broke no invariant ([Results](#results)).
+
 ## Quick start
 
 | I want to... | Needs | Run | Then |
@@ -125,10 +128,16 @@ Needs only Docker. From a fresh clone:
 docker compose run --rm --build simulate   # build, start everything, simulate 10 s, check; exit 0 = pass
 docker compose up -d --wait                # or just start the stack and leave it running
 
-# A longer, harder run (as in design-notes/bugs.md): 10 minutes at 25 swipes/s.
-# About 20 cards per swipe/s keeps cards from running dry, so approvals,
-# captures and the ledger stay exercised for the whole run.
-SIM_SECONDS=600 SIM_RATE=25 SIM_CARDS=500 docker compose run --rm --build simulate
+# A longer, harder run: 10 minutes at 20 swipes/s. Raise the velocity limits on
+# the same command (it recreates the api with them), or most swipes stop at
+# velocity_exceeded; 3,600 cards keep cards from running dry or hitting the
+# per-window limit (design-notes/results-100k.md, "Method").
+VELOCITY_MAX_AUTHORIZATIONS=10 VELOCITY_DAILY_LIMIT_CENTS=100000000 \
+  SIM_SECONDS=600 SIM_RATE=20 SIM_CARDS=3600 docker compose run --rm --build simulate
+
+# Any length, with the box, metrics and a results table recorded around it
+# (the 100,000-swipe run in Results below):
+scripts/long_run.sh --name my-run --rate 20 --seconds 600
 ```
 
 | Service | Host port | What it is |
@@ -249,6 +258,49 @@ rerun the numbers are in [design-notes/race-fixes.md](design-notes/race-fixes.md
 Way 2 is correct with no retries and no `503`s, as fast as way 1 or faster, and keeps
 the whole invariant in one statement. Way 3 keeps the money right but turns away
 about half the swipes on a busy card.
+
+## Results
+
+One continuous run of **102,000 simulated swipes** against the whole Docker stack
+found **no violation**. The network simulator sent duplicates, bursts, same-ID
+retries, captures, partial captures, reversals and capture/reversal races. Then the
+invariant checker ran twice: after the run, and after every pending hold had expired.
+
+| | 102,000-swipe run |
+|---|---|
+| Swipes | **102,000** in one run, 20/s for 85 minutes, 3,600 cards; 193,344 requests in all |
+| Decisions | 79,481 approved (77.9%), 14,727 `insufficient_funds` (14.4%), 7,792 `velocity_exceeded` (7.6%) |
+| Money paths | $3,742,824.90 authorized; 52,229 captures (17,161 partial), $2,061,781.66; 16,592 reversals; 10,660 holds expired |
+| Duplicates (same ID, same body) | 8,437 sent; **0** answered differently, **0** refused as a different body |
+| Retries | 2,249, after 245 timeouts, 5,163 load-shed 503s and 9 dropped connections; every retried ID answered in the end; **0** server errors |
+| Capture/reversal races | 1,632, each with **exactly one** winner |
+| Card balances vs the simulator's books | **3,600 of 3,600** match (334 unanswered requests resent with the same ID, all answered) |
+| Invariant checker (7 hard rules + velocity policy) | **all pass**, after the run and after expiry |
+| Webhooks | 181,481 events, **181,481 delivered once**; 0 dead, 0 bad signatures, 0 out of order |
+| Deadlocks | 0 |
+| Decision latency (server) | p50 36.8 ms, p95 228.7 ms, p99 451.4 ms: **80.8% under 100 ms, SLO (99%) missed** |
+| Webhook latency | 100% within 60 s (SLO 99.9%: met) |
+| Box | one shared 4-vCPU, 8 GB VM running the stack and the simulator; commit `e5c867b`, 2026-12-13 |
+
+The latency SLO is the one miss. This box runs the stack's 12 containers and a simulator
+sending 1.9 requests per swipe on 4 vCPUs. The k6 baseline, which sends only swipes,
+meets it at 12/s ([Load test](#load-test-k6)).
+
+Before the run could pass, three things had to be fixed:
+
+- three checker queries were quadratic and would have hit their 60 s timeout;
+- requests left unanswered at the end of a run used to take their cards out of the
+  balance check (the simulator now resends them by network ID);
+- the long-run sizing recipe was wrong.
+
+Method, pilots, every table and the open questions:
+[design-notes/results-100k.md](design-notes/results-100k.md). Reproduce it
+(about 95 minutes, results in `simulator-runs/long/r100k/results.md`):
+
+```bash
+docker compose up -d --wait
+scripts/long_run.sh --name r100k --rate 20 --seconds 5100 --delivery-timeout 900
+```
 
 ## Usage limits
 
@@ -647,8 +699,11 @@ What it checks, from responses alone (exit code 1 on any violation):
 - a capture/reversal race has at most one winner, and settling a fresh pending hold
   is accepted;
 - at the end, each card's balance is its starting balance minus approvals plus
-  released cents, counting each network ID once. A card with a request that never got
-  an answer is skipped: whether the server applied it is unknown.
+  released cents, counting each network ID once. First, every request that never
+  got an answer is sent again with the same network ID and body until it does, as a
+  real network would: idempotency makes that safe, and the answer says what the
+  server did. A card whose request still has no answer is skipped
+  (`--no-reconcile` skips them all, as before).
 
 If fewer than half the swipe attempts are answered within the timeout it prints
 `OVERLOADED` and exits 1: past its capacity the server keeps working on requests
@@ -664,6 +719,13 @@ Every request and response goes to `simulator-runs/<timestamp>-<run id>.jsonl`
 `status`, `response`, `error`, `latency_ms`, ...), and a closing `summary` line.
 Network IDs look like `sim-<run id>-req-17`, so runs never collide in a database
 that isn't wiped between them.
+
+`uv run simulator-report <folder>` turns a `simulate_and_check.sh` output folder into
+`results.md`: decisions, money paths, idempotency and retries, latency per request
+kind, 10-minute windows, webhooks and both checker passes, read from the log in one
+streaming pass. `scripts/long_run.sh` runs it after a compose run, together with the
+box's configuration, CPU and memory per container, Postgres counters and the API's
+own metrics from Prometheus.
 
 ## Load test (k6)
 
@@ -748,7 +810,7 @@ the Alembic migrations on every run and empty the tables after each test.
 
 I'm learning Python and backend engineering by building this, with a coding agent
 (Claude Code) doing much of the typing. Every task ends with a short entry in
-[design-notes/agent-log.md](design-notes/agent-log.md), 27 of them so far. This
+[design-notes/agent-log.md](design-notes/agent-log.md), 35 of them so far. This
 section is what that log taught me.
 
 **The split.** I write the correctness core: anything that locks rows, changes a

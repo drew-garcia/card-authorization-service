@@ -126,6 +126,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="time allowed for settlements and in-flight requests after the run",
     )
     p.add_argument(
+        "--final-check-seconds",
+        type=float,
+        default=None,
+        help="time allowed for all final balance reads "
+        "(default: 20 s, or 1 s per 50 cards past 1,000)",
+    )
+    p.add_argument(
+        "--no-reconcile",
+        dest="reconcile",
+        action="store_false",
+        help="don't resend unanswered requests after the run; skip their cards",
+    )
+    p.add_argument(
         "--out",
         type=Path,
         default=None,
@@ -163,6 +176,8 @@ def config_from_args(argv: list[str] | None = None) -> Config:
         toxic_stream=args.toxic_stream,
         max_in_flight=args.max_in_flight,
         drain_seconds=args.drain_seconds,
+        final_check_seconds=args.final_check_seconds,
+        reconcile=args.reconcile,
         out=args.out,
     )
 
@@ -192,6 +207,11 @@ def print_report(report: Report) -> None:
         print(
             f"  shed (503, any kind) {s['shed']}  "
             f"p50 {shed['p50']} ms  p99 {shed['p99']} ms"
+        )
+    if s.get("resent"):
+        print(
+            f"resent {s['resent']} unanswered requests after the run, "
+            f"{s['resent_answered']} answered"
         )
     print(
         f"cards checked {s['cards_checked']}, uncertain {s['cards_uncertain']}, "

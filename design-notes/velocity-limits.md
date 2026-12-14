@@ -127,6 +127,8 @@ Two ways to get a run that exercises money:
   `simulate` depends on the api, so `docker compose run` recreates the api with whatever limits that command sees before the simulator starts. That cuts both ways: raising them in a separate `docker compose up` and then running `simulate` without them silently puts the defaults back (found the hard way: the first try of this recipe was still 83% `velocity_exceeded`). The next plain `docker compose run --rm simulate` restores the defaults. The limiter still runs (Lua script, slot release, breaker); it just never says no. The short default runs (CI, `docker compose run --rm simulate`) keep the real limits, so `velocity_exceeded` stays covered. If the summary still shows the velocity warning, the limits didn't reach the api: `docker compose exec api env | grep VELOCITY`.
 - **Add cards.** Keep the limits and use about `120 × rate` cards (5 approvals per card per 10 minutes): 3,000 at 25/s. The daily $500 cap holds too, since the average swipe is about $50.
 
+**Longer runs need both limits at once** (`design-notes/results-100k.md`, "Method"). Size the cards for funding over the whole run (about rate × seconds / 30) *and* for one 10-minute window (rate × 600 × 3 / `VELOCITY_MAX_AUTHORIZATIONS`), and take the larger. A 10-minute pilot sized by funding alone came out 63% `velocity_exceeded` even with the limit raised to 10. `scripts/long_run.sh` sizes this way by default.
+
 The simulator's summary now warns when more than half the decisions are `velocity_exceeded` (`VELOCITY_WARNING_SHARE` in `simulator/checks.py`). It's a warning, not a failure, because a run that tests the limits on purpose is valid.
 
 ## Follow-ups (not in this PR)

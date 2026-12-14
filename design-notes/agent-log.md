@@ -148,3 +148,8 @@ Added failure test 2 (`chaos/restart_postgres.sh`: restart, stop, kill, pause, a
 ## 2026-12-12: Failure tests 3 and 4: stop Redis; +300 ms on Postgres (PR #44)
 
 Added failure tests 3 (`chaos/stop_redis.sh`: stop, kill, flap and a flush control, judged by `authz.simulator.redis_policy`) and 4 (`chaos/pg_latency.sh` with a Postgres Toxiproxy for the api only: 300 ms down or up, and locked cards, judged by `authz.simulator.pg_latency`). Both print PASS with the checker run after each. Also added database timeouts (connect, pool, lock, statement, idle-in-transaction), where a timeout is a 503 with Retry-After. Not sure about: accepting the simulator's advice-side OVERLOADED flag in test 4, and mapping timeouts to 503. Not fixed (your code): the Redis flush gap and the swipe-deadline proposal.
+
+
+## 2026-12-13: Results: one 102,000-swipe run (PR #45)
+
+Ran one 102,000-swipe simulation (20/s, 85 min, 3,600 cards) with no violation: both checker passes, every card balance, every race and every webhook held; latency missed the SLO on this box (80.8% under 100 ms). To get there, made three quadratic checker queries linear, added an end-of-run resend of unanswered requests so every card is checked, fixed long-run sizing, and added `scripts/long_run.sh` and `simulator-report`. Not sure about: the 9 ReadErrors and the rollback count (not traced); the checker query changes in `invariants.py`/`checker/db.py` need your review; one velocity race test flaked once.

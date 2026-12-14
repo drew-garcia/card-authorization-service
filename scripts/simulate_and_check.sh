@@ -27,7 +27,15 @@
 # --receiver-url: register the fake customer as the webhook endpoint after
 #   the reset, and after each checker pass wait until delivery workers have
 #   sent it every event (python -m authz.simulator.stack). Needs running
-#   delivery workers. --repo: the repository the checker reads (default .).
+#   delivery workers. --delivery-timeout N: how long each of those waits may
+#   take (default 120 s; a 100k-swipe run's expiry pass needs longer).
+#   --repo: the repository the checker reads (default .).
+#
+# Besides run.jsonl, check-*.json and deliveries-*.txt, the output folder
+# gets simulate.out (the simulator's printed summary), expired.txt (how
+# many holds the expiry pass expired) and timings.txt (each step's
+# wall-clock seconds, one "step seconds" line each). simulator-report
+# turns the folder into a results table.
 #
 # Anything after -- goes to the simulator as is, for example the stand-in
 # run (docker compose run --rm simulate-stand-in):
@@ -49,13 +57,14 @@ base=""
 api_url=""
 receiver_url=""
 repo=""
+delivery_timeout=120
 extra_sim_args=()
 
 usage() {
-    sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
     echo "flags: --seconds N  --seed N  --rate N  --cards N  --reset  --out DIR  --port N"
     echo "       --migrations-base REF"
-    echo "       --api-url URL  --receiver-url URL  --repo DIR"
+    echo "       --api-url URL  --receiver-url URL  --delivery-timeout N  --repo DIR"
     echo "       -- SIMULATOR FLAGS..."
 }
 
@@ -72,6 +81,7 @@ while [[ $# -gt 0 ]]; do
         --api-url) api_url="${2%/}"; shift 2 ;;
         --receiver-url) receiver_url="${2%/}"; shift 2 ;;
         --repo) repo="$2"; shift 2 ;;
+        --delivery-timeout) delivery_timeout="$2"; shift 2 ;;
         --) shift; extra_sim_args=("$@"); break ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
@@ -87,6 +97,15 @@ fi
 
 cd "$(dirname "$0")/.."
 mkdir -p "$out"
+: >"$out/timings.txt"
+
+# timed STEP: appends "STEP SECONDS" for the time since the previous call.
+# $SECONDS is bash's own count of seconds since the script started.
+step_started=$SECONDS
+timed() {
+    echo "$1 $((SECONDS - step_started))" >>"$out/timings.txt"
+    step_started=$SECONDS
+}
 
 echo "== migrating"
 uv run alembic upgrade head
@@ -212,8 +231,17 @@ if [[ -n "$cards" ]]; then sim_args+=(--cards "$cards"); fi
 sim_args+=(${extra_sim_args[@]+"${extra_sim_args[@]}"})
 
 echo "== simulating for ${seconds}s (seed $seed${rate:+, $rate swipes/s}${cards:+, $cards cards})"
+timed setup
+# tee keeps the printed summary. PIPESTATUS[0] is the simulator's own exit
+# code (plain $? would be tee's). Called as `run_simulator || ...`, so set -e
+# doesn't stop the script when the simulator fails.
+run_simulator() {
+    uv run simulator "${sim_args[@]}" | tee "$out/simulate.out"
+    return "${PIPESTATUS[0]}"
+}
 sim_status=0
-uv run simulator "${sim_args[@]}" || sim_status=$?
+run_simulator || sim_status=$?
+timed simulate
 
 # Stop the server before checking, so no request is still in flight. (The
 # checker reads one snapshot and would be consistent anyway, but quiet is
@@ -231,35 +259,40 @@ fi
 echo "== invariant checker, pass 1 (after the run)"
 check1=0
 uv run authz-check-invariants "${check_args[@]}" --json "$out/check-1.json" || check1=$?
+timed check-1
 
 # Every event the run created must reach the receiver, signed and once each.
 wait_for_deliveries() {
     [[ -n "$receiver_url" ]] || return 0
     echo "== waiting for every event to reach $receiver_url"
     uv run python -m authz.simulator.stack wait --receiver-url "$receiver_url" \
-        | tee "$out/deliveries-$1.txt"
+        --timeout "$delivery_timeout" | tee "$out/deliveries-$1.txt"
     return "${PIPESTATUS[0]}"
 }
 deliver1=0
 wait_for_deliveries 1 || deliver1=$?
+timed deliveries-1
 
 echo "== expiring every pending hold"
 # HOLD_EXPIRY_SECONDS=1 makes every hold older than a second due, and
 # run_once drains them batch by batch, as the worker would.
 sleep 1
-HOLD_EXPIRY_SECONDS=1 uv run python - <<'EOF'
+HOLD_EXPIRY_SECONDS=1 uv run python - <<'EOF' | tee "$out/expired.txt"
 from authz.db import get_engine
 from authz.settings import get_settings
 from authz.workers.hold_expiry import run_once
 
 print(f"expired {run_once(get_engine(), get_settings())} holds")
 EOF
+timed expire
 
 echo "== invariant checker, pass 2 (after expiry)"
 check2=0
 uv run authz-check-invariants "${check_args[@]}" --json "$out/check-2.json" || check2=$?
+timed check-2
 deliver2=0
 wait_for_deliveries 2 || deliver2=$?
+timed deliveries-2
 
 echo "== simulator exit $sim_status, checker exits $check1 and $check2," \
     "delivery checks $deliver1 and $deliver2; output in $out"
