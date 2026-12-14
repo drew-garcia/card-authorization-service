@@ -80,7 +80,8 @@ cmd_preflight() {
         --query "Budgets[?BudgetType=='COST' && BudgetLimit.Unit=='USD'].[BudgetName, BudgetLimit.Amount]" \
         --output text 2>/dev/null) || die "can't read AWS Budgets (needs budgets:ViewBudget)"
     while IFS=$'\t' read -r b amount; do
-        [[ -z "$b" ]] && continue
+        # No budgets at all comes back as the single word None.
+        [[ -z "$b" || "$b" == None || -z "${amount:-}" ]] && continue
         if python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) <= $MAX_BUDGET_USD else 1)" "$amount" \
             && [[ $(aws budgets describe-notifications-for-budget --region us-east-1 \
                 --account-id "$account" --budget-name "$b" \
