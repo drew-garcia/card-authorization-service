@@ -96,6 +96,14 @@ fi
 # DATABASE_URL; the API refuses to start without it.
 
 cd "$(dirname "$0")/.."
+
+# --reset empties every table: refuse before touching anything (even the
+# migrations) unless the database is named *_stack, *_test or *_sim. The
+# same guard as the load test's reset (src/authz/loadtest/reset.py).
+if [[ $reset -eq 1 ]]; then
+    uv run python -m authz.loadtest.reset --check
+fi
+
 mkdir -p "$out"
 : >"$out/timings.txt"
 
@@ -110,43 +118,17 @@ timed() {
 echo "== migrating"
 uv run alembic upgrade head
 
-# Inline Python for the database steps, so they use the app's own models
-# and settings (DATABASE_URL) instead of a second copy of the table list.
+# Every app table and REDIS_URL's own Redis database (the velocity windows,
+# so a rerun's cards start with clean limits). If Redis is down on purpose
+# (design-notes/redis-failure-policy.md) the windows are left: every run
+# makes new cards, so old windows could never match them.
 if [[ $reset -eq 1 ]]; then
-    echo "== emptying every table"
-    uv run python - <<'EOF'
-from sqlalchemy import text
-from sqlmodel import SQLModel
-
-import authz.models  # noqa: F401  # registers the tables
-from authz.db import get_engine
-
-tables = ", ".join(t.name for t in SQLModel.metadata.sorted_tables)
-with get_engine().begin() as conn:
-    conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
-EOF
-    # The velocity windows too, so a rerun's cards start with clean limits.
-    # Only REDIS_URL's own database (the stack's, or a throwaway one).
-    echo "== emptying the velocity windows in Redis"
-    uv run python - <<'EOF'
-import redis
-
-from authz.settings import get_settings
-
-url = get_settings().redis_url
-if url is None:
-    print("REDIS_URL not set; nothing to empty")
-else:
-    try:
-        redis.Redis.from_url(url, socket_connect_timeout=2).flushdb()
-    except (redis.ConnectionError, redis.TimeoutError) as exc:
-        # Redis down on purpose, to see the failure policy at work
-        # (design-notes/redis-failure-policy.md). Nothing to empty: every
-        # run makes new cards, so old windows could never match them.
-        print(f"Redis unreachable ({exc}); not emptied. The API will fail open.")
-EOF
+    echo "== emptying every table and the velocity windows"
+    uv run python -m authz.loadtest.reset
 fi
 
+# Inline Python for the database checks, so they use the app's own models
+# and settings (DATABASE_URL) instead of a second copy of the table list.
 uv run python - <<'EOF'
 import sys
 

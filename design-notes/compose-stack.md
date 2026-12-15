@@ -51,6 +51,8 @@ Each process has a pool of 10 connections (`DB_POOL_SIZE`):
 
 The Postgres default `max_connections` is 100, which leaves no room for scaling. The stack runs Postgres with `max_connections=200`.
 
+This table leaves out the 2 `/metrics` connections each API worker can hold, and the checker's pool. On AWS, RDS db.t4g.micro allows about 80 connections, so `docker-compose.aws.yml` runs 2 API workers and gives hold-expiry a pool of 3. The full count is in `design-notes/aws-deploy.md`, "Connection budget".
+
 ## The simulation (`simulate`)
 
 `scripts/simulate_and_check.sh` in compose mode (`--api-url`, `--receiver-url`, `--repo`):

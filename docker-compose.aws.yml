@@ -1,0 +1,66 @@
+# The stack on one EC2 instance, with Postgres on RDS instead of in a
+# container (infra/terraform/, design-notes/aws-deploy.md). An override:
+# Compose merges it over docker-compose.yml, so nothing there changes.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.aws.yml up -d --wait
+#
+# On the instance, .env sets COMPOSE_FILE to both files, so plain
+# `docker compose ...` picks this up. The instance's bootstrap writes that
+# .env from docker/aws/stack.env (the tuning below, committed) plus three
+# values from SSM Parameter Store: POSTGRES_PASSWORD, GRAFANA_ADMIN_PASSWORD
+# and RDS_ENDPOINT. `:?` makes Compose refuse to start without them instead
+# of connecting with an empty password.
+
+# The database URL for every service that talks to Postgres. Anchors don't
+# cross files, so this file has its own.
+# - authz_stack: RDS creates it (db_name), so the stack-db job isn't needed.
+# - sslmode=verify-full: encrypt AND check that the certificate is RDS's and
+#   names this host. libpq's default (prefer) encrypts but accepts any
+#   certificate, so it can't tell RDS from an impostor. The CA bundle is
+#   AWS's, downloaded by the bootstrap and mounted below.
+# - The password goes into the URL as is, which is why Terraform generates
+#   it from letters and digits only (infra/terraform/ssm.tf).
+x-aws-db-env: &aws-db-env
+  DATABASE_URL: postgresql+psycopg://authz:${POSTGRES_PASSWORD:?run on the instance, where .env has it}@${RDS_ENDPOINT:?run on the instance, where .env has it}:5432/authz_stack?sslmode=verify-full&sslrootcert=/etc/rds-ca/global-bundle.pem
+
+x-rds-ca: &rds-ca /opt/rds-ca/global-bundle.pem:/etc/rds-ca/global-bundle.pem:ro
+
+services:
+  # Not started on AWS: `up` and `run` skip services whose profile isn't
+  # active, and nothing depends on them any more (migrate, below).
+  postgres:
+    profiles: [local-db]
+  stack-db:
+    profiles: [local-db]
+
+  migrate:
+    # !reset drops the base file's depends_on (stack-db -> postgres)
+    # instead of merging into it. RDS is up before the instance even boots.
+    depends_on: !reset {}
+    environment: *aws-db-env
+    volumes: [*rds-ca]
+
+  api:
+    environment: *aws-db-env
+    volumes: [*rds-ca]
+
+  delivery:
+    environment: *aws-db-env
+    volumes: [*rds-ca]
+
+  hold-expiry:
+    environment:
+      <<: *aws-db-env
+      # It uses 2 connections (its worker and backfill threads); the default
+      # pool of 10 would hold 8 of db.t4g.micro's ~80 for nothing.
+      # Connection budget: design-notes/aws-deploy.md.
+      DB_POOL_SIZE: "3"
+    volumes: [*rds-ca]
+
+  simulate:
+    environment: *aws-db-env
+    volumes: [*rds-ca]
+
+  simulate-stand-in:
+    environment: *aws-db-env
+    volumes: [*rds-ca]

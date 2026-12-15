@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars and fill in (nothing in it is secret).
+
+# Full commit SHA to deploy; it must be pushed to GitHub. Get it with:
+#   git rev-parse HEAD
+git_ref = "<40-character commit SHA>"
+
+region = "us-east-1"

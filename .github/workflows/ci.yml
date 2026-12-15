@@ -120,6 +120,33 @@ jobs:
       - name: Check configs and run the rule tests
         run: scripts/test_alert_rules.sh
 
+  # The AWS deployment (infra/terraform/, design-notes/aws-deploy.md):
+  # formatting, validation, and the offline tests, which plan against a
+  # mocked AWS provider (no credentials, nothing created). The Compose
+  # override it deploys is checked by the unit tests above.
+  terraform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          # The same version the deployment was planned and applied with.
+          terraform_version: 1.17.3
+          # Plain terraform output, without the wrapper's step outputs.
+          terraform_wrapper: false
+      - name: Format
+        run: terraform fmt -check -recursive
+      - name: Init (providers from .terraform.lock.hcl, no backend)
+        run: terraform init -backend=false -input=false
+      - name: Validate
+        run: terraform validate
+      - name: Test (mocked provider)
+        run: terraform test
+
   # The network simulator against a real 4-worker server for 10 seconds, then
   # the invariant checker on every hard rule, before and after expiring the
   # holds the run left pending. Its own job, so it reports in a couple of
