@@ -52,7 +52,11 @@ remote() {
 import base64, json, sys
 script = "set -euo pipefail\nif [ -d /opt/card-authz ]; then cd /opt/card-authz; fi\n" + sys.argv[1]
 encoded = base64.b64encode(script.encode()).decode()
-print(json.dumps({"commands": [f"echo {encoded} | base64 -d | bash"], "executionTimeout": [sys.argv[2]]}))
+# The script is the argument of bash -c, not its stdin, and stdin is /dev/null: fed
+# through a pipe, the first command that reads stdin (docker compose run
+# without -T) swallowed the rest of the script, and bash exited 0 having
+# skipped it. That is how the first simulate run lost its summary.
+print(json.dumps({"commands": [f"bash -c \"$(echo {encoded} | base64 -d)\" < /dev/null"], "executionTimeout": [sys.argv[2]]}))
 ' "$script" "$timeout")
     command_id=$(aws ssm send-command --instance-ids "$instance" \
         --document-name AWS-RunShellScript --comment "aws_demo.sh" \
