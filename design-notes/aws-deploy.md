@@ -6,10 +6,10 @@ simulation, gets a dashboard screenshot, and comes down again the same day.
 Code: `infra/terraform/`, `docker-compose.aws.yml`, `docker/aws/stack.env`,
 `scripts/aws_demo.sh`.
 
-**Status:** deployed on 2026-12-14/15 (account on the Paid plan, $20 budget
-in place). The simulation passed on AWS and the screenshot is
-`docs/images/dashboard-aws.png`. **Destroy: pending** (kept up at the
-owner's request; see "Results").
+**Status:** deployed, demonstrated and destroyed on 2026-12-14/15 (account
+on the Paid plan, $20 budget in place). The simulation passed on AWS, the
+screenshot is `docs/images/dashboard-aws.png`, and after `terraform destroy`
+`verify-destroyed` found nothing left (see "Results").
 
 ## What gets created
 
@@ -209,6 +209,10 @@ instance), which is future work.
 - **A remote command that reads stdin:** Run Command scripts go to bash as
   the argument of `bash -c`, with stdin from `/dev/null`. Piped in, `docker
   compose run` swallowed the rest of the script (found on the real run).
+- **A stale tag search after destroy:** the Resource Groups Tagging API is
+  eventually consistent and kept listing four deleted resources.
+  `verify-destroyed` confirms each hit with its own service (a terminated
+  instance counts as gone) and counts a type it can't confirm as left.
 - **The local stack on port 3000:** the Grafana tunnel uses local port 13000,
   and `screenshot` refuses a port that already answers, so it can't capture
   the local dashboard by mistake.
@@ -218,7 +222,6 @@ instance), which is future work.
 
 ## Not done yet
 
-- `destroy` and `verify-destroyed` on the real deployment (pending, see "Results").
 - Remote state (S3 with locking) before anyone else applies.
 - Images from ECR instead of building on the instance.
 - RDS metrics (CloudWatch) on the Grafana dashboard. Postgres now has no
@@ -288,6 +291,26 @@ None of these could show up offline, and each is fixed:
 6. Preflight's budget check printed a Python traceback when the account had
    no budgets at all. It now prints a clean refusal.
 
+7. **`verify-destroyed` failed a clean destroy.** The tag search is eventually
+   consistent and still listed the terminated instance, its deleted volume
+   and both deleted security group rules. Each hit is now confirmed with its
+   own service, and the four show as "stale tag-search hit (gone)". The check
+   was tested both ways: a live security group is reported as existing, a
+   deleted volume as gone, and an unknown type as left.
+
 ### Destroy
 
-Pending: the deployment was kept up after the demo at the owner's request.
+After the demo, the deployment was kept up for a while at the owner's
+request, about 80 minutes from apply to destroy (≈ $0.12).
+
+- **`terraform destroy`:** 14 resources in 157 s. RDS took 1 min 51 s, the
+  instance 30 s.
+- **`verify-destroyed`:** nothing left in us-east-1. It found no live
+  resource tagged `Project=card-authz`, and no instance, EBS volume, RDS
+  instance, RDS snapshot or automated backup, DB subnet group, security
+  group, SSM parameter under `/card-authz`, IAM role, instance profile, or
+  RDS log group.
+- **The local state:** confirmed empty (0 resources), then deleted along
+  with its backup.
+- **Kept on purpose:** the $20 budget, and the `card-authz-deployer` IAM user
+  until the owner deletes its access key.

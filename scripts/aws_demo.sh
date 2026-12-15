@@ -284,6 +284,24 @@ cmd_destroy() {
     cmd_verify_destroyed
 }
 
+# Exit 0 if the resource behind ARN still exists (and costs or matters),
+# 1 if its own API says it's gone. Terminated instances stay listed for about
+# an hour but cost nothing, so they count as gone.
+still_exists() {
+    local arn="$1" id="${1##*/}" state
+    case "$arn" in
+        *:instance/*)
+            state=$(aws ec2 describe-instances --instance-ids "$id" \
+                --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null) || return 1
+            [[ "$state" != terminated && "$state" != None ]] ;;
+        *:volume/*) aws ec2 describe-volumes --volume-ids "$id" >/dev/null 2>&1 ;;
+        *:security-group-rule/*) aws ec2 describe-security-group-rules --security-group-rule-ids "$id" >/dev/null 2>&1 ;;
+        *:security-group/*) aws ec2 describe-security-groups --group-ids "$id" >/dev/null 2>&1 ;;
+        *:network-interface/*) aws ec2 describe-network-interfaces --network-interface-ids "$id" >/dev/null 2>&1 ;;
+        *) return 0 ;;  # can't confirm this type: assume it's still there
+    esac
+}
+
 cmd_verify_destroyed() {
     # Terraform's word isn't the proof: ask AWS. The tag search finds anything
     # tagged Project=card-authz (default_tags); the explicit checks cover
@@ -296,9 +314,16 @@ cmd_verify_destroyed() {
             echo "gone: $1"
         fi
     }
-    out=$(aws resourcegroupstaggingapi get-resources --tag-filters "Key=Project,Values=$NAME" \
-        --query 'ResourceTagMappingList[].ResourceARN' --output text)
-    check "resources tagged Project=$NAME" "$out"
+    # The tag search is eventually consistent: right after a destroy it still
+    # listed the instance, its volume and both security group rules (found on
+    # the first real run). So each hit is only a lead, confirmed with its own
+    # service; a type we can't confirm counts as left.
+    local arn live=""
+    for arn in $(aws resourcegroupstaggingapi get-resources --tag-filters "Key=Project,Values=$NAME" \
+        --query 'ResourceTagMappingList[].ResourceARN' --output text); do
+        if still_exists "$arn"; then live+="$arn "; else echo "stale tag-search hit (gone): $arn"; fi
+    done
+    check "resources tagged Project=$NAME" "${live% }"
     out=$(aws ec2 describe-instances --filters "Name=tag:Project,Values=$NAME" \
         "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down" \
         --query 'Reservations[].Instances[].InstanceId' --output text)
