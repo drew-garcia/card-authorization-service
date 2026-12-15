@@ -2,14 +2,14 @@
 
 import gc
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from sqlalchemy.exc import OperationalError
 
-from authz import metrics
+from authz import __version__, metrics
 from authz.api import advices, authorizations, cards, health, holds, webhooks
 from authz.api import metrics as metrics_route
 from authz.api.errors import database_unavailable_handler
@@ -21,7 +21,7 @@ from authz.tracing import EXCLUDED_URLS, configure_tracing_from, shutdown_tracin
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Runs once per process at startup (each uvicorn worker is a process).
 
     Logging is set up here rather than at import, so importing the app (as
@@ -74,7 +74,10 @@ def freeze_startup_objects() -> None:
     gc.freeze()
 
 
-app = FastAPI(title="Card authorization service", lifespan=lifespan)
+# version= is what /docs and /openapi.json show (FastAPI's default is 0.1.0).
+app = FastAPI(
+    title="Card authorization service", version=__version__, lifespan=lifespan
+)
 # The middleware added last is the outermost. Load shedding goes first, so it
 # runs inside RequestIdMiddleware: a shed 503 still gets an X-Request-ID and
 # a "request completed" log line.

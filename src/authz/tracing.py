@@ -17,7 +17,7 @@ the tests and native dev pay nothing for the instrumentation calls.
 import logging
 import os
 import socket
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from urllib.parse import urlsplit
 
 import httpx
@@ -26,8 +26,15 @@ from opentelemetry import metrics, trace
 from opentelemetry.context import Context
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor, RequestInfo
 from opentelemetry.instrumentation.redis import RedisInstrumentor
-from opentelemetry.instrumentation.sqlalchemy.engine import EngineTracer
-from opentelemetry.sdk.resources import SERVICE_INSTANCE_ID, SERVICE_NAME, Resource
+from opentelemetry.instrumentation.sqlalchemy.engine import (  # pyright: ignore[reportMissingTypeStubs]
+    EngineTracer,  # the package has no py.typed marker, so pyright has no types
+)
+from opentelemetry.sdk.resources import (
+    SERVICE_INSTANCE_ID,
+    SERVICE_NAME,
+    SERVICE_VERSION,
+    Resource,
+)
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import (
@@ -43,6 +50,7 @@ from opentelemetry.trace.span import Span, TraceState
 from opentelemetry.util.types import Attributes
 from sqlalchemy import Engine
 
+from authz import __version__
 from authz.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -117,6 +125,20 @@ def make_sampler(ratio: float) -> Sampler:
     return ParentBased(root=DropParentlessClientSpans(TraceIdRatioBased(ratio)))
 
 
+def make_resource(service_name: str) -> Resource:
+    """What every span from this process says about where it came from."""
+    return Resource.create(
+        {
+            SERVICE_NAME: service_name,
+            # Which release made a span: Jaeger shows it, so a trace from
+            # before and after a deploy can be told apart.
+            SERVICE_VERSION: __version__,
+            # Tells apart the four API worker processes, and the replicas.
+            SERVICE_INSTANCE_ID: f"{socket.gethostname()}-{os.getpid()}",
+        }
+    )
+
+
 def configure_tracing(
     endpoint: str | None, service_name: str, sample_ratio: float = 1.0
 ) -> bool:
@@ -137,14 +159,9 @@ def configure_tracing(
     # exporter (and its protobuf modules).
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-    resource = Resource.create(
-        {
-            SERVICE_NAME: service_name,
-            # Tells apart the four API worker processes, and the replicas.
-            SERVICE_INSTANCE_ID: f"{socket.gethostname()}-{os.getpid()}",
-        }
+    provider = TracerProvider(
+        resource=make_resource(service_name), sampler=make_sampler(sample_ratio)
     )
-    provider = TracerProvider(resource=resource, sampler=make_sampler(sample_ratio))
     # The OTEL_EXPORTER_OTLP_ENDPOINT env var means the collector's base URL,
     # and the SDK appends /v1/traces to it; a URL passed to the constructor
     # is used as is. Appending it here keeps the variable's standard meaning.
@@ -155,7 +172,7 @@ def configure_tracing(
     trace.set_tracer_provider(provider)
     _provider = provider
     # Patches the redis client class, so every Redis call is a span.
-    RedisInstrumentor().instrument(tracer_provider=provider)
+    RedisInstrumentor().instrument(tracer_provider=provider)  # pyright: ignore[reportUnknownMemberType]  # untyped **kwargs
     logger.info(
         "tracing to %s as %s, sampling %g of new traces",
         traces_url,
@@ -228,7 +245,7 @@ def _redact_url_hook(span: Span, request: RequestInfo) -> None:
     if not span.is_recording():
         return
     redacted = safe_url(str(request.url))
-    recorded = getattr(span, "attributes", None) or {}
+    recorded: Mapping[str, object] = getattr(span, "attributes", None) or {}
     for key in ("http.url", "url.full"):
         if key in recorded:
             span.set_attribute(key, redacted)

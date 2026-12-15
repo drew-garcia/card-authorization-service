@@ -43,7 +43,7 @@ def _pool_limits() -> tuple[int, int]:
     pool = get_engine().pool
     assert isinstance(pool, QueuePool)
     # SQLAlchemy has no public getter for the overflow limit.
-    return pool.size(), pool._max_overflow  # pyright: ignore[reportPrivateUsage]
+    return pool.size(), pool._max_overflow
 
 
 def test_pool_is_fixed_size_by_default() -> None:
@@ -92,7 +92,7 @@ def test_the_scrape_pool_is_small_separate_and_quick_to_give_up() -> None:
     assert isinstance(pool, QueuePool)
     assert metrics_engine is not get_engine()
     assert pool.size() == 1
-    assert pool._max_overflow == 1  # pyright: ignore[reportPrivateUsage]
+    assert pool._max_overflow == 1
     assert pool.timeout() == METRICS_POOL_TIMEOUT_SECONDS < 4
     assert get_metrics_engine() is metrics_engine
 
@@ -105,12 +105,12 @@ def test_dispose_forgets_both_engines() -> None:
 
 
 def test_pre_ping_is_on_by_default() -> None:
-    assert get_engine().pool._pre_ping is True  # pyright: ignore[reportAttributeAccessIssue]
+    assert get_engine().pool._pre_ping is True
 
 
 def test_pre_ping_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DB_POOL_PRE_PING", "false")
-    assert get_engine().pool._pre_ping is False  # pyright: ignore[reportAttributeAccessIssue]
+    assert get_engine().pool._pre_ping is False
 
 
 def test_a_request_waits_at_most_the_pool_timeout_for_a_connection() -> None:

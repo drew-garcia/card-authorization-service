@@ -53,7 +53,7 @@ def full_process(client: TestClient) -> Iterator[LoadShedMiddleware]:
     client.get("/healthz")  # builds the middleware stack and loads the limits
     shedder = _load_shedder()
     # _load_limits has run, so the cap is the configured one.
-    cap = shedder._max_in_flight  # pyright: ignore[reportPrivateUsage]
+    cap = shedder._max_in_flight
     assert cap is not None
     saved = shedder.in_flight
     shedder.in_flight = cap

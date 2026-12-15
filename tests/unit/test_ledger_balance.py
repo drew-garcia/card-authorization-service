@@ -29,7 +29,7 @@ def test_model_and_service_list_the_same_accounts_and_kinds() -> None:
 def _check_sql(table: type[LedgerEntryRow] | type[LedgerTransactionRow]) -> str:
     """The text of every CHECK constraint on the model's table."""
     return " ".join(
-        str(c.sqltext)  # pyright: ignore[reportAttributeAccessIssue]
+        str(c.sqltext)
         for c in table.__table__.constraints  # pyright: ignore[reportAttributeAccessIssue]
         if c.__class__.__name__ == "CheckConstraint"
     )

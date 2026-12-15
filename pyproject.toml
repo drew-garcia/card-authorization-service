@@ -1,6 +1,6 @@
 [project]
 name = "card-authorization-service"
-version = "0.2.0"
+version = "0.4.0"
 description = "A FastAPI and Postgres service that approves or declines card swipes in real time and stays correct under concurrent requests, retries and failures."
 readme = "README.md"
 authors = [
@@ -26,7 +26,6 @@ dependencies = [
 ]
 
 [project.scripts]
-authz = "authz:main"
 authz-hold-expiry = "authz.workers.hold_expiry:main"
 authz-delivery = "authz.workers.delivery:main"
 authz-fake-customer = "authz.simulator.customer:main"
@@ -45,6 +44,7 @@ dev = [
     "py-spy>=0.4.4",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "pytest-repeat>=0.9.4",
     "pyyaml>=6.0.3",
     "ruff>=0.17.5",
@@ -67,3 +67,64 @@ module-name = "authz"
 [tool.fastapi]
 # Lets `uv run fastapi dev` find the app without a path argument.
 entrypoint = "authz.main:app"
+
+[tool.ruff.lint]
+# Ruff's default rule set covers imports, pyupgrade and bugbear but not
+# unused imports (F401); the existing `# noqa: F401` lines mark the imports
+# kept for their side effects (registering the models' tables).
+extend-select = ["F401"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+# Everything else is checked in pyright's standard mode.
+typeCheckingMode = "standard"
+# Strict on the code that runs in the service (API, services, workers and the
+# modules they share). Strict mode also rejects values whose type pyright
+# can't fully work out ("Unknown"), which is where bugs hide behind Any.
+# simulator/, checker/ and loadtest/ are tools and stay on standard.
+strict = [
+    "src/authz/api",
+    "src/authz/services",
+    "src/authz/workers",
+    "src/authz/backlog_metrics.py",
+    "src/authz/db.py",
+    "src/authz/invariants.py",
+    "src/authz/logging.py",
+    "src/authz/main.py",
+    "src/authz/metrics.py",
+    "src/authz/models.py",
+    "src/authz/schemas.py",
+    "src/authz/settings.py",
+    "src/authz/tracing.py",
+]
+# A `# pyright: ignore` that no longer hides anything is an error, so stale
+# ignores can't pile up.
+reportUnnecessaryTypeIgnoreComment = "error"
+
+[tool.coverage.run]
+# Measure the service's package only, not the tests or the simulator.
+source_pkgs = ["authz"]
+# Branch coverage: an `if` counts as covered only when both ways were taken.
+branch = true
+# The concurrency tests run the app under `uvicorn --workers N` and the
+# delivery workers as subprocesses. patch = ["subprocess"] starts coverage
+# in every Python child process too, and each process writes its own
+# .coverage.* file (parallel); `coverage combine` merges them.
+parallel = true
+patch = ["subprocess"]
+# The fixtures stop servers and workers with SIGTERM: save their data then.
+sigterm = true
+
+[tool.coverage.report]
+# CI measures the unit and integration tests: 90.8% at v0.4. The floor sits
+# about 2 points under it, so coverage can't drop unnoticed; raise it as
+# coverage grows (design-notes/agent-log.md, v0.4).
+fail_under = 88
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "assert_never\\(",
+    "@overload",
+]

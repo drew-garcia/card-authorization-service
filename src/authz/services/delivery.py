@@ -27,10 +27,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import and_, exists, func, insert, or_, text, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
@@ -176,17 +177,18 @@ def fan_out(session: Session, *, limit: int) -> int:
     when another fan-out is running right now.
     """
     try:
-        if not session.execute(_FAN_OUT_LOCK_SQL, {"key": FAN_OUT_LOCK_KEY}).scalar():
+        if not session.execute(_FAN_OUT_LOCK_SQL, {"key": FAN_OUT_LOCK_KEY}).scalar():  # pyright: ignore[reportDeprecated]  # raw SQL
             session.rollback()
             return 0
-        result = session.execute(_FAN_OUT_SQL, {"limit": limit})
+        result = session.execute(_FAN_OUT_SQL, {"limit": limit})  # pyright: ignore[reportDeprecated]  # raw SQL
         session.commit()  # also releases the fan-out lock
     except Exception:
         session.rollback()
         raise
     # rowcount exists on the CursorResult an UPDATE returns; pyright only
-    # knows the general Result type.
-    return result.rowcount  # pyright: ignore[reportAttributeAccessIssue]
+    # knows the general Result type. cast() does nothing at runtime: it only
+    # tells pyright which type the value already is.
+    return cast(CursorResult[Any], result).rowcount
 
 
 # --- Step 2: delivery ------------------------------------------------------
@@ -249,7 +251,7 @@ _TAKE_SLOT_SQL = text(
 
 
 def _take_slot(session: Session, endpoint_id: UUID, max_in_flight: int) -> bool:
-    slot = session.execute(
+    slot = session.execute(  # pyright: ignore[reportDeprecated]  # raw SQL
         _TAKE_SLOT_SQL, {"n": max_in_flight, "endpoint_id": str(endpoint_id)}
     ).scalar_one_or_none()
     return slot is not None
@@ -306,7 +308,7 @@ def _claim(
         )
         .order_by(col(d.event_created_at), col(d.event_id))
         .limit(limit)
-        .with_for_update(of=d, skip_locked=True)  # pyright: ignore[reportArgumentType]
+        .with_for_update(of=d, skip_locked=True)
     ).all()
     return [
         (

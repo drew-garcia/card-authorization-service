@@ -39,7 +39,7 @@ def create_advice(request: AdviceRequest, session: SessionDep) -> AdviceResponse
     (review_reason). The response says how the advice was reconciled with
     what we had for the same swipe (outcome).
     """
-    fields = {
+    fields: dict[str, object] = {
         "advice_id": request.advice_id,
         "network_request_id": request.authorization.network_request_id,
         "card_id": request.authorization.card_id,

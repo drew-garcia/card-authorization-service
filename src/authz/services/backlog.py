@@ -79,11 +79,11 @@ def read_backlog(
     try:
         # set_config(..., true) is SET LOCAL, with the value as a bind
         # parameter (SET itself can't take one).
-        session.execute(
+        session.execute(  # pyright: ignore[reportDeprecated]  # raw SQL
             text("SELECT set_config('statement_timeout', :ms, true)"),
             {"ms": str(statement_timeout_ms)},
         )
-        row = session.execute(
+        row = session.execute(  # pyright: ignore[reportDeprecated]  # raw SQL
             _BACKLOG_SQL, {"hold_expiry_seconds": hold_expiry_seconds}
         ).one()
     finally:

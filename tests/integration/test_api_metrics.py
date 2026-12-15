@@ -296,7 +296,7 @@ def full_process(client: TestClient) -> Iterator[LoadShedMiddleware]:
     """Every slot taken, as in test_api_load_shedding.py."""
     client.get("/healthz")
     shedder = _load_shedder()
-    cap = shedder._max_in_flight  # pyright: ignore[reportPrivateUsage]
+    cap = shedder._max_in_flight
     assert cap is not None
     saved = shedder.in_flight
     shedder.in_flight = cap

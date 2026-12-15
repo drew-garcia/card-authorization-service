@@ -300,7 +300,7 @@ def make_client(url: str, timeout_seconds: float) -> redis.Redis:
     NOSCRIPT and is sent again as EVAL (up to two timeouts), and resolving
     the host name isn't bounded by either (use an IP or a local resolver).
     """
-    return redis.Redis.from_url(
+    return redis.Redis.from_url(  # pyright: ignore[reportUnknownMemberType]  # redis-py: untyped **kwargs
         url,
         socket_timeout=timeout_seconds,
         socket_connect_timeout=timeout_seconds,

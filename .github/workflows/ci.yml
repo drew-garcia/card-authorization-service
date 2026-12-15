@@ -89,7 +89,10 @@ jobs:
       - name: Pytest (unit and integration)
         # -rxX lists expected failures (xfail) and unexpected passes (xpass) in the summary.
         # The concurrency suite runs in the next step instead, so it isn't run 11 times.
-        run: uv run pytest -rxX --ignore=tests/concurrency
+        # --cov measures coverage ([tool.coverage] in pyproject.toml). The
+        # floor (fail_under) is checked in "Coverage report" below, not here,
+        # so this step fails only when a test does.
+        run: uv run pytest -rxX --ignore=tests/concurrency --cov --cov-report= --cov-fail-under=0
 
       - name: Pytest (concurrency, 10 runs)
         # A race can pass by luck once, so run every concurrency test 10 times.
@@ -99,6 +102,30 @@ jobs:
         # files (JSON lines; every 500 is a "request failed" line with its
         # traceback), uploaded below when the suite fails.
         run: uv run pytest -rxX tests/concurrency --count 10 --basetemp="$RUNNER_TEMP/pytest"
+
+      # Coverage comes from the unit and integration tests only. The
+      # concurrency suite runs without it: tracing slows its live servers
+      # enough to fail its latency assertions (shed p99 3.8 s against 2 s),
+      # and a traced pass would add about 8 minutes. Run locally with
+      # `uv run pytest --cov` over everything, it measures about 95%,
+      # subprocesses included.
+      - name: Coverage report
+        if: ${{ !cancelled() }}
+        run: |
+          uv run coverage report --format=markdown > coverage.md || status=$?
+          { echo "## Coverage (unit and integration tests)"; cat coverage.md; } >> "$GITHUB_STEP_SUMMARY"
+          uv run coverage html
+          # Prints the table, and fails the step under fail_under.
+          uv run coverage report
+          exit "${status:-0}"
+
+      - name: Upload coverage report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-html
+          path: htmlcov/
+          if-no-files-found: ignore
 
       - name: Upload server and worker logs
         if: failure()

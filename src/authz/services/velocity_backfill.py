@@ -79,7 +79,7 @@ def make_backfill_client(url: str) -> redis.Redis:
     """A client for the worker. Not velocity.make_client: no swipe waits on
     this, so a 2 s timeout instead of 50 ms (a pipeline of 500 script calls
     takes longer than one), and redis-py's default retries."""
-    return redis.Redis.from_url(url, socket_timeout=2, socket_connect_timeout=2)
+    return redis.Redis.from_url(url, socket_timeout=2, socket_connect_timeout=2)  # pyright: ignore[reportUnknownMemberType]  # redis-py: untyped **kwargs
 
 
 def backfill_unchecked(
@@ -105,7 +105,7 @@ def backfill_unchecked(
     watermark = after
     cursor: tuple[datetime, UUID] | None = None
     while True:
-        rows = session.execute(
+        rows = session.execute(  # pyright: ignore[reportDeprecated]  # raw SQL
             text(
                 """
                 SELECT id, card_id, network_request_id, amount_cents, created_at
@@ -137,7 +137,7 @@ def backfill_unchecked(
             return BackfillResult(added, watermark)
         # transaction=False: a plain pipeline, every call in one round trip.
         # The script is atomic per swipe, which is all that matters.
-        pipe = client.pipeline(transaction=False)
+        pipe = client.pipeline(transaction=False)  # pyright: ignore[reportUnknownMemberType]  # redis-py: untyped shard_hint
         for _id, card_id, network_request_id, amount_cents, created_at in rows:
             script(
                 keys=card_keys(card_id),

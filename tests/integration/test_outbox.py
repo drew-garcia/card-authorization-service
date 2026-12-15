@@ -84,7 +84,7 @@ def events(engine: Engine, event_type: str | None = None) -> list[dict[str, Any]
         sql += " WHERE event_type = :t"
     with engine.connect() as conn:
         rows = conn.execute(text(sql + " ORDER BY created_at, id"), {"t": event_type})
-        return [dict(row._mapping) for row in rows]  # pyright: ignore[reportPrivateUsage]
+        return [dict(row._mapping) for row in rows]
 
 
 def snapshot(engine: Engine) -> dict[str, object]:
