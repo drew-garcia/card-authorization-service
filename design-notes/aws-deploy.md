@@ -6,9 +6,10 @@ simulation, gets a dashboard screenshot, and comes down again the same day.
 Code: `infra/terraform/`, `docker-compose.aws.yml`, `docker/aws/stack.env`,
 `scripts/aws_demo.sh`.
 
-**Status:** the code, offline tests and runbook are done. The real deploy
-(apply, simulate, screenshot, destroy) hasn't run yet and is the follow-up.
-"Results" below is filled in when it does.
+**Status:** deployed on 2026-12-14/15 (account on the Paid plan, $20 budget
+in place). The simulation passed on AWS and the screenshot is
+`docs/images/dashboard-aws.png`. **Destroy: pending** (kept up at the
+owner's request; see "Results").
 
 ## What gets created
 
@@ -205,13 +206,19 @@ instance), which is future work.
   users: `up` retries the pull 3 times.
 - **No AZ offers the instance type:** a precondition says so, instead of a
   cryptic API error.
+- **A remote command that reads stdin:** Run Command scripts go to bash as
+  the argument of `bash -c`, with stdin from `/dev/null`. Piped in, `docker
+  compose run` swallowed the rest of the script (found on the real run).
+- **The local stack on port 3000:** the Grafana tunnel uses local port 13000,
+  and `screenshot` refuses a port that already answers, so it can't capture
+  the local dashboard by mistake.
 - **Rotating a password:** bump `secrets_version`. RDS and SSM change in
   the same apply, but the instance's `.env` was written at boot, so also
   `-replace=aws_instance.this` (or rerun the bootstrap's SSM step).
 
 ## Not done yet
 
-- The real run: apply, simulate, screenshot, destroy, `verify-destroyed`.
+- `destroy` and `verify-destroyed` on the real deployment (pending, see "Results").
 - Remote state (S3 with locking) before anyone else applies.
 - Images from ECR instead of building on the instance.
 - RDS metrics (CloudWatch) on the Grafana dashboard. Postgres now has no
@@ -221,6 +228,66 @@ instance), which is future work.
 
 ## Results
 
-To be filled in by the follow-up run: apply time, bootstrap and first-build
-time, the simulation's checker result and decision latency on a t4g.large
-next to the local box, the screenshot, and the `verify-destroyed` output.
+One deploy on 2026-12-14/15, commit `641de70` on the instance (later commits
+only changed `aws_demo.sh`, which runs locally), us-east-1, t4g.large plus
+db.t4g.micro.
+
+| step | result |
+|---|---|
+| `preflight` | passed: budget `monthly-20` at $20 with an alert, commit pushed |
+| `plan` | 14 to add, read resource by resource. A second plan an hour later was identical |
+| `apply` | 358 s, RDS 5 min 36 s of it, the instance 14 s |
+| `check-state` | both passwords in SSM (32 and 24 characters), **neither in `terraform.tfstate`** |
+| bootstrap | 86 s (Docker, the AWS CLI snap, clone, CA bundle, `.env` 0600 root) |
+| `up` | 10 containers healthy, 57 s including the image build |
+| RDS connection | PostgreSQL 17.9, **TLS 1.3**, `sslmode=verify-full`, `max_connections` **79** (the budget assumed ~80) |
+| migrations | ran on RDS to head `607da4e737a2` |
+
+**The simulation** ran 180 s at 10/s with the velocity limits raised:
+
+- **Swipes:** 1,801 (1,487 approved, 314 `insufficient_funds`) out of 3,763 requests.
+- **Invariant checker:** all 7 rules and the velocity policy hold, both passes. Every repeat got its original answer, and all 100 cards' balances matched the simulator's books.
+- **Webhooks:** **3,288 of 3,288 delivered once**: 0 dead, 0 bad signatures, 0 out of order.
+- **Swipe latency:** p50 26 ms, p99 322 ms (client side).
+- **Decision SLO:** **93.7%** of answered decisions came in under 100 ms. The dashboard tile shows **87.74%**, because the SLO also counts shed swipes as failures (`docker/prometheus/rules/slo.yml`). Either way, the 99% target is missed.
+- **Load shedding:** 259 requests were shed with 503 and retried. Most hit the setup burst, when 100 cards are created at once against 2 workers × 8 slots: 76 of 176 card creations were shed.
+- **Other:** 1 `ReadError`, as in the 100k run, where it wasn't traced.
+
+So the AWS box behaves like the local one under load: correct, and missing the decision SLO, with 2 API workers instead of 4. A second, 30-second run (to test a script fix) also passed.
+
+![The dashboard on AWS](../docs/images/dashboard-aws.png)
+
+### Found on the real run, all in `scripts/aws_demo.sh`
+
+None of these could show up offline, and each is fixed:
+
+1. **Every remote command failed.** `AWS-RunShellScript` runs its commands
+   with `sh`, which is dash on Ubuntu, and dash rejects `set -o pipefail`.
+   Scripts now go to bash base64-encoded, so there's no quoting to get wrong.
+2. **The first status check failed,** because it ran `cd /opt/card-authz`
+   before the bootstrap had cloned the repository. The `cd` is now
+   conditional.
+3. **Polling could loop forever.** An API error counted as "Pending" with no
+   limit. Polling now stops at the command's own timeout.
+4. **`simulate` lost its summary.** The script reached bash through a pipe,
+   and `docker compose run` (without `-T`) read the rest of it as its own
+   stdin. Bash exited 0 having skipped the summary lines. The script is now
+   an argument, with stdin from `/dev/null`, and is tested with a command
+   that reads stdin.
+5. **The screenshot step:**
+   - Playwright's downloaded Chromium needs libraries this host lacks.
+   - A fixed wait captured empty graphs.
+   - A full-page capture put Grafana's kiosk footer across the SLO tiles.
+   - Local port 3000 is the local stack's Grafana, so the tunnel would have
+     captured the wrong dashboard.
+
+   Now: the pinned official Playwright image on the host network, a script
+   that waits for all six graphs (`scripts/aws_screenshot.js`), the tunnel on
+   13000 in its own process group, and a refusal to use a port that already
+   answers.
+6. Preflight's budget check printed a Python traceback when the account had
+   no budgets at all. It now prints a clean refusal.
+
+### Destroy
+
+Pending: the deployment was kept up after the demo at the owner's request.
