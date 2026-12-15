@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from sqlalchemy.exc import OperationalError
 
-from authz import metrics
+from authz import __version__, metrics
 from authz.api import advices, authorizations, cards, health, holds, webhooks
 from authz.api import metrics as metrics_route
 from authz.api.errors import database_unavailable_handler
@@ -74,7 +74,10 @@ def freeze_startup_objects() -> None:
     gc.freeze()
 
 
-app = FastAPI(title="Card authorization service", lifespan=lifespan)
+# version= is what /docs and /openapi.json show (FastAPI's default is 0.1.0).
+app = FastAPI(
+    title="Card authorization service", version=__version__, lifespan=lifespan
+)
 # The middleware added last is the outermost. Load shedding goes first, so it
 # runs inside RequestIdMiddleware: a shed 503 still gets an X-Request-ID and
 # a "request completed" log line.
