@@ -45,7 +45,7 @@ def _rows(engine: Engine) -> list[dict[str, Any]]:
                 " FROM outbox_events ORDER BY created_at, id"
             )
         )
-        return [dict(row._mapping) for row in rows]  # pyright: ignore[reportPrivateUsage]
+        return [dict(row._mapping) for row in rows]
 
 
 def _trace_id(traceparent: str) -> int:
@@ -194,7 +194,7 @@ def test_expired_hold_events_carry_their_batch_span(
         redis_url="unused",
         hold_expiry_seconds=WINDOW_SECONDS,
         hold_expiry_batch_size=100,
-    )  # pyright: ignore[reportCallIssue]
+    )
 
     assert run_once(engine, settings) == 2
 

@@ -137,7 +137,7 @@ def read_log(path: Path) -> list[dict[str, Any]]:
 def _cents_fields(value: Any, where: str) -> Iterator[str]:
     """Every *_cents field, at any depth, whose value isn't a plain int."""
     if isinstance(value, dict):
-        for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
+        for key, item in value.items():
             if (
                 isinstance(key, str)
                 and key.endswith("_cents")
@@ -147,7 +147,7 @@ def _cents_fields(value: Any, where: str) -> Iterator[str]:
                 yield f"{where}: {key} = {item!r}"
             yield from _cents_fields(item, where)
     elif isinstance(value, list):
-        for item in value:  # pyright: ignore[reportUnknownVariableType]
+        for item in value:
             yield from _cents_fields(item, where)
 
 
@@ -173,7 +173,7 @@ def _load_rows(engine: Engine) -> dict[str, dict[str, Row]]:
 def _matches(response: Any, expected: dict[str, Any]) -> bool:
     if not isinstance(response, dict):
         return False
-    return all(response.get(k) == v for k, v in expected.items())  # pyright: ignore[reportUnknownMemberType]
+    return all(response.get(k) == v for k, v in expected.items())
 
 
 def check_run_log(path: Path, engine: Engine, findings: Findings) -> None:

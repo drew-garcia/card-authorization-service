@@ -302,7 +302,7 @@ def test_the_one_event_check_scales_linearly(engine: Engine) -> None:
     """No correlated subquery: Postgres runs one of those per row, so with
     thousands of expired holds the check passed its 60 s statement timeout
     (design-notes/bugs.md, bug 5). The plan must not contain a SubPlan."""
-    [check] = [c for c in db._checks(strict=True) if c.name == ONE_EVENT_CHECK]  # pyright: ignore[reportPrivateUsage]
+    [check] = [c for c in db._checks(strict=True) if c.name == ONE_EVENT_CHECK]
     with Session(engine) as s:
         plan = "\n".join(
             row[0] for row in s.execute(text(f"EXPLAIN {check.sql}")).all()

@@ -46,7 +46,7 @@ def create_capture(request: CaptureRequest, session: SessionDep) -> CaptureRespo
     The captured amount stays spent; the rest of the hold goes back to the
     card. Only a pending hold can be captured, once, for at most its amount.
     """
-    fields = {
+    fields: dict[str, object] = {
         "network_capture_id": request.network_capture_id,
         "authorization_id": request.authorization_id,
         "amount_cents": request.amount_cents,
@@ -79,7 +79,7 @@ def create_reversal(request: ReversalRequest, session: SessionDep) -> ReversalRe
 
     Only a pending hold can be reversed.
     """
-    fields = {
+    fields: dict[str, object] = {
         "network_reversal_id": request.network_reversal_id,
         "authorization_id": request.authorization_id,
     }

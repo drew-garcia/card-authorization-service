@@ -102,7 +102,7 @@ def _row(engine: Engine, event_id: UUID) -> dict[str, Any]:
             ),
             {"id": event_id},
         ).one()
-    return dict(row._mapping)  # pyright: ignore[reportPrivateUsage]
+    return dict(row._mapping)
 
 
 def _attempts(engine: Engine, event_id: UUID) -> list[dict[str, Any]]:
@@ -116,7 +116,7 @@ def _attempts(engine: Engine, event_id: UUID) -> list[dict[str, Any]]:
             ),
             {"id": event_id},
         ).all()
-    return [dict(r._mapping) for r in rows]  # pyright: ignore[reportPrivateUsage]
+    return [dict(r._mapping) for r in rows]
 
 
 def _undelivered(engine: Engine) -> int:

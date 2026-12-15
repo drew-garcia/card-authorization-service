@@ -50,7 +50,7 @@ def check_invariants(session: Session) -> list[str]:
 def ledger_balance_problems(session: Session) -> list[str]:
     """Rule 1: every ledger transaction has 2+ entries that sum to zero."""
     problems: list[str] = []
-    unbalanced = session.execute(
+    unbalanced = session.execute(  # pyright: ignore[reportDeprecated]  # raw SQL
         text(
             """
             SELECT t.id, COUNT(e.id), COALESCE(SUM(e.amount_cents), 0)
@@ -73,7 +73,7 @@ def capture_ledger_problems(session: Session) -> list[str]:
     problems: list[str] = []
     # For each capture: how many ledger transactions it has, and what they
     # post to each account. FILTER limits an aggregate to matching rows.
-    bad_captures = session.execute(
+    bad_captures = session.execute(  # pyright: ignore[reportDeprecated]  # raw SQL
         text(
             """
             SELECT c.id, c.amount_cents,
@@ -118,7 +118,7 @@ def card_balance_problems(session: Session) -> list[str]:
     # index (the API never looks them up that way), so per-card subqueries
     # scanned both tables once per card. That was 2.8 s for 3,400 cards and
     # 11k holds, growing as cards x holds (design-notes/results-100k.md).
-    cards = session.execute(
+    cards = session.execute(  # pyright: ignore[reportDeprecated]  # raw SQL
         text(
             """
             WITH held AS (
@@ -258,6 +258,6 @@ def outbox_problems(session: Session) -> list[str]:
     """Rule 5: at most one matching event per change, none for missing changes."""
     problems: list[str] = []
     for sql, message in _OUTBOX_CHECKS:
-        for row_id, count in session.execute(text(sql)).all():
+        for row_id, count in session.execute(text(sql)).all():  # pyright: ignore[reportDeprecated]  # raw SQL
             problems.append("outbox: " + message.format(id=row_id, count=count))
     return problems

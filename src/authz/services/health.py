@@ -12,7 +12,7 @@ def database_ok(session: Session) -> bool:
     pool alike: for a readiness check they all mean "don't send traffic here".
     """
     try:
-        session.execute(text("SELECT 1"))
+        session.execute(text("SELECT 1"))  # pyright: ignore[reportDeprecated]  # raw SQL
     except SQLAlchemyError:
         return False
     return True

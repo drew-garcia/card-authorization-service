@@ -446,7 +446,7 @@ def read_json(path: Path, *, required: bool) -> dict[str, Any] | None:
         raise ReportError(f"{path}: {e}") from e
     if not isinstance(data, dict):
         raise ReportError(f"{path}: expected a JSON object")
-    return data  # pyright: ignore[reportUnknownVariableType]
+    return data
 
 
 def read_expired(path: Path) -> int | None:

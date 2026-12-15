@@ -26,7 +26,7 @@ import json
 import logging
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -71,7 +71,7 @@ def clean_request_id(value: str | None) -> str | None:
 
 
 @contextmanager
-def bind_request_id(request_id: str | None) -> Iterator[None]:
+def bind_request_id(request_id: str | None) -> Generator[None]:
     """Set the request ID for the code inside the `with`, then restore it.
 
     set() returns a token, and reset(token) puts back whatever was there

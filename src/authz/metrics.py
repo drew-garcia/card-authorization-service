@@ -178,7 +178,8 @@ def mark_process_dead(pid: int) -> None:
     it counted still happened. Only the per-process breaker state goes.
     """
     if os.environ.get(MULTIPROC_DIR_ENV):
-        multiprocess.mark_process_dead(pid)
+        # prometheus-client leaves this function's parameters unannotated.
+        multiprocess.mark_process_dead(pid)  # pyright: ignore[reportUnknownMemberType]
 
 
 __all__ = [

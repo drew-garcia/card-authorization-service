@@ -89,4 +89,4 @@ def test_missing_field_rejected(field: str) -> None:
 def test_request_is_immutable() -> None:
     req = AuthorizationRequest.model_validate(valid_payload())
     with pytest.raises(ValidationError):
-        req.amount_cents = 1  # pyright: ignore[reportAttributeAccessIssue]
+        req.amount_cents = 1

@@ -57,4 +57,4 @@ def test_payloads_are_frozen() -> None:
         hold_status="captured",
     )
     with pytest.raises(ValidationError):
-        payload.amount_cents = 1  # pyright: ignore[reportAttributeAccessIssue]
+        payload.amount_cents = 1

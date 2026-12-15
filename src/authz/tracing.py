@@ -17,7 +17,7 @@ the tests and native dev pay nothing for the instrumentation calls.
 import logging
 import os
 import socket
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from urllib.parse import urlsplit
 
 import httpx
@@ -26,7 +26,9 @@ from opentelemetry import metrics, trace
 from opentelemetry.context import Context
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor, RequestInfo
 from opentelemetry.instrumentation.redis import RedisInstrumentor
-from opentelemetry.instrumentation.sqlalchemy.engine import EngineTracer
+from opentelemetry.instrumentation.sqlalchemy.engine import (  # pyright: ignore[reportMissingTypeStubs]
+    EngineTracer,  # the package has no py.typed marker, so pyright has no types
+)
 from opentelemetry.sdk.resources import SERVICE_INSTANCE_ID, SERVICE_NAME, Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -155,7 +157,7 @@ def configure_tracing(
     trace.set_tracer_provider(provider)
     _provider = provider
     # Patches the redis client class, so every Redis call is a span.
-    RedisInstrumentor().instrument(tracer_provider=provider)
+    RedisInstrumentor().instrument(tracer_provider=provider)  # pyright: ignore[reportUnknownMemberType]  # untyped **kwargs
     logger.info(
         "tracing to %s as %s, sampling %g of new traces",
         traces_url,
@@ -228,7 +230,7 @@ def _redact_url_hook(span: Span, request: RequestInfo) -> None:
     if not span.is_recording():
         return
     redacted = safe_url(str(request.url))
-    recorded = getattr(span, "attributes", None) or {}
+    recorded: Mapping[str, object] = getattr(span, "attributes", None) or {}
     for key in ("http.url", "url.full"):
         if key in recorded:
             span.set_attribute(key, redacted)

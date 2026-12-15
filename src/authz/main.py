@@ -2,7 +2,7 @@
 
 import gc
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -21,7 +21,7 @@ from authz.tracing import EXCLUDED_URLS, configure_tracing_from, shutdown_tracin
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Runs once per process at startup (each uvicorn worker is a process).
 
     Logging is set up here rather than at import, so importing the app (as
