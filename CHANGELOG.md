@@ -1,0 +1,58 @@
+# Changelog
+
+Each release is an annotated git tag on `main`. The numbers in brackets are pull requests.
+
+## v0.4 (2026-12-15)
+
+Tested under load and failure, and deployed once to AWS.
+
+### Load and performance
+- k6 load test of `POST /authorizations` with p99 and error-rate thresholds, a step search driver and a baseline: 12 swipes/s meets the decision SLO on the dev box [#40].
+- Optimization pass: py-spy flame graphs, `pg_stat_statements` per step, and an interleaved A/B driver. Five changes were measured and one was adopted: a `gc.freeze()` at startup, which cut GC pauses from 88–118 ms to 10–23 ms [#41].
+
+### Failure tests
+- Failure bug bash: Redis stopped, killed, paused and slowed (bugs 10–14) [#39].
+- Failure test 1: kill a delivery worker mid-delivery, with zero events lost and zero effects duplicated [#42].
+- Failure test 2: restart Postgres under load and record the recovery time (the API serves again 0.11–0.31 s after Postgres is ready). An unhandled database error is now a 500 with Retry-After [#43].
+- Failure tests 3 and 4: stop Redis mid-run and judge the fail-open policy; add 300 ms between the API and Postgres. Database timeouts (connect, pool, lock, statement, idle in transaction) now return a 503 with Retry-After [#44].
+
+### Results
+- One 102,000-swipe run (20/s for 85 min, 3,600 cards) with no invariant violation. The checker's queries were made linear, and unanswered requests are resent at the end of a run [#45].
+
+### Deployment
+- AWS on Terraform: one EC2 instance runs the Compose stack, with RDS Postgres, secrets in SSM Parameter Store and no inbound ports. `scripts/aws_demo.sh` covers the steps from preflight to verify-destroyed, and CI runs `terraform test` against a mocked provider. Deployed, demoed and destroyed once [#46].
+
+### Quality
+- Pyright runs in strict mode on the service's core modules: `api/`, `services/`, `workers/` and the modules they share. Stale `# pyright: ignore` comments are now errors.
+- Coverage report in CI: branch coverage of the unit and integration tests (90.8%), with a floor of 88%, a table in the job summary and an HTML artifact. Subprocesses are measured too.
+- One version number: `pyproject.toml` (0.4.0) feeds `/openapi.json` and the spans' `service.version`. Removed the `uv init` placeholder script and unused code. Ruff now flags unused imports.
+
+## v0.3 (2026-12-09)
+
+Usage limits in Redis, the Redis failure policy, stand-in advices, load shedding, tracing, metrics, SLOs and alerts.
+
+- Bug bash: 10-minute simulations at rising rates (6 bugs) [#26].
+- Velocity limits in Redis: 5 swipes per 10 min and $500 per 24 h, in one Lua script that fails open [#27].
+- Redis 50 ms timeouts and a circuit breaker. When Redis fails, swipes fail open and approvals are flagged for review [#29].
+- Stand-in processing: fallback approvals, `POST /advices`, Toxiproxy, and fallback overspends in the checker [#31].
+- Load shedding: a cap on requests in flight per process, with a quick 503 past it [#32].
+- OpenTelemetry tracing. Webhook deliveries join the authorization's trace [#33].
+- Prometheus metrics and a Grafana dashboard [#34]. SLOs, burn-rate and stall alerts, and Alertmanager [#36, #37].
+
+## v0.2 (2026-12-04)
+
+Transactional outbox, signed webhooks, the network simulator, the invariant checker, the Compose stack and JSON logs.
+
+- Authorization race fixes, compared, and authorizations idempotent on `network_request_id` [#9, #10, #11].
+- Holds, captures, reversals, a double-entry ledger and the hold expiry worker [#13, #14, #15].
+- Transactional outbox and a delivery worker (SKIP LOCKED, ordered per authorization, backoff) [#18, #19].
+- Signed webhooks with recorded retries, dead deliveries, replay and per-endpoint caps [#20].
+- Network simulator and an invariant checker for the 7 hard rules, with simulate-and-check in CI [#21, #22].
+- The whole stack in Docker Compose, and structured JSON logs carrying a request ID [#23, #24].
+
+## v0.1 (2026-11-20)
+
+Postgres-backed authorizations and CI.
+
+- Authorization request schema, cards and authorizations in Postgres, and a concurrent authorization race test [#3–#7].
+- GitHub Actions: Postgres, ruff, pyright, migrations and pytest [#8].

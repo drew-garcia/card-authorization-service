@@ -5,7 +5,8 @@
 A FastAPI and Postgres service that approves or declines card swipes in real time.
 
 It stays correct under concurrency, retries and failures: one run of 102,000
-simulated swipes broke no invariant ([Results](#results)).
+simulated swipes broke no invariant ([Results](#results)). Release notes are in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
@@ -830,7 +831,7 @@ Integration tests use a separate `authz_test` database. They rebuild its schema 
 the Alembic migrations on every run and empty the tables after each test.
 
 **Coverage.** CI measures branch coverage of the unit and integration tests. At v0.4 that
-was 90.75%, and the build fails under 88% (`fail_under` in `pyproject.toml`). The job
+was 90.8%, and the build fails under 88% (`fail_under` in `pyproject.toml`). The job
 summary shows the table, and the HTML report is uploaded as the `coverage-html` artifact.
 `[tool.coverage.run]` also measures the subprocesses the concurrency suite starts (uvicorn
 workers, delivery workers), so `uv run pytest --cov` over every folder gives about 95%. CI

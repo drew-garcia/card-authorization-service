@@ -116,7 +116,7 @@ patch = ["subprocess"]
 sigterm = true
 
 [tool.coverage.report]
-# CI measures the unit and integration tests: 90.75% at v0.4. The floor sits
+# CI measures the unit and integration tests: 90.8% at v0.4. The floor sits
 # about 2 points under it, so coverage can't drop unnoticed; raise it as
 # coverage grows (design-notes/agent-log.md, v0.4).
 fail_under = 88
