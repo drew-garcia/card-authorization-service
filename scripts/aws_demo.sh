@@ -213,43 +213,58 @@ cmd_simulate() {
     " $((seconds + 1800))
 }
 
+# The tunnel's local port. Not 3000: the local Compose stack's Grafana
+# usually has that, and a screenshot would quietly capture it instead.
+LOCAL_PORT="${LOCAL_PORT:-13000}"
+
 start_tunnel() {
     local instance
     instance=$(tf_out instance_id)
     aws ssm start-session --target "$instance" \
         --document-name AWS-StartPortForwardingSession \
-        --parameters '{"portNumber":["3000"],"localPortNumber":["3000"]}'
+        --parameters "{\"portNumber\":[\"3000\"],\"localPortNumber\":[\"$LOCAL_PORT\"]}"
 }
 
 cmd_tunnel() {
-    echo "Grafana on http://localhost:3000 (Ctrl-C to stop)"
+    echo "Grafana on http://localhost:$LOCAL_PORT (Ctrl-C to stop)"
     start_tunnel
 }
 
+# The official Playwright image, pinned: Chromium with every library it
+# needs, so the screenshot works on a host without them (this one lacked
+# libatk and friends for Playwright's own downloaded browsers).
+PLAYWRIGHT_IMAGE="mcr.microsoft.com/playwright:v1.66.0-noble"
+
 cmd_screenshot() {
-    local out="${1:-docs/images/dashboard-aws.png}" pid i
-    start_tunnel >/tmp/aws-demo-tunnel.log 2>&1 &
+    local out="${1:-docs/images/dashboard-aws.png}" pid base="http://localhost:$LOCAL_PORT"
+    command -v docker >/dev/null || die "docker is needed for the screenshot"
+    if curl -sf -o /dev/null --max-time 3 "$base/api/health"; then
+        die "something already listens on $LOCAL_PORT; set LOCAL_PORT to a free port"
+    fi
+    # setsid: the tunnel gets its own process group, so the cleanup below
+    # stops the Session Manager plugin too, not just the aws process.
+    setsid bash -c "$(declare -f start_tunnel tf_out tf); TF_DIR='$TF_DIR' LOCAL_PORT='$LOCAL_PORT' start_tunnel" \
+        >/tmp/aws-demo-tunnel.log 2>&1 &
     pid=$!
-    trap 'kill $pid 2>/dev/null || true' RETURN
-    for i in $(seq 60); do
-        curl -sf -o /dev/null http://localhost:3000/api/health && break
+    trap 'kill -- -$pid 2>/dev/null || true' RETURN
+    for _ in $(seq 60); do
+        curl -sf -o /dev/null --max-time 3 "$base/api/health" && break
         sleep 1
     done
-    curl -sf -o /dev/null http://localhost:3000/api/health || die "tunnel didn't come up: $(cat /tmp/aws-demo-tunnel.log)"
-    # Kiosk mode hides Grafana's menus; the anonymous viewer needs no login.
-    # The last 15 minutes covers the simulation.
-    OUT="$out" node -e '
-        const { chromium } = require("playwright");
-        (async () => {
-            const browser = await chromium.launch();
-            const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2 });
-            await page.goto("http://localhost:3000/d/authz-overview?orgId=1&kiosk&from=now-15m&to=now",
-                            { waitUntil: "networkidle" });
-            await page.waitForTimeout(8000);  // panels query Prometheus after load
-            await page.screenshot({ path: process.env.OUT, fullPage: true });
-            await browser.close();
-        })().catch((e) => { console.error(e); process.exit(1); });
-    '
+    curl -sf -o /dev/null --max-time 3 "$base/api/health" \
+        || die "tunnel didn't come up: $(cat /tmp/aws-demo-tunnel.log)"
+    mkdir -p "$(dirname "$out")"
+    # --network host: the container reaches the tunnel on the host's
+    # localhost. Kiosk mode hides Grafana's menus; refresh= turns off the
+    # 5 s auto-refresh so the page settles. The anonymous viewer needs no login.
+    docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" \
+        -e HOME=/tmp -e OUT="/out/$(basename "$out")" \
+        -e URL="$base/d/authz-overview?orgId=1&kiosk=1&from=now-30m&to=now&refresh=" \
+        -v "$ROOT/scripts/aws_screenshot.js:/work/shot.js:ro" \
+        -v "$(cd "$(dirname "$out")" && pwd):/out" \
+        "$PLAYWRIGHT_IMAGE" bash -c \
+        'cd /tmp && npm install --silent --no-audit --no-fund playwright@1.66.0 >/dev/null && cp /work/shot.js . && node shot.js'
+    [[ -s "$out" ]] || die "no screenshot written"
     echo "saved $out"
 }
 
