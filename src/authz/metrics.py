@@ -22,7 +22,6 @@ registry serves them.
 """
 
 import os
-from typing import Literal
 
 from prometheus_client import (
     REGISTRY,
@@ -78,8 +77,6 @@ LOAD_SHED = Counter(
 # a check was skipped: error, timeout or circuit_open; empty otherwise. The
 # VelocityChecksSkipped alert reads the skipped share: while it is high,
 # fraud limits are off for every card (design-notes/redis-failure-policy.md).
-VelocityResult = Literal["admitted", "exceeded", "skipped"]
-
 VELOCITY_CHECKS = Counter(
     "authz_velocity_checks",
     "Velocity checks against Redis, by result (admitted, exceeded, skipped) "
@@ -108,8 +105,6 @@ BREAKER_TRANSITIONS = Counter(
 )
 
 # --- Webhook delivery (delivery worker) -------------------------------------
-
-WebhookOutcome = Literal["delivered", "failed"]
 
 WEBHOOK_ATTEMPTS = Counter(
     "authz_webhook_attempts",

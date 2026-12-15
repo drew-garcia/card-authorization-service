@@ -68,6 +68,12 @@ module-name = "authz"
 # Lets `uv run fastapi dev` find the app without a path argument.
 entrypoint = "authz.main:app"
 
+[tool.ruff.lint]
+# Ruff's default rule set covers imports, pyupgrade and bugbear but not
+# unused imports (F401); the existing `# noqa: F401` lines mark the imports
+# kept for their side effects (registering the models' tables).
+extend-select = ["F401"]
+
 [tool.pyright]
 pythonVersion = "3.12"
 # Everything else is checked in pyright's standard mode.
