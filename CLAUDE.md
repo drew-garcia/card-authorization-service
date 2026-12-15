@@ -21,9 +21,9 @@ A portfolio project: a FastAPI service that approves or declines card swipes in 
 - Sync dependencies: `uv sync`
 - Add a dependency: `uv add <pkg>` (dev only: `uv add --dev <pkg>`)
 - Run the API: `uv run fastapi dev` (entrypoint set in `pyproject.toml`)
-- Tests: `uv run pytest`
+- Tests: `uv run pytest`; coverage as CI measures it (fails under `fail_under`): `uv run pytest --cov --ignore=tests/concurrency`, then `uv run coverage html` for `htmlcov/`
 - Lint and format: `uv run ruff check .` and `uv run ruff format .`
-- Type check: `uv run pyright`
+- Type check: `uv run pyright` (strict on the core modules listed under `[tool.pyright]` in `pyproject.toml`)
 - Databases only (for native dev and pytest): `docker compose up -d postgres redis`, then `uv run alembic upgrade head`
 - Whole stack in Docker: `docker compose up -d --wait`; simulate and check it end to end: `docker compose run --rm --build simulate` (empties the stack's own `authz_stack` database; `SIM_SECONDS`, `SIM_RATE`, `SIM_CARDS` set the run); for a 10-minute run, put `VELOCITY_MAX_AUTHORIZATIONS=1000 VELOCITY_DAILY_LIMIT_CENTS=100000000` on that same `run` command (it recreates the api with them), or most swipes stop at `velocity_exceeded` (`design-notes/velocity-limits.md`, "Sizing a simulation")
 - Stand-in run (Toxiproxy adds 1.5 s to swipes, the network approves up to $50 and sends advices): `docker compose run --rm --build simulate-stand-in` (`SIM_LATENCY_MS`, `SIM_TOXIC_STREAM=upstream|downstream`; `design-notes/stand-in-advices.md`)

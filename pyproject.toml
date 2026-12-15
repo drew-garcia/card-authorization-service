@@ -45,6 +45,7 @@ dev = [
     "py-spy>=0.4.4",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "pytest-repeat>=0.9.4",
     "pyyaml>=6.0.3",
     "ruff>=0.17.5",
@@ -94,3 +95,31 @@ strict = [
 # A `# pyright: ignore` that no longer hides anything is an error, so stale
 # ignores can't pile up.
 reportUnnecessaryTypeIgnoreComment = "error"
+
+[tool.coverage.run]
+# Measure the service's package only, not the tests or the simulator.
+source_pkgs = ["authz"]
+# Branch coverage: an `if` counts as covered only when both ways were taken.
+branch = true
+# The concurrency tests run the app under `uvicorn --workers N` and the
+# delivery workers as subprocesses. patch = ["subprocess"] starts coverage
+# in every Python child process too, and each process writes its own
+# .coverage.* file (parallel); `coverage combine` merges them.
+parallel = true
+patch = ["subprocess"]
+# The fixtures stop servers and workers with SIGTERM: save their data then.
+sigterm = true
+
+[tool.coverage.report]
+# CI measures the unit and integration tests: 90.75% at v0.4. The floor sits
+# about 2 points under it, so coverage can't drop unnoticed; raise it as
+# coverage grows (design-notes/agent-log.md, v0.4).
+fail_under = 88
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "assert_never\\(",
+    "@overload",
+]

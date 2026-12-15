@@ -822,11 +822,25 @@ the secret scan with `# secret-scan: allow` on it or on the line before.
 ```bash
 uv run pytest                 # integration tests need `docker compose up -d postgres redis`
 uv run pytest tests/concurrency --count 10   # the concurrency suite, 10 times, as CI runs it
-uv run ruff check . && uv run pyright
+uv run ruff check . && uv run pyright   # pyright is strict on the service's core modules
+uv run pytest --cov --ignore=tests/concurrency && uv run coverage html   # coverage, as CI measures it
 ```
 
 Integration tests use a separate `authz_test` database. They rebuild its schema from
 the Alembic migrations on every run and empty the tables after each test.
+
+**Coverage.** CI measures branch coverage of the unit and integration tests. At v0.4 that
+was 90.75%, and the build fails under 88% (`fail_under` in `pyproject.toml`). The job
+summary shows the table, and the HTML report is uploaded as the `coverage-html` artifact.
+`[tool.coverage.run]` also measures the subprocesses the concurrency suite starts (uvicorn
+workers, delivery workers), so `uv run pytest --cov` over every folder gives about 95%. CI
+doesn't run that suite under coverage, because tracing slows its live servers enough to
+fail its latency assertions.
+
+**Type checking.** Pyright runs in strict mode on `api/`, `services/`, `workers/` and the
+modules they share (the list is under `[tool.pyright]` in `pyproject.toml`). The tools
+(`simulator/`, `checker/`, `loadtest/`) and the tests stay in standard mode. A
+`# pyright: ignore` that no longer hides anything is an error.
 
 ## How I used a coding agent
 
