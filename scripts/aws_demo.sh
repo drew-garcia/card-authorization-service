@@ -12,6 +12,7 @@
 #   scripts/aws_demo.sh simulate          # simulate-and-check there (SIM_SECONDS, SIM_RATE)
 #   scripts/aws_demo.sh screenshot [PNG]  # tunnel Grafana to localhost:3000 and capture it
 #   scripts/aws_demo.sh tunnel            # just the tunnel (Ctrl-C to stop)
+#   scripts/aws_demo.sh run 'CMD'         # one bash command on the instance, in /opt/card-authz
 #   scripts/aws_demo.sh destroy           # terraform destroy, then verify-destroyed
 #   scripts/aws_demo.sh verify-destroyed  # exit 1 if anything of ours is still in the account
 #
@@ -43,18 +44,30 @@ tf_out() { tf output -raw "$1"; }
 remote() {
     local script="$1" timeout="${2:-1800}" instance params command_id status
     instance=$(tf_out instance_id)
-    # json.dumps, so quotes and newlines in the script survive intact.
-    params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]], "executionTimeout": [sys.argv[2]]}))' \
-        "set -euo pipefail; cd /opt/card-authz; $script" "$timeout")
+    # AWS-RunShellScript runs its commands with sh, which is dash on Ubuntu:
+    # no pipefail, no [[ ]]. So the script travels base64-encoded (no quoting
+    # to get wrong either) and runs under bash. The cd is conditional: the
+    # checkout doesn't exist until the bootstrap has cloned it.
+    params=$(python3 -c '
+import base64, json, sys
+script = "set -euo pipefail\nif [ -d /opt/card-authz ]; then cd /opt/card-authz; fi\n" + sys.argv[1]
+encoded = base64.b64encode(script.encode()).decode()
+print(json.dumps({"commands": [f"echo {encoded} | base64 -d | bash"], "executionTimeout": [sys.argv[2]]}))
+' "$script" "$timeout")
     command_id=$(aws ssm send-command --instance-ids "$instance" \
         --document-name AWS-RunShellScript --comment "aws_demo.sh" \
         --timeout-seconds 60 --parameters "$params" \
         --query Command.CommandId --output text)
+    # Right after send-command the invocation may not exist yet (an error), so
+    # an error counts as Pending, but only until the command's own timeout
+    # (plus 2 minutes) has passed: never poll forever.
+    local deadline=$((SECONDS + timeout + 120))
     while :; do
         sleep 5
         status=$(aws ssm get-command-invocation --command-id "$command_id" \
             --instance-id "$instance" --query Status --output text 2>/dev/null || echo Pending)
         case "$status" in Pending|InProgress|Delayed) ;; *) break ;; esac
+        (( SECONDS < deadline )) || { echo "remote command $command_id: no result after ${timeout}s" >&2; return 1; }
     done
     aws ssm get-command-invocation --command-id "$command_id" --instance-id "$instance" \
         --query '[StandardOutputContent, StandardErrorContent]' --output text
@@ -160,7 +173,7 @@ cmd_wait() {
         (( SECONDS - started < 1500 )) || die "bootstrap not done after 25 minutes"
         sleep 15
     done
-    echo "bootstrap done $((SECONDS - started)) s after apply"
+    echo "bootstrap done ($((SECONDS - started)) s of waiting)"
 }
 
 cmd_up() {
@@ -310,6 +323,7 @@ case "${1:-}" in
     up) cmd_up ;;
     simulate) cmd_simulate ;;
     tunnel) cmd_tunnel ;;
+    run) [[ -n "${2:-}" ]] || die "usage: run 'COMMAND'"; remote "$2" "${3:-600}" ;;
     screenshot) shift; cmd_screenshot "$@" ;;
     destroy) shift; cmd_destroy "$@" ;;
     verify-destroyed) cmd_verify_destroyed ;;
