@@ -14,6 +14,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     Text,
@@ -61,6 +62,12 @@ class AuthorizationRow(SQLModel, table=True):
             "review_reason IN ('velocity_unchecked')",
             name="ck_authorizations_review_reason",
         ),
+        Index(
+            "ix_authorizations_card_window",
+            "card_id",
+            text("coalesce(velocity_at, created_at)"),
+            postgresql_where=text("decision = 'approved'"),
+        ),
         # The review queue: flagged authorizations, oldest first. Partial, so
         # the index holds only the (rare) flagged rows however many
         # authorizations pile up.
@@ -88,6 +95,11 @@ class AuthorizationRow(SQLModel, table=True):
     # was approved on balance alone (design-notes/redis-failure-policy.md).
     # NULL for everything else, including every decline.
     review_reason: str | None = Field(default=None, sa_type=Text)
+    # Redis's admission time, independent of the shared transaction timestamp.
+    # Older approvals and approvals without Redis fall back to created_at.
+    velocity_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     # server_default: Postgres fills this in with now() on insert.
     # timezone=True gives TIMESTAMPTZ, which stores an absolute moment.
     created_at: datetime | None = Field(
@@ -492,11 +504,15 @@ class OutboxEventRow(SQLModel, table=True):
         # query stays fast however many published rows pile up.
         Index(
             "ix_outbox_events_unpublished",
-            "created_at",
+            "event_sequence",
             postgresql_where=text("published_at IS NULL"),
         ),
     )
 
+    # Allocated at INSERT, even for two events in the same transaction.
+    event_sequence: int | None = Field(
+        default=None, sa_column=Column(BigInteger, Identity(), nullable=False)
+    )
     # Also the consumers' dedupe key (the webhook-id header): delivery is
     # at-least-once.
     id: UUID = Field(default_factory=uuid4, primary_key=True)
@@ -611,18 +627,12 @@ class WebhookDeliveryRow(SQLModel, table=True):
         ),
         # The ordering rule: "what is the oldest pending delivery of this
         # authorization to this endpoint?" (see _claim in services/delivery.py).
-        # Equality on the first two columns, ORDER BY on the last two, so the
-        # LIMIT 1 reads one index entry and needs no sort. Without event_id
-        # (or with endpoint_id leading), a planner with no or stale
-        # statistics walked ix_webhook_deliveries_pending in time order
-        # instead, filtering out ~2,500 rows per candidate: 3-25 s per claim
-        # at 10,000 events, while holding an endpoint slot.
+        # Match the equality predicates and sequence order for LIMIT 1.
         Index(
             "ix_webhook_deliveries_pending_aggregate",
             "aggregate_id",
             "endpoint_id",
-            "event_created_at",
-            "event_id",
+            "event_sequence",
             postgresql_where=text("status = 'pending'"),
         ),
         # Dead deliveries, for the metrics scrape's count (services/backlog.py)
@@ -655,6 +665,7 @@ class WebhookDeliveryRow(SQLModel, table=True):
     )
     # Copied from the event, so the ordering rule needs no join.
     aggregate_id: UUID
+    event_sequence: int = Field(sa_type=BigInteger)
     event_created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), nullable=False)
     )

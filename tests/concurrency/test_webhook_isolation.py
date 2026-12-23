@@ -146,8 +146,8 @@ def test_replays_racing_workers_each_cause_exactly_one_send(
         conn.execute(
             text(
                 "INSERT INTO webhook_deliveries (id, event_id, endpoint_id,"
-                " aggregate_id, event_created_at, status, attempts)"
-                " SELECT gen_random_uuid(), id, :e, aggregate_id, created_at, 'dead', 8"
+                " aggregate_id, event_created_at, event_sequence, status, attempts)"
+                " SELECT gen_random_uuid(), id, :e, aggregate_id, created_at, event_sequence, 'dead', 8"
                 " FROM outbox_events"
             ),
             {"e": endpoint.id},

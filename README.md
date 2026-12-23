@@ -346,12 +346,16 @@ Each card has two velocity limits. Over either one, the swipe is declined with
   an `insufficient_funds` decline gives its slot back. Someone short of funds isn't
   locked out after topping up. The cost: it doesn't stop card testing, which would
   need a separate attempt-rate limit.
-- **Retries count once.** The slot is keyed on `network_request_id`. A repeat that
-  is already committed is answered from Postgres without touching Redis.
-- **When Postgres fails after Redis counted the swipe,** a `finally` gives the slot
-  back. If the process dies in between, the slot stays taken until it slides out
-  of the window. That errs on the safe side: a card can be declined early, but it
-  is never approved past a limit.
+- **Retries count once.** Committed requests replay from Postgres before taking a
+  lock. For new requests the API locks the card and checks the ID again. Redis
+  rejects a reservation with the same ID and a different amount.
+- **If the commit reply is lost**, the API checks for a committed approval under
+  the card lock before freeing the slot. If Postgres is still unreachable, the
+  slot stays reserved until it expires. This can cause an early decline.
+- **After Redis loses its windows**, the next new swipe on each card restores
+  its recent approvals from Postgres before admission. A background worker
+  continues to add approvals flagged during outages. The card lock spans the
+  Redis check, so a slow Redis can increase database pool and lock waits.
 - **Known gaps:** reversals and expiries don't give a slot back, and stand-in
   approvals ([below](#fallback-approvals-stand-in)) don't take one.
 
@@ -523,10 +527,11 @@ written before it existed don't have one. Quote it to find the request in our lo
 
 ### Ordering and concurrency
 
-- **Ordering.** A delivery waits while an earlier event of the same authorization
-  is still pending for that endpoint, so `captured` never arrives before `approved`.
-  Other authorizations and other endpoints aren't held up. A replayed old event can
-  arrive after newer ones; receivers that care should compare `created_at`.
+- **Ordering.** Postgres assigns a sequence at each outbox insert, including
+  multiple inserts in one transaction. A delivery waits while an earlier
+  event of the same authorization is pending for that endpoint. An event
+  that exhausts its retries stops blocking later deliveries. Replaying it
+  can deliver it after newer events. Timestamps alone cannot break ties.
 - **Concurrency.** Each worker process runs `DELIVERY_CONCURRENCY` threads (default
   8; it must fit in `DB_POOL_SIZE`). A batch must hold one of its endpoint's
   `max_in_flight` slots; an endpoint with every slot busy is skipped, not waited for.

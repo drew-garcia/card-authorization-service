@@ -184,8 +184,8 @@ def test_webhook_migration_keeps_sent_events_sent_and_downgrade_resends(
             conn.execute(
                 text(
                     "INSERT INTO webhook_deliveries (id, event_id, endpoint_id,"
-                    " aggregate_id, event_created_at, status, attempts, delivered_at)"
-                    " SELECT gen_random_uuid(), o.id, :e, o.aggregate_id, o.created_at,"
+                    " aggregate_id, event_created_at, event_sequence, status, attempts, delivered_at)"
+                    " SELECT gen_random_uuid(), o.id, :e, o.aggregate_id, o.created_at, o.event_sequence,"
                     " CASE WHEN o.id = :ok THEN 'delivered' ELSE 'dead' END, 0,"
                     " CASE WHEN o.id = :ok THEN now() END"
                     " FROM outbox_events o WHERE o.id IN (:ok, :bad)"
@@ -213,3 +213,49 @@ APPROVED_ID = "22222222-2222-4222-8222-222222222222"
 DECLINED_ID = "33333333-3333-4333-8333-333333333333"
 HOLD_ID = "44444444-4444-4444-8444-444444444444"
 CAPTURE_ID = "55555555-5555-4555-8555-555555555555"
+
+
+def test_legacy_advice_and_queued_deliveries_get_decision_first(
+    engine: Engine, alembic_config: Config
+) -> None:
+    try:
+        command.downgrade(alembic_config, "607da4e737a2")
+        with engine.begin() as conn:
+            conn.execute(
+                text("""
+                INSERT INTO webhook_endpoints (id, url, secret, max_in_flight)
+                VALUES (:endpoint, 'https://example.com', 'whsec_AAAA', 1)
+            """),
+                {"endpoint": CARD_ID},
+            )
+            conn.execute(
+                text("""
+                INSERT INTO outbox_events (id, aggregate_type, aggregate_id,
+                                           event_type, payload, published_at)
+                VALUES (:later, 'authorization', :card, 'authorization.approved', '{}', now()),
+                       (:earlier, 'authorization', :card, 'authorization.advised', '{}', now())
+            """),
+                {"later": DECLINED_ID, "earlier": APPROVED_ID, "card": CARD_ID},
+            )
+            conn.execute(
+                text("""
+                INSERT INTO webhook_deliveries (id, event_id, endpoint_id,
+                    aggregate_id, event_created_at, status, attempts)
+                SELECT gen_random_uuid(), id, :endpoint, aggregate_id, created_at, 'pending', 0
+                FROM outbox_events
+            """),
+                {"endpoint": CARD_ID},
+            )
+        command.upgrade(alembic_config, "head")
+        with engine.connect() as conn:
+            assert conn.execute(
+                text("""
+                SELECT o.event_type FROM webhook_deliveries d JOIN outbox_events o
+                  ON o.id = d.event_id AND o.event_sequence = d.event_sequence
+                ORDER BY d.event_sequence
+            """)
+            ).scalars().all() == ["authorization.approved", "authorization.advised"]
+    finally:
+        command.upgrade(alembic_config, "head")
+        with engine.begin() as conn:
+            conn.execute(text("TRUNCATE outbox_events, webhook_endpoints CASCADE"))

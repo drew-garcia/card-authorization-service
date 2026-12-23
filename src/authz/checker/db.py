@@ -643,15 +643,10 @@ def check_database(
         session.rollback()  # read-only: nothing to keep
 
 
-# How much shorter than the real windows the velocity checks look. The
-# limiter admits a swipe by Redis's clock, before the transaction; created_at
-# is Postgres's now() when the transaction starts, a little later (waiting
-# for a pooled connection can take up to the pool timeout, 30 s). Approvals
-# within W - slack of each other by created_at were admitted within W of each
-# other by Redis's clock, so Redis saw them all in one window. A shorter
-# window can only hold fewer approvals, so the check never reports a swipe
-# the limiter rightly admitted; what it gives up is the last 30 s of each
-# window.
+# Redis timestamps admission and Postgres timestamps the decision. Allow
+# for clock skew and scheduling delay, including historical rows where the
+# transaction began after the Redis call. The checker omits the final 30 s
+# of each window to avoid false positives near the boundary.
 VELOCITY_SLACK_SECONDS = 30
 
 # Approvals the API decided itself. A stand-in approval (an advice that

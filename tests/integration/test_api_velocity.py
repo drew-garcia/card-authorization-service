@@ -10,15 +10,19 @@ import threading
 import time
 from collections.abc import Callable
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import redis
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import OperationalError
+from sqlmodel import Session
 
 from authz.main import app
+from authz.schemas import AuthorizationRequest
 from authz.services import outbox
+from authz.services.authorizations import authorize
 from authz.services.velocity import VelocityLimiter, get_velocity_limiter
 
 MakeCard = Callable[[int], str]
@@ -319,3 +323,145 @@ def test_velocity_disabled_skips_redis(client: TestClient, make_card: MakeCard) 
     card_id = make_card(1_000_000)
     decisions = {swipe(client, card_id, f"r{i}")["decision"] for i in range(7)}
     assert decisions == {"approved"}
+
+
+def test_conflicting_reservation_cannot_approve_a_larger_amount(
+    client: TestClient,
+    make_card: MakeCard,
+    client_limiter: VelocityLimiter,
+    redis_client: redis.Redis,
+) -> None:
+    card = make_card(100_000)
+    client_limiter.reserve(UUID(card), "shared", 1)
+    response = client.post("/authorizations", json=body(card, "shared", 50_001))
+    assert response.status_code == 409
+    assert balance(client, card) == 100_000
+    assert swipe(client, card, "shared", 1)["decision"] == "approved"
+    assert redis_client.hget(f"velocity:{{{card}}}:amounts", "shared") == b"1"
+    assert (
+        swipe(client, card, "another", 50_000)["decline_reason"] == "velocity_exceeded"
+    )
+
+
+def test_lost_commit_reply_keeps_the_approved_slot(
+    client: TestClient,
+    make_card: MakeCard,
+    client_limiter: VelocityLimiter,
+    redis_client: redis.Redis,
+    engine: Engine,
+) -> None:
+    class LostReply(Session):
+        def commit(self) -> None:
+            super().commit()
+            raise OperationalError("COMMIT", {}, OSError("lost reply"))
+
+    card = make_card(100_000)
+    request = AuthorizationRequest.model_validate(body(card, "lost", 50_000))
+    with (
+        LostReply(engine) as session,
+        pytest.raises(OperationalError, match="lost reply"),
+    ):
+        authorize(session, request, limiter=client_limiter)
+    assert slots(redis_client, card) == 1
+    assert swipe(client, card, "lost", 50_000)["decision"] == "approved"
+    assert balance(client, card) == 50_000
+    assert swipe(client, card, "next", 1)["decline_reason"] == "velocity_exceeded"
+
+
+def test_flush_between_reservation_and_commit_restores_daily_amount(
+    client: TestClient,
+    make_card: MakeCard,
+    client_limiter: VelocityLimiter,
+    redis_client: redis.Redis,
+    engine: Engine,
+) -> None:
+    class FlushBeforeCommit(Session):
+        def commit(self) -> None:
+            redis_client.flushdb()
+            super().commit()
+
+    card = make_card(100_000)
+    request = AuthorizationRequest.model_validate(body(card, "before", 49_999))
+    with FlushBeforeCommit(engine) as session:
+        assert (
+            authorize(session, request, limiter=client_limiter).decision == "approved"
+        )
+    assert slots(redis_client, card) == 0
+    assert swipe(client, card, "over", 2)["decline_reason"] == "velocity_exceeded"
+    assert redis_client.hget(f"velocity:{{{card}}}:amounts", "before") == b"49999"
+    assert swipe(client, card, "fits", 1)["decision"] == "approved"
+
+
+def test_confirmed_commit_rollback_releases_the_slot(
+    client: TestClient,
+    make_card: MakeCard,
+    client_limiter: VelocityLimiter,
+    redis_client: redis.Redis,
+    engine: Engine,
+) -> None:
+    class RefusedCommit(Session):
+        def commit(self) -> None:
+            self.rollback()
+            raise OperationalError("COMMIT", {}, OSError("refused commit"))
+
+    card = make_card(100_000)
+    request = AuthorizationRequest.model_validate(body(card, "refused", 50_000))
+    with (
+        RefusedCommit(engine) as session,
+        pytest.raises(OperationalError, match="refused commit"),
+    ):
+        authorize(session, request, limiter=client_limiter)
+    assert slots(redis_client, card) == 0
+    assert balance(client, card) == 100_000
+    assert swipe(client, card, "next", 50_000)["decision"] == "approved"
+
+
+def test_rebuild_preserves_admission_time_and_excludes_stand_in(
+    client: TestClient,
+    make_card: MakeCard,
+    redis_client: redis.Redis,
+) -> None:
+    card = make_card(100_000)
+    assert swipe(client, card, "normal", 40_000)["decision"] == "approved"
+    times = f"velocity:{{{card}}}:times"
+    admitted = redis_client.zscore(times, "normal")
+    assert admitted is not None
+    response = client.post(
+        "/advices",
+        json={
+            "advice_id": "stand-in",
+            "decision": "approved",
+            "reason": "issuer_timeout",
+            "authorization": body(card, "network", 1000),
+        },
+    )
+    assert response.json()["outcome"] == "created"
+    redis_client.flushdb()
+    assert swipe(client, card, "remaining", 10_000)["decision"] == "approved"
+    assert redis_client.zscore(times, "normal") == admitted
+    assert redis_client.zscore(times, "network") is None
+    assert swipe(client, card, "over", 1)["decline_reason"] == "velocity_exceeded"
+
+
+def test_commit_and_reconciliation_both_unavailable_keep_slot(
+    make_card: MakeCard,
+    client_limiter: VelocityLimiter,
+    redis_client: redis.Redis,
+    engine: Engine,
+) -> None:
+    class Disconnected(Session):
+        def commit(self) -> None:
+            super().commit()
+            raise OperationalError("COMMIT", {}, OSError("lost reply"))
+
+        def rollback(self) -> None:
+            raise OperationalError("ROLLBACK", {}, OSError("disconnected"))
+
+    card = make_card(100_000)
+    request = AuthorizationRequest.model_validate(body(card, "unknown", 50_000))
+    with (
+        Disconnected(engine) as session,
+        pytest.raises(OperationalError, match="lost reply"),
+    ):
+        authorize(session, request, limiter=client_limiter)
+    assert slots(redis_client, card) == 1

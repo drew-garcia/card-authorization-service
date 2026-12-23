@@ -15,6 +15,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
@@ -748,3 +749,48 @@ def test_the_request_id_column_refuses_overlong_values(engine: Engine) -> None:
     """The database's own guard, behind the middleware's."""
     with pytest.raises(IntegrityError, match="ck_outbox_events_request_id_length"):
         _event_with_request_id(engine, "x" * 129)
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_stand_in_decision_precedes_advice_even_with_reversed_uuids(
+    client: TestClient,
+    engine: Engine,
+    make_card: Callable[[int], str],
+    endpoint: WebhookEndpointCreated,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+) -> None:
+    decision, advised = UUID(int=2), UUID(int=1)
+    ids = iter([decision, advised])
+    monkeypatch.setattr(outbox, "uuid4", lambda: next(ids))
+    response = client.post(
+        "/advices",
+        json={
+            "advice_id": "stand-in",
+            "decision": "approved",
+            "reason": "issuer_timeout",
+            "authorization": {
+                "network_request_id": "swipe",
+                "card_id": make_card(5000),
+                "amount_cents": 1000,
+                "currency": "USD",
+                "merchant_name": "Coffee",
+                "merchant_category_code": "5814",
+            },
+        },
+    )
+    assert response.status_code == 200
+    with Session(engine) as session:
+        assert fan_out(session, limit=batch_size) == batch_size
+        if batch_size == 1:
+            assert (
+                session.execute(
+                    text("SELECT event_id FROM webhook_deliveries")
+                ).scalar_one()
+                == decision
+            )
+    send = Recorder()
+    assert _deliver(engine, send).delivered == 1
+    assert send.sent == [decision]
+    assert _deliver(engine, send).delivered == 1
+    assert send.sent == [decision, advised]

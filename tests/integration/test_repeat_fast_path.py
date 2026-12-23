@@ -20,6 +20,7 @@ from sqlmodel import Session
 
 from authz.schemas import AuthorizationRequest
 from authz.services.authorizations import IdempotencyConflict, authorize
+from authz.services.velocity import VelocityLimiter
 
 # The make_card fixture in tests/conftest.py: balance in cents -> new card id.
 MakeCard = Callable[[int], str]
@@ -95,3 +96,21 @@ def test_a_conflicting_repeat_is_refused_while_the_card_is_locked(
         pytest.raises(IdempotencyConflict),
     ):
         authorize(s, _request(card_id, amount_cents=700), limiter=None)
+
+
+def test_velocity_lock_allows_advice_foreign_key_checks(
+    engine: Engine,
+    make_card: MakeCard,
+    unreachable_limiter: VelocityLimiter,
+) -> None:
+    # A declined advice can hold the request ID while taking KEY SHARE on
+    # the card. An exclusive FOR UPDATE here would form a deadlock cycle.
+    card = make_card(10_000)
+    with engine.connect() as holder, _session_with_lock_timeout(engine) as session:
+        holder.execute(
+            text("SELECT id FROM cards WHERE id = :id FOR KEY SHARE"), {"id": card}
+        )
+        assert (
+            authorize(session, _request(card), limiter=unreachable_limiter).decision
+            == "approved"
+        )

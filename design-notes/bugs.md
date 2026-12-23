@@ -544,7 +544,11 @@ So the idle pair tests it directly: fill the pools with a burst, restart Postgre
 
 **Why 500 and not 503.** A 503 would be the textbook status, and the plan said so. But in this service a 503 means *shed: nothing was done, sending it again is always safe* (`api/load_shedding.py`). The simulator relies on that and resends a 503'd `POST /cards`, which has no idempotency key. A connection lost at `COMMIT` leaves the outcome unknown, and a 500 already says exactly that to a network: retry with the same network ID, and the idempotency key sorts it out. A distinct 503 would need a second contract ("unavailable, outcome unknown"). That is a call for the owner, not this fix.
 
-## Finding (not fixed): a velocity slot is released when COMMIT fails after committing
+## Lost COMMIT acknowledgment (fixed for v0.5)
+
+The API now checks the durable decision while holding the card lock. See
+[velocity limits](velocity-limits.md) and the lost-reply and rollback tests
+in `tests/integration/test_api_velocity.py`. The original finding follows.
 
 In `authorize()` (`services/authorizations.py`), `verdict.approved` is set only after `session.commit()` returns. If the connection drops *during* `COMMIT` after Postgres has made the commit durable, which this test's fast shutdown can produce, `commit()` raises. The `finally` then sees `approved` false and releases the card's Redis slot. The network retries with the same `network_request_id`, takes the `_find` → `_replay` fast path and never reserves again. The approval stands but is missing from the card's velocity window. It isn't flagged `velocity_unchecked`, so the backfill won't add it back either. Money is unaffected: velocity limits under-count by one approval per such swipe until it leaves the window.
 
@@ -600,7 +604,11 @@ How to read it:
 - **Failing open is invisible to clients**: no 5xx, no extra timeouts, p99 within the box's usual noise. The breaker skips Redis entirely after the first few failures (`velocity check skipped` 253-317 lines per run, almost all `circuit_open`).
 - **The workers ride it out.** The hold expiry worker logs `velocity backfill skipped: redis unavailable` each pass and carries on; the first pass after Redis is back adds the whole outage.
 
-## Finding (not fixed): Redis coming back empty gives every card a fresh allowance
+## Empty Redis windows (fixed for v0.5)
+
+The next new swipe restores the active history under the card lock. The
+`flush` scenario now requires both the checker and the policy checks to pass.
+The original finding and measurements follow.
 
 The `flush` control: `FLUSHALL` mid-run, as a lost volume, a failover to an empty replica or an eviction policy change would. Redis never stops answering, so nothing is flagged and the backfill has nothing to add: it restores only *flagged* approvals. Every card's earlier approvals are gone from its window, and **103 approvals after the flush took their card over a limit**. The invariant checker catches it on its own (its velocity policy rule is the run's only failure: 53 count-limit and 5 daily-limit violations by its own count), which is what the control requires to pass.
 

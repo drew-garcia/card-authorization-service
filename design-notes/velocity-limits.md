@@ -6,23 +6,37 @@
 
 ## How it works
 
-Each card has two Redis keys. The `{...}` is a Redis Cluster hash tag, so both keys always live on the same node, which a script that touches both needs.
+The three per-card keys share a Redis Cluster hash tag so Lua can access them together.
 
 | Key | Type | Holds |
 |---|---|---|
 | `velocity:{<card_id>}:times` | sorted set | member `network_request_id`, score = when it was admitted (ms, Redis clock) |
 | `velocity:{<card_id>}:amounts` | hash | `network_request_id` → `amount_cents` |
+| `velocity:{<card_id>}:ready` | string | the API loaded this card’s active window from Postgres |
 
-`authorize()` now runs in this order:
+1. Replay a committed ID immediately. For a new swipe, lock the card row and
+   check the ID again after waiting. A concurrent request with another body
+   gets a 409. A reservation left behind in Redis must match the amount too.
+2. When the marker or data is missing, read active approvals using
+   `ix_authorizations_card_window`. Include flagged approvals and exclude
+   stand-ins created by the network. Merge this history at its original times
+   and check the incoming swipe in one Lua call. New approvals persist the
+   Redis timestamp in `velocity_at`. Legacy and unchecked approvals use
+   `created_at`, the transaction time shared by the event and the hold.
+   The background worker can add flagged approvals individually. Only the
+   API marks a window complete.
+3. Reserve only if both limits allow the swipe. Over a limit, record
+   `velocity_exceeded` without debiting the card. Otherwise perform the
+   guarded debit, record the decision, hold and event, and commit.
+4. Release a new reservation on a decline or confirmed failure. If the commit
+   outcome is uncertain, follow the recovery procedure below.
 
-1. **Fast path for repeats (unchanged).** If the `network_request_id` is already committed, answer from its row. Redis isn't touched.
-2. **Reserve.** One Lua script does all of the following:
-   - drops members older than 24 h;
-   - if this `network_request_id` is already a member, answers "admitted, not new". That's a retry of the same swipe, so it doesn't count twice;
-   - counts members in the last 10 minutes, and checks the sum of amounts against $500;
-   - if both fit, adds the swipe and sets both keys to expire in 24 h.
-3. **The Postgres transaction (as before).** Over a limit, it skips the debit and records a `declined` row with `velocity_exceeded` plus its outbox event. A retry of that swipe gets the same decline, even after the window has freed up.
-4. **Give back.** If this call added the slot and the swipe didn't end up approved in Postgres, the slot is released (`ZREM` + `HDEL`, in a `finally`).
+The lock protects the interval between reservation and commit. If Redis is
+flushed during that interval, the next request waits for the decision before
+reconstructing the window. This holds a database connection during the Redis
+call. A cold window requires an extra round trip and a query proportional to
+the card's active approvals. Measure hot-card contention and pool waits before
+reusing the historical throughput numbers below.
 
 **Why one Lua script:** Redis runs a script start to finish with nothing else in between. So the count, the sum and the add are one atomic step across all 4 API processes. Without it, two swipes could both read "4 so far" and both get added. That's the same read-check-write race that hard rule 3 bans in Postgres.
 
@@ -48,38 +62,22 @@ If Redis errors, or doesn't answer within `REDIS_TIMEOUT_SECONDS` (50 ms since [
 
 ## What happens if Postgres fails after Redis counted the swipe
 
-The reservation happens before the transaction, so this window exists. It's handled like this:
-
-- **An exception in the transaction** (a dropped connection, a constraint, a bug, or `COMMIT` itself failing):
-  - Postgres rolls back, so the card isn't debited.
-  - The `finally` in `authorize()` releases the slot.
-  - The network then retries with the same `network_request_id`, which reserves again and counts once.
-  - Tested by `test_a_postgres_failure_after_the_reservation_gives_the_slot_back`.
-- **The process dies between reserve and release** (`kill -9`, OOM), or the release itself can't reach Redis:
-  - The slot stays taken until it slides out of the window: 10 minutes for the count, 24 hours for the amount.
-  - The error is on the safe side. The card may be declined sooner than it should, but it never approves more than the limits.
-  - If the network retries the same `network_request_id`, the script finds its member and doesn't count it a second time.
-- **`COMMIT` raises but actually committed** (the connection drops after the server committed):
-  - We can't tell this apart from a failed commit, and we release the slot.
-  - The approval then goes uncounted, so the card gets one extra swipe in that window.
-  - We accept that: it's rare, it's bounded at one swipe, and the alternative (keeping the slot on every commit error) leaks slots for every real failure.
+A pre-commit failure releases the new slot. Once COMMIT starts, a lost
+acknowledgment leaves the outcome unknown. The API opens a fresh transaction
+and locks the same card. That waits for any pending commit and excludes a
+concurrent retry while it checks the stored decision. A committed approval
+keeps the reservation. A confirmed rollback releases it before unlocking.
+If Postgres remains unreachable or the process dies, the reservation can
+cause an early decline until its original expiry.
 
 ## Other edge cases
 
-- **Concurrent copies of one swipe** (the network retrying while the original is still running):
-  - The copies race in two places: Redis decides which copy owns the slot, and Postgres decides which copy commits. They can disagree. For example, copy A owns the slot, copy B wins the row lock and commits the approval, and A ends on the repeat path (or with a 409 if its body differs).
-  - The first version released the slot whenever "this call didn't commit an approval". That left the approval uncounted. `test_simultaneous_repeats_of_one_swipe_take_one_slot` caught it in 5 of 20 runs.
-  - The fix: release only if the `network_request_id` didn't end up approved in Postgres, whoever committed it (`_Verdict` in `authorizations.py`).
-  - What remains: if the slot's owner fails with an error while a copy without the slot commits the approval, the approval goes uncounted. That needs a concurrent retry and a failure at the same moment.
-- **Same ID, different body (409).** The 409 copy doesn't own the slot unless it reached Redis first. Then the rule above applies: the slot is kept if the original was approved. Tested by `test_one_id_with_two_bodies_at_once_counts_its_approval_once`.
-- **Order of checks.** Velocity is checked before the balance. A swipe that is both over the velocity limit and over the balance is declined `velocity_exceeded`, and the card isn't touched (no row lock).
+- **Order of checks.** The card is locked before the Redis call. Velocity takes precedence over insufficient funds.
 - **One swipe over $500** is always `velocity_exceeded`.
 - **Reversals and expiries don't give the window back.** The approval happened, and the spending limit counts approvals. This matches common issuer practice. If it should change, captures and reversals would need to know the authorization's `network_request_id`, which they do through the hold.
 - **Redis restart.** The append-only file (`--appendonly yes`, fsync every second) keeps the windows; at worst the last second is lost. Redis also forgets loaded scripts on restart. `register_script` sends `EVALSHA` and falls back to `EVAL` (tested).
 - **Memory.** Every key expires 24 h after the card's last approval. `--maxmemory-policy noeviction`: if memory fills up, writes fail and swipes fail open (logged). An eviction policy would silently reset limits instead.
-- **The read transaction before Redis.** `authorize()` ends the fast path's read transaction before calling Redis. Otherwise a pooled Postgres connection would sit "idle in transaction" during the Redis round trip, which is the pattern behind `bugs.md` bug 1.
 - **Webhooks.** `decline_reason` gains a value, `velocity_exceeded`. That's additive, so `schema_version` stays 1. A consumer that switches on the reason needs a default branch.
-- **No migration.** `authorizations.decline_reason` is plain `TEXT` with no check constraint.
 - **`REDIS_URL` is required by every process,** including the workers that don't use it. The invariant checker's rule 7 refuses a default on any `*_url` setting, since URLs can carry passwords. `VELOCITY_ENABLED=false` turns the limits off.
 
 ## Tests

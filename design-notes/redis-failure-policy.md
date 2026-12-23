@@ -86,10 +86,10 @@ Done since, in the failure bug bash (`bugs.md`, "Failure bug bash", bugs 10–14
 - **The invariant checker checks this policy.** Only approvals are flagged, the event carries the same flag as the row, and the unflagged approvals stay within both limits. A lost slot, or an approval that skipped the check without its flag, fails the run.
 - **Restart time.** Redis replays its append-only file on start and answers `LOADING` until it's done. The stack now compacts the file at 8 MB, not 64 MB, so that takes well under a second instead of up to 4.
 
-Failure test 3 (`chaos/stop_redis.sh`, `bugs.md`, "Failure test 3") checks the whole policy end to end with Redis stopped, killed or flapping mid-run, including how long the limits take to come back and that clients see no errors or extra timeouts. Its `flush` control shows the one gap it found: Redis coming back *empty* restores only the flagged approvals.
+Failure test 3 (`chaos/stop_redis.sh`, `bugs.md`, "Failure test 3") checks the whole policy end to end with Redis stopped, killed or flapping mid-run, including how long the limits take to come back and that clients see no errors or extra timeouts. The `flush` scenario now requires zero excess approvals. An empty window is [rebuilt on the next swipe](velocity-limits.md) while the API holds the card lock.
 
 Still open:
 
 - **A review endpoint or report** reading the queue (`GET /authorizations?review_reason=...`), and a way to mark a flagged authorization as reviewed.
 - **Readiness:** `/readyz` doesn't check Redis, on purpose: failing open means the API is still useful without it. A Redis outage pages through `VelocityChecksSkipped`, and doesn't take the API out of the load balancer.
-- **The first few seconds after recovery.** A swipe approved after Redis returns, but before the next backfill pass (up to 5 s), doesn't see the outage's approvals yet. Only a short gap, and both swipes are in the windows afterwards.
+- **The first few seconds after recovery.** A swipe on a still-populated window after Redis returns, but before the next backfill pass (up to 5 s), doesn't see the outage's approvals yet. Only a short gap, and both swipes are in the windows afterwards.
