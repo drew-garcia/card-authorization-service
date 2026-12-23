@@ -106,9 +106,16 @@ Latency doesn't lose the swipe; it only delays it. So an advice is reconciled wi
 
 The plain `simulate` run still passes at 25/s. At its default 50/s it is overloaded on this shared 4-vCPU box, as before this change (agent log, bug bash).
 
+## Velocity accounting
+
+A network approval is binding even when the card is at its limit. Each new
+stand-in debit increments the card's velocity revision in the same transaction.
+The next checked swipe refreshes both windows under the card lock. A matched
+approval, a retry or a later release leaves the original approval counted once.
+See [velocity limits](velocity-limits.md).
+
 ## Follow-ups
 
-- **Velocity accounting:** a stand-in approval doesn't take a slot in Redis. Velocity is a fraud control, and the advice is flagged anyway. A late approval that the network declined keeps its slot (it over-counts: the safe side).
 - **Advices for unknown cards** are refused with 404. A real issuer would need a suspense account for them.
 - **A per-card stand-in limit or a cap on total overspend** is the network's setting, not ours. We only report.
 - **The ledger:** an overspend isn't a ledger posting until it's captured, like every other hold. Collections and charge-offs for negative balances are out of scope.

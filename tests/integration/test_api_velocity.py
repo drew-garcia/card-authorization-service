@@ -23,6 +23,7 @@ from authz.main import app
 from authz.schemas import AuthorizationRequest
 from authz.services import outbox
 from authz.services.authorizations import authorize
+from authz.services.holds import expire_holds
 from authz.services.velocity import VelocityLimiter, get_velocity_limiter
 
 MakeCard = Callable[[int], str]
@@ -416,7 +417,7 @@ def test_confirmed_commit_rollback_releases_the_slot(
     assert swipe(client, card, "next", 50_000)["decision"] == "approved"
 
 
-def test_rebuild_preserves_admission_time_and_excludes_stand_in(
+def test_rebuild_preserves_admission_time_and_counts_stand_in(
     client: TestClient,
     make_card: MakeCard,
     redis_client: redis.Redis,
@@ -437,9 +438,9 @@ def test_rebuild_preserves_admission_time_and_excludes_stand_in(
     )
     assert response.json()["outcome"] == "created"
     redis_client.flushdb()
-    assert swipe(client, card, "remaining", 10_000)["decision"] == "approved"
+    assert swipe(client, card, "remaining", 9_000)["decision"] == "approved"
     assert redis_client.zscore(times, "normal") == admitted
-    assert redis_client.zscore(times, "network") is None
+    assert redis_client.zscore(times, "network") is not None
     assert swipe(client, card, "over", 1)["decline_reason"] == "velocity_exceeded"
 
 
@@ -465,3 +466,106 @@ def test_commit_and_reconciliation_both_unavailable_keep_slot(
     ):
         authorize(session, request, limiter=client_limiter)
     assert slots(redis_client, card) == 1
+
+
+def approve_advice(
+    client: TestClient, card: str, rid: str, amount: int
+) -> dict[str, Any]:
+    response = client.post(
+        "/advices",
+        json={
+            "advice_id": f"advice-{rid}",
+            "decision": "approved",
+            "reason": "issuer_timeout",
+            "authorization": body(card, rid, amount),
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_matching_advice_and_retries_use_one_slot_in_a_warm_window(
+    client: TestClient,
+    make_card: MakeCard,
+    redis_client: redis.Redis,
+) -> None:
+    card = make_card(100_000)
+    swipe(client, card, "issuer", 10_000)
+    assert approve_advice(client, card, "issuer", 10_000)["outcome"] == "matched"
+    advice = approve_advice(client, card, "network", 30_000)
+    assert advice["outcome"] == "created"
+    assert approve_advice(client, card, "network", 30_000) == advice
+    assert (
+        swipe(client, card, "network", 30_000)["authorization_id"]
+        == advice["authorization_id"]
+    )
+    assert swipe(client, card, "over", 10_001)["decline_reason"] == "velocity_exceeded"
+    assert swipe(client, card, "fits", 10_000)["decision"] == "approved"
+    assert slots(redis_client, card) == 3
+
+
+def test_override_counts_from_advice_time_and_survives_late_release(
+    client: TestClient,
+    make_card: MakeCard,
+    redis_client: redis.Redis,
+    client_limiter: VelocityLimiter,
+    engine: Engine,
+) -> None:
+    card = make_card(100_000)
+    assert swipe(client, card, "first", 40_000)["decision"] == "approved"
+    assert (
+        swipe(client, card, "override", 20_000)["decline_reason"] == "velocity_exceeded"
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE authorizations SET created_at = now() - interval '2 days' WHERE network_request_id = 'override'"
+            )
+        )
+    # Model an abandoned reservation that predates the binding advice.
+    times = f"velocity:{{{card}}}:times"
+    stale = int(time.time() * 1000) - 3_600_000
+    redis_client.zadd(times, {"override": stale})
+    redis_client.hset(f"velocity:{{{card}}}:amounts", "override", 20_000)
+    advice = approve_advice(client, card, "override", 20_000)
+    assert advice["outcome"] == "approved_override"
+    assert swipe(client, card, "blocked", 1)["decline_reason"] == "velocity_exceeded"
+    restored = redis_client.zscore(times, "override")
+    assert restored is not None and restored > stale
+    client_limiter.release(UUID(card), "override", revision=0)
+    assert slots(redis_client, card) == 2
+    redis_client.flushdb()
+    assert (
+        swipe(client, card, "still-blocked", 1)["decline_reason"] == "velocity_exceeded"
+    )
+    assert balance(client, card) == 40_000
+
+
+@pytest.mark.parametrize("settlement", ["reversal", "expiry"])
+def test_released_money_does_not_restore_velocity_capacity(
+    client: TestClient,
+    make_card: MakeCard,
+    redis_client: redis.Redis,
+    engine: Engine,
+    settlement: str,
+) -> None:
+    card = make_card(100_000)
+    approval = approve_advice(client, card, "network", 50_000)
+    if settlement == "reversal":
+        response = client.post(
+            "/reversals",
+            json={
+                "authorization_id": approval["authorization_id"],
+                "network_reversal_id": "rev",
+            },
+        )
+        assert response.status_code == 200
+    else:
+        with Session(engine) as session:
+            assert expire_holds(session, older_than_seconds=0) == 1
+    assert balance(client, card) == 100_000
+    assert swipe(client, card, "after", 1)["decline_reason"] == "velocity_exceeded"
+    redis_client.flushdb()
+    assert (
+        swipe(client, card, "after-flush", 1)["decline_reason"] == "velocity_exceeded"
+    )

@@ -24,8 +24,8 @@ RULES: dict[int, str] = {
 VELOCITY_POLICY = 101
 POLICIES: dict[int, str] = {
     VELOCITY_POLICY: (
-        "Velocity limits hold unless an approval is flagged velocity_unchecked "
-        "(Redis fail-open policy)"
+        "Velocity limits hold on checked swipes, counting all approvals "
+        "(including stand-ins and fail-open approvals)"
     ),
 }
 

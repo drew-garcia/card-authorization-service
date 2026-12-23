@@ -95,10 +95,11 @@ def authorize(
     # `limiter` is keyword-only with no default, so no caller can forget
     # it; None is an explicit "no velocity limits".
     reservation = None
+    revision = 0
     if limiter is not None:
         # A bounded Redis wait now costs one connection. Keep the fast replay
         # above lock-free, and recheck after waiting for a concurrent winner.
-        _lock_card(session, request.card_id)
+        revision = _lock_card(session, request.card_id)
         original = _find(session, request.network_request_id)
         if original is not None:
             return _replay(session, original, hash_hex)
@@ -106,6 +107,7 @@ def authorize(
             request.card_id,
             request.network_request_id,
             request.amount_cents,
+            revision=revision,
             history=lambda: _window(
                 session, request.card_id, limiter.limits.daily_window_ms
             ),
@@ -115,15 +117,18 @@ def authorize(
         response = _decide(session, request, hash_hex, reservation)
     except Exception:
         if owns_slot and limiter is not None:
-            _reconcile_slot(session, request, limiter)
+            _reconcile_slot(session, request, limiter, revision)
         raise
     if owns_slot and limiter is not None and response.decision == "declined":
-        limiter.release(request.card_id, request.network_request_id)
+        limiter.release(request.card_id, request.network_request_id, revision=revision)
     return response
 
 
 def _reconcile_slot(
-    session: Session, request: AuthorizationRequest, limiter: VelocityLimiter
+    session: Session,
+    request: AuthorizationRequest,
+    limiter: VelocityLimiter,
+    revision: int,
 ) -> None:
     """A connection failure can mean either rollback or a lost COMMIT reply.
 
@@ -141,31 +146,43 @@ def _reconcile_slot(
                 or stored.card_id != request.card_id
                 or stored.decision != "approved"
             ):
-                limiter.release(request.card_id, request.network_request_id)
+                limiter.release(
+                    request.card_id, request.network_request_id, revision=revision
+                )
     except SQLAlchemyError:
         # Still uncertain. Keep the reservation until its normal expiry.
         return
 
 
-def _lock_card(session: Session, card_id: UUID) -> None:
+def _lock_card(session: Session, card_id: UUID) -> int:
     # SQLAlchemy renders key_share=True without read=True as FOR NO KEY UPDATE.
     # Serialize writers but allow the KEY SHARE foreign-key check when a
     # declined advice inserts the same network ID before we do.
-    session.exec(
-        select(CardRow.id).where(CardRow.id == card_id).with_for_update(key_share=True)
-    ).first()
+    return (
+        session.exec(
+            select(CardRow.velocity_revision)
+            .where(CardRow.id == card_id)
+            .with_for_update(key_share=True)
+        ).first()
+        or 0
+    )
 
 
 def _window(session: Session, card_id: UUID, day_ms: int) -> list[tuple[str, int, int]]:
-    """Rebuild at original times, excluding network-created stand-ins."""
+    """Use one row per approval. Created and matched approvals already have
+    an approved authorization. An override has only a declined authorization,
+    so its window starts at the advice, even for a much older swipe."""
     rows = session.execute(  # pyright: ignore[reportDeprecated]  # raw SQL
         text("""
             SELECT network_request_id, amount_cents, coalesce(velocity_at, created_at)
             FROM authorizations a
             WHERE card_id = :card AND decision = 'approved'
               AND coalesce(velocity_at, created_at) > now() - make_interval(secs => :seconds)
-              AND NOT EXISTS (SELECT 1 FROM advices v
-                              WHERE v.authorization_id = a.id AND v.outcome = 'created')
+            UNION ALL
+            SELECT network_request_id, amount_cents, created_at
+            FROM advices
+            WHERE card_id = :card AND outcome = 'approved_override'
+              AND created_at > now() - make_interval(secs => :seconds)
         """),
         {"card": card_id, "seconds": day_ms / 1000},
     )
@@ -194,6 +211,11 @@ def _decide(
         .values(available_cents=col(CardRow.available_cents) - request.amount_cents)
         .returning(col(CardRow.available_cents))
     )
+    if not isinstance(reservation, Admitted):
+        # Also cover fail-open approvals and periods with limits disabled.
+        statement = statement.values(
+            velocity_revision=col(CardRow.velocity_revision) + 1
+        )
     new_balance_cents = session.exec(statement).scalar_one_or_none()
 
     if new_balance_cents is not None:
