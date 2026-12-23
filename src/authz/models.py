@@ -44,6 +44,10 @@ class CardRow(SQLModel, table=True):
     # tops out around $21 million in cents. Money columns are BIGINT.
     limit_cents: int = Field(sa_type=BigInteger)
     available_cents: int = Field(sa_type=BigInteger)
+    # Bumped atomically with debits that skipped Redis admission.
+    velocity_revision: int = Field(
+        default=0, sa_column=Column(BigInteger, nullable=False, server_default="0")
+    )
 
 
 class AuthorizationRow(SQLModel, table=True):
@@ -311,6 +315,12 @@ class AdviceRow(SQLModel, table=True):
         UniqueConstraint("advice_id", name="uq_advices_advice_id"),
         # One advice per swipe: the network decides a swipe once.
         UniqueConstraint("authorization_id", name="uq_advices_authorization_id"),
+        Index(
+            "ix_advices_override_window",
+            "card_id",
+            "created_at",
+            postgresql_where=text("outcome = 'approved_override'"),
+        ),
         # The review queue, like ix_authorizations_review_created_at.
         Index(
             "ix_advices_review_created_at",

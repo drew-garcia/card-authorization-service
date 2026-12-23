@@ -2,14 +2,16 @@
 
 Each release is an annotated git tag on `main`. The numbers in brackets are pull requests.
 
-## Unreleased
+## v0.5 (2026-12-23)
+
+All approvals consume velocity capacity once, including network stand-ins and approvals made while Redis was unavailable. Reversals and hold expiry restore the balance while the original approval stays in both rolling windows.
 
 - Conflicting retries can no longer use a smaller swipe's velocity reservation.
 - A lost Postgres commit reply triggers a check of the durable decision before releasing the slot. If that check fails, the slot stays reserved.
 - The next new swipe on a card restores missing Redis windows from Postgres. The Redis flush experiment now requires both limits to hold throughout recovery.
 - Webhooks follow outbox insertion order per authorization, including decisions and stand-in advices created together.
 
-**Upgrade** — Stop the API and workers before running `uv run alembic upgrade head`, then restart them together. Revision `a8e73c01d915` backfills event sequences on existing outbox and delivery rows. Allow time for those table updates and index builds. Older delivery workers cannot populate the new required sequence column.
+**Upgrade** — Stop the API and workers before running `uv run alembic upgrade head`, then restart them together. Revision `a8e73c01d915` backfills event sequences on existing outbox and delivery rows. Allow time for those table updates and index builds. Older delivery workers cannot populate the new required sequence column. Revision `f37b5c21e604` adds a per-card revision and an index for network overrides. The next checked swipe on each card refreshes its Redis history automatically.
 
 ## v0.4 (2026-12-15)
 

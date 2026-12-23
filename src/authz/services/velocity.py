@@ -9,8 +9,9 @@ Each card has two data keys and a readiness marker:
 - velocity:{<card_id>}:times, a sorted set. Member: the swipe's
   network_request_id. Score: when it was admitted, in Redis milliseconds.
 - velocity:{<card_id>}:amounts, a hash: network_request_id -> amount_cents.
-- velocity:{<card_id>}:ready, set only after loading committed approvals.
-  A worker adding a single flagged approval cannot mark a window ready.
+- velocity:{<card_id>}:ready, the card revision at the last refresh.
+  A stand-in or fail-open debit advances this value in Postgres. Only a
+  full refresh under the card lock can make Redis current again.
 
 The braces are a Redis Cluster hash tag: only the part inside them picks the
 slot, so all keys of one card always live on the same node, which a Lua
@@ -52,9 +53,9 @@ from authz.settings import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
-# KEYS[1] times (sorted set), KEYS[2] amounts (hash).
+# KEYS[1] times (sorted set), KEYS[2] amounts (hash), KEYS[3] revision.
 # ARGV: network_request_id, amount_cents, max_authorizations, window_ms,
-#       daily_limit_cents, daily_window_ms, mode, [id, cents, timestamp_ms]...
+#       daily_limit_cents, daily_window_ms, revision, mode, [id, cents, timestamp_ms]...
 # Mode check returns 2 on a cold window. Restore merges the history and
 # decides in the same script. A bare limiter without a database uses raw.
 # Returns {1, new, timestamp_ms} when admitted (new = 0 if this network_request_id already
@@ -74,23 +75,24 @@ local day_ms = tonumber(ARGV[6])
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 
-local mode = ARGV[7]
-if mode == 'check' and (redis.call('EXISTS', KEYS[3]) == 0
+local revision, mode = ARGV[7], ARGV[8]
+if mode == 'check' and (redis.call('GET', KEYS[3]) ~= revision
     or redis.call('ZCARD', times) == 0
     or redis.call('ZCARD', times) ~= redis.call('HLEN', amounts)) then
   return {2, 0}
 end
 if mode == 'restore' then
-  -- Preserve existing reservation times, including a timed-out Redis call.
-  for i = 8, #ARGV, 3 do
+  -- An override can supersede a stale reservation for an earlier decline.
+  -- Never move a newer Redis admission backwards on a timed-out call.
+  for i = 9, #ARGV, 3 do
     if tonumber(ARGV[i+2]) > now - day_ms then
-      redis.call('ZADD', times, 'NX', ARGV[i+2], ARGV[i])
+      redis.call('ZADD', times, 'GT', ARGV[i+2], ARGV[i])
       redis.call('HSET', amounts, ARGV[i], ARGV[i+1])
     end
   end
   redis.call('PEXPIRE', times, day_ms)
   redis.call('PEXPIRE', amounts, day_ms)
-  redis.call('SET', KEYS[3], '1', 'PX', day_ms)
+  redis.call('SET', KEYS[3], revision, 'PX', day_ms)
 end
 
 -- Forget swipes that have slid out of the longest window.
@@ -139,6 +141,11 @@ return {1, 1, now}
 """
 
 _RELEASE = """
+-- A late decline cleanup must not remove the same swipe after a
+-- stand-in override has installed a newer window.
+if ARGV[2] and redis.call('GET', KEYS[3]) ~= ARGV[2] then
+  return 0
+end
 redis.call('ZREM', KEYS[1], ARGV[1])
 redis.call('HDEL', KEYS[2], ARGV[1])
 return 1
@@ -224,6 +231,7 @@ class VelocityLimiter:
         network_request_id: str,
         amount_cents: int,
         *,
+        revision: int = 0,
         history: Callable[[], list[tuple[str, int, int]]] | None = None,
     ) -> Reservation:
         """Take a slot for this swipe if it fits both windows."""
@@ -246,6 +254,7 @@ class VelocityLimiter:
                 limits.window_ms,
                 limits.daily_limit_cents,
                 limits.daily_window_ms,
+                f"v2:{revision}",
             ]
             status, detail, *timestamp = cast(
                 list[int | bytes],
@@ -285,7 +294,9 @@ class VelocityLimiter:
         rule = "count" if detail == b"count" else "amount"
         return Exceeded(rule)
 
-    def release(self, card_id: UUID, network_request_id: str) -> None:
+    def release(
+        self, card_id: UUID, network_request_id: str, *, revision: int | None = None
+    ) -> None:
         """Give a reserved slot back. Best effort: never raises.
 
         If it fails, or the breaker is open so it isn't tried, the slot stays
@@ -303,7 +314,12 @@ class VelocityLimiter:
             )
             return
         try:
-            self._release(keys=card_keys(card_id), args=[network_request_id])
+            args = [network_request_id]
+            if revision is not None:
+                args.append(f"v2:{revision}")
+            self._release(
+                keys=[*card_keys(card_id), f"velocity:{{{card_id}}}:ready"], args=args
+            )
             self.breaker.record_success()
         except redis.RedisError as exc:
             self.breaker.record_failure()

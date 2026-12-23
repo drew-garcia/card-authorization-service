@@ -649,35 +649,30 @@ def check_database(
 # of each window to avoid false positives near the boundary.
 VELOCITY_SLACK_SECONDS = 30
 
-# Approvals the API decided itself. A stand-in approval (an advice that
-# created its authorization) never went through the limiter: the network
-# approved it, so it holds no slot and isn't held to the limits.
+# Each debit contributes once. The decision event gives the order under
+# the card lock, including when transactions started in the opposite order.
+# An override debits at advice time, not at the original decline.
 _LIMITED_APPROVALS = """
-    SELECT a.id, a.card_id, a.amount_cents, a.created_at
-    FROM authorizations a
-    WHERE a.decision = 'approved' AND a.review_reason IS NULL
-      AND NOT EXISTS (SELECT 1 FROM advices v
-                      WHERE v.authorization_id = a.id AND v.outcome = 'created')
+    SELECT a.card_id, a.amount_cents, coalesce(a.velocity_at, a.created_at) AS at,
+           o.event_sequence, a.review_reason IS NULL AND NOT EXISTS (
+             SELECT 1 FROM advices v WHERE v.authorization_id = a.id
+             AND v.outcome = 'created'
+           ) AS checked
+    FROM authorizations a JOIN outbox_events o ON o.aggregate_id = a.id
+      AND o.event_type = 'authorization.approved'
+    WHERE a.decision = 'approved'
+    UNION ALL
+    SELECT v.card_id, v.amount_cents, v.created_at, o.event_sequence, false
+    FROM advices v JOIN outbox_events o ON o.aggregate_id = v.authorization_id
+      AND o.event_type = 'authorization.advised'
+    WHERE v.outcome = 'approved_override'
 """
 
 
 def velocity_checks(
     session: Session, findings: Findings, limits: VelocityLimits | None
 ) -> None:
-    """The Redis fail-open policy (design-notes/redis-failure-policy.md).
-
-    1. Only an approval can be flagged, and only with velocity_unchecked.
-    2. Every approval that isn't flagged went through the limiter, so it
-       holds a slot in the card's windows: no window of unflagged approvals
-       is over the count or the amount limit. A violation means a slot was
-       lost (Redis restarted without its data, a slot released for an
-       approved swipe) or an approval skipped the check without its flag.
-
-    Approvals flagged velocity_unchecked are out of both windows by design:
-    Redis wasn't asked. The limits must be the ones the API ran with (the
-    stack and simulate_and_check.sh share one environment); a database whose
-    Redis was emptied without emptying Postgres too will fail check 2.
-    """
+    """Only ordinary checked approvals must fit. All approvals consume capacity."""
     flag_name = "only approvals are flagged, and only velocity_unchecked"
     findings.ran(
         VELOCITY_POLICY,
@@ -699,8 +694,8 @@ def velocity_checks(
         ],
     )
 
-    count_name = "unflagged approvals stay within the count limit"
-    amount_name = "unflagged approvals stay within the daily amount limit"
+    count_name = "checked approvals stay within the count limit"
+    amount_name = "checked approvals stay within the daily amount limit"
     if limits is None:
         reason = "velocity limits are off (or the settings couldn't be read)"
         findings.skipped(VELOCITY_POLICY, count_name, reason)
@@ -713,14 +708,14 @@ def velocity_checks(
             limits.window_ms,
             "1",
             limits.max_authorizations,
-            "unflagged approvals",
+            "approvals",
         ),
         (
             amount_name,
             limits.daily_window_ms,
             "amount_cents",
             limits.daily_limit_cents,
-            "cents of unflagged approvals",
+            "cents of approvals",
         ),
     )
     for name, window_ms, summed, limit, unit in checks:
@@ -733,25 +728,33 @@ def velocity_checks(
                 "of slack",
             )
             continue
-        # For each approval, the total of the card's unflagged approvals in
-        # the `seconds` up to and including it (RANGE ... PRECEDING is a
-        # time-based window frame). DISTINCT ON keeps the first time each
-        # card went over: one message per card. `summed` is one of two
-        # constants above, never input.
+        # Clamp timestamps to the previous high-water mark per card.
+        # RANGE includes every tied row, so subtract later peers. A forced
+        # approval must never make an earlier checked swipe look invalid.
         rows = session.execute(
             text(
                 f"""
+                WITH ordered AS (
+                    SELECT *, max(at) OVER (
+                        PARTITION BY card_id ORDER BY event_sequence
+                    ) AS created_at FROM ({_LIMITED_APPROVALS}) approvals
+                ), totals AS (
+                    SELECT card_id, created_at, checked,
+                           sum({summed}) OVER (
+                               PARTITION BY card_id ORDER BY created_at
+                               RANGE BETWEEN make_interval(secs => :seconds)
+                               PRECEDING AND CURRENT ROW
+                           ) - coalesce(sum({summed}) OVER (
+                               PARTITION BY card_id, created_at ORDER BY event_sequence
+                               ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING
+                           ), 0) AS total
+                    FROM ordered
+                )
                 SELECT DISTINCT ON (card_id)
                        format('card %s: %s {unit} in the '
                               '%s s up to %s (limit %s)',
                               card_id, total, :seconds, created_at, :limit)
-                FROM (SELECT card_id, created_at,
-                             sum({summed}) OVER (
-                                 PARTITION BY card_id ORDER BY created_at
-                                 RANGE BETWEEN make_interval(secs => :seconds)
-                                 PRECEDING AND CURRENT ROW) AS total
-                      FROM ({_LIMITED_APPROVALS}) approvals) totals
-                WHERE total > :limit
+                FROM totals WHERE checked AND total > :limit
                 ORDER BY card_id, created_at
                 """
             ),

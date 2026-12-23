@@ -227,15 +227,11 @@ concurrency tests, which CI runs 10 times against real Postgres.
   approved that swipe, so it is recorded in full, and the shortfall is stored as
   `overspend_cents` and flagged for review ([Fallback approvals](#fallback-approvals-stand-in)).
   The checker allows exactly that much below zero and no more.
-- **A card never exceeds its velocity limits** (5 approvals per 10 minutes, $500 per
-  rolling 24 hours), while Redis is up. The one exception to "enforced by Postgres":
-  each card's sliding windows live in Redis, and the check and the reservation are
-  one Lua script, which Redis runs with nothing in between. 20 simultaneous swipes
-  give exactly 5 approvals, 20 runs in a row in CI. Only approvals count; if Redis
-  is down or slower than 50 ms, swipes are decided on the balance alone (fail open)
-  and those approvals are flagged for review; a circuit breaker stops calling a
-  failing Redis for 5 seconds at a time. See [Usage limits](#usage-limits) and
-  [Redis policy](#redis-policy).
+- **Checked swipes must fit both velocity limits** (5 approvals per 10 minutes
+  and $500 per rolling 24 hours). A Redis Lua script checks and reserves a
+  slot atomically. Network stand-ins and approvals during a Redis outage can
+  exceed these limits. Both count against subsequent checked swipes.
+  See [Usage limits](#usage-limits) and [Redis policy](#redis-policy).
 - **Money is whole cents.** Every amount is an integer number of cents (`BIGINT` in
   Postgres), never a float.
 - **Every network ID is processed once.** `network_request_id`, `network_capture_id`
@@ -356,8 +352,11 @@ Each card has two velocity limits. Over either one, the swipe is declined with
   its recent approvals from Postgres before admission. A background worker
   continues to add approvals flagged during outages. The card lock spans the
   Redis check, so a slow Redis can increase database pool and lock waits.
-- **Known gaps:** reversals and expiries don't give a slot back, and stand-in
-  approvals ([below](#fallback-approvals-stand-in)) don't take one.
+- **All approvals count once.** A [stand-in](#fallback-approvals-stand-in)
+  that creates or overrides a decision counts from the advice. A match keeps
+  the original approval time. Reversals and expiries release funds, but the
+  approval still counts until each window ends. For example, four ordinary
+  approvals and one network approval in ten minutes use all five slots.
 
 Longer simulations need higher limits, or most swipes stop at `velocity_exceeded`
 and money barely moves. Put the limits on the same `run` command, because `run`

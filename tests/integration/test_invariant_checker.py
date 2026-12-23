@@ -626,8 +626,8 @@ def test_a_secret_in_an_event_payload_breaks_rule_7(
 
 # The velocity policy (Redis fail-open): not a hard rule, checked the same way
 
-COUNT_CHECK = "unflagged approvals stay within the count limit"
-AMOUNT_CHECK = "unflagged approvals stay within the daily amount limit"
+COUNT_CHECK = "checked approvals stay within the count limit"
+AMOUNT_CHECK = "checked approvals stay within the daily amount limit"
 FLAG_CHECK = "only approvals are flagged, and only velocity_unchecked"
 
 
@@ -665,21 +665,23 @@ def test_six_unflagged_approvals_in_a_window_break_the_count_limit(
         _swipe(client, card, f"req-{i}", 100)
     failed = _failed(_db_findings(engine, velocity=PRODUCTION_LIMITS))
     [message] = failed[COUNT_CHECK]
-    assert message.startswith(f"card {card}: 6 unflagged approvals")
+    assert message.startswith(f"card {card}: 6 approvals")
     assert set(failed) == {COUNT_CHECK}
 
 
-def test_flagged_approvals_are_outside_the_count_limit(
+def test_flagged_approvals_count_against_subsequent_checked_swipes(
     client: TestClient, engine: Engine, make_card: MakeCard
 ) -> None:
-    """Approved while Redis was down: they hold no slot, by design."""
+    """Only an approval made without Redis may exceed the limit."""
     card = make_card(100_000)
     for i in range(8):
         _swipe(client, card, f"req-{i}", 100)
     for i in range(3):
         _flag(engine, f"req-{i}")
-    findings = _db_findings(engine, velocity=PRODUCTION_LIMITS)
-    assert findings.ok, findings.render()
+    assert COUNT_CHECK in _failed(_db_findings(engine, velocity=PRODUCTION_LIMITS))
+    for i in range(5, 8):
+        _flag(engine, f"req-{i}")
+    assert _db_findings(engine, velocity=PRODUCTION_LIMITS).ok
 
 
 def test_declines_and_other_cards_dont_count(
@@ -702,11 +704,9 @@ def test_approvals_further_apart_than_the_window_dont_add_up(
     # The first one, 11 minutes before the rest: a window of its own.
     _tamper(
         engine,
-        "UPDATE authorizations SET created_at = created_at - interval '11 minutes' "
+        "UPDATE authorizations SET velocity_at = created_at - interval '11 minutes' "
         "WHERE network_request_id = 'req-0'",
     )
-    # Only the velocity checks: moving created_at alone also splits the
-    # swipe from its hold and event, which rule 2 reports.
     failed = _failed(_db_findings(engine, velocity=PRODUCTION_LIMITS))
     assert COUNT_CHECK not in failed and AMOUNT_CHECK not in failed
 
@@ -724,17 +724,19 @@ def test_unflagged_approvals_over_the_daily_amount_break_it(
     assert _db_findings(engine, velocity=PRODUCTION_LIMITS).ok
 
 
-def test_stand_in_approvals_dont_count_against_the_limits(
+def test_stand_in_approval_can_cross_the_limit_but_later_swipes_cannot(
     client: TestClient, engine: Engine, make_card: MakeCard
 ) -> None:
-    """An advice that created its authorization: the network approved it, our
-    limiter never saw it, so it holds no slot."""
+    """Network decisions are binding even after the limit is exhausted."""
     card = make_card(100_000)
     for i in range(5):
         _swipe(client, card, f"req-{i}", 100)
     assert _advise(client, "adv-1", "approved", card, "req-adv", 100) == "created"
     findings = _db_findings(engine, velocity=PRODUCTION_LIMITS)
     assert findings.ok, findings.render()
+    _swipe(client, card, "ordinary", 100)
+    [message] = _failed(_db_findings(engine, velocity=PRODUCTION_LIMITS))[COUNT_CHECK]
+    assert "7 approvals" in message
 
 
 def test_a_flagged_decline_breaks_the_policy(
@@ -864,3 +866,30 @@ def test_cli_exits_2_when_the_database_is_unreachable(
         cli.main(["--database-url", "postgresql+psycopg://user:pass@127.0.0.1:1/none"])
     assert exit_info.value.code == 2
     assert "can't reach the database" in capsys.readouterr().err
+
+
+def test_override_counts_once_against_next_checked_swipe(
+    client: TestClient, engine: Engine, make_card: MakeCard
+) -> None:
+    card = make_card(100_000)
+    # Simulate a decline by the issuer, then a release that restores funds.
+    first = _swipe(client, card, "hold", 20_000)
+    _swipe(client, card, "declined", 90_000)
+    assert (
+        client.post(
+            "/reversals",
+            json={
+                "authorization_id": first,
+                "network_reversal_id": "release",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        _advise(client, "adv", "approved", card, "declined", 90_000)
+        == "approved_override"
+    )
+    assert _db_findings(engine, velocity=PRODUCTION_LIMITS).ok
+    _swipe(client, card, "extra", 1)
+    [message] = _failed(_db_findings(engine, velocity=PRODUCTION_LIMITS))[AMOUNT_CHECK]
+    assert "110001 cents" in message

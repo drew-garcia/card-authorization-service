@@ -180,3 +180,30 @@ def test_concurrent_first_swipes_after_redis_loss_share_one_allowance(
     }
     assert _slots(redis_client, card) == 5
     assert _balance(velocity_server, card) == HIGH_BALANCE_CENTS - 5000
+
+
+def test_first_concurrent_swipes_after_stand_in_share_remaining_capacity(
+    velocity_server: str, make_card: MakeCard, redis_client: redis.Redis
+) -> None:
+    card = make_card(HIGH_BALANCE_CENTS)
+    original = [_body(card, f"normal-{i}", 100) for i in range(3)]
+    assert _outcomes(asyncio.run(_post_all(velocity_server, original))) == {
+        "approved": 3
+    }
+    response = httpx.post(
+        f"{velocity_server}/advices",
+        json={
+            "advice_id": "advice",
+            "decision": "approved",
+            "reason": "issuer_timeout",
+            "authorization": _body(card, "network", 100),
+        },
+    )
+    assert response.json()["outcome"] == "created"
+    more = [_body(card, f"later-{i}", 100) for i in range(SWIPES)]
+    assert _outcomes(asyncio.run(_post_all(velocity_server, more))) == {
+        "approved": 1,
+        "velocity_exceeded": SWIPES - 1,
+    }
+    assert _slots(redis_client, card) == 5
+    assert _balance(velocity_server, card) == HIGH_BALANCE_CENTS - 500

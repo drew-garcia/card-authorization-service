@@ -12,14 +12,15 @@ The three per-card keys share a Redis Cluster hash tag so Lua can access them to
 |---|---|---|
 | `velocity:{<card_id>}:times` | sorted set | member `network_request_id`, score = when it was admitted (ms, Redis clock) |
 | `velocity:{<card_id>}:amounts` | hash | `network_request_id` → `amount_cents` |
-| `velocity:{<card_id>}:ready` | string | the API loaded this card’s active window from Postgres |
+| `velocity:{<card_id>}:ready` | string | the card revision used to load its active window |
 
 1. Replay a committed ID immediately. For a new swipe, lock the card row and
    check the ID again after waiting. A concurrent request with another body
    gets a 409. A reservation left behind in Redis must match the amount too.
-2. When the marker or data is missing, read active approvals using
-   `ix_authorizations_card_window`. Include flagged approvals and exclude
-   stand-ins created by the network. Merge this history at its original times
+2. When the revision differs or data is missing, read active approvals from
+   Postgres. Include all approved authorizations and add approved overrides
+   from the advice table. A match already has an approval, so it counts once.
+   Merge this history at its original times
    and check the incoming swipe in one Lua call. New approvals persist the
    Redis timestamp in `velocity_at`. Legacy and unchecked approvals use
    `created_at`, the transaction time shared by the event and the hold.
@@ -30,6 +31,11 @@ The three per-card keys share a Redis Cluster hash tag so Lua can access them to
    guarded debit, record the decision, hold and event, and commit.
 4. Release a new reservation on a decline or confirmed failure. If the commit
    outcome is uncertain, follow the recovery procedure below.
+
+Stand-in debits and ordinary approvals without a Redis reservation increment
+`cards.velocity_revision` in the debit transaction. A rollback leaves the
+revision unchanged. A delayed cleanup can release a slot only in the revision
+that issued it, so it cannot erase an override that was counted later.
 
 The lock protects the interval between reservation and commit. If Redis is
 flushed during that interval, the next request waits for the decision before

@@ -310,7 +310,12 @@ def _debit(session: Session, card_id: UUID, amount_cents: int) -> int:
     new_balance = session.exec(
         update(CardRow)
         .where(col(CardRow.id) == card_id)
-        .values(available_cents=col(CardRow.available_cents) - amount_cents)
+        # Only created approvals and approved overrides debit here.
+        # Matching advice and replays already have their original slot.
+        .values(
+            available_cents=col(CardRow.available_cents) - amount_cents,
+            velocity_revision=col(CardRow.velocity_revision) + 1,
+        )
         .returning(col(CardRow.available_cents))
     ).scalar_one()
     return overspend(new_balance + amount_cents, amount_cents)
