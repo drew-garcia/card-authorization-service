@@ -4,17 +4,19 @@ At most `max_authorizations` approvals per card in any `window_ms`, and at
 most `daily_limit_cents` approved per card in any `daily_window_ms`. Both are
 sliding windows (design-notes/velocity-limits.md has the decisions).
 
-Each card has two Redis keys:
+Each card has two data keys and a readiness marker:
 
 - velocity:{<card_id>}:times, a sorted set. Member: the swipe's
   network_request_id. Score: when it was admitted, in Redis milliseconds.
 - velocity:{<card_id>}:amounts, a hash: network_request_id -> amount_cents.
+- velocity:{<card_id>}:ready, set only after loading committed approvals.
+  A worker adding a single flagged approval cannot mark a window ready.
 
 The braces are a Redis Cluster hash tag: only the part inside them picks the
-slot, so both keys of one card always live on the same node, which a Lua
+slot, so all keys of one card always live on the same node, which a Lua
 script that touches both needs.
 
-authorize() calls reserve() before its Postgres transaction. The check and
+authorize() calls reserve() while holding the card lock. The check and
 the add are one Lua script: Redis runs a script start to finish with nothing
 else in between, so twenty simultaneous swipes on one card from four API
 processes are admitted strictly one after another, with no read-then-write
@@ -32,7 +34,9 @@ nothing rather than a timeout (design-notes/redis-failure-policy.md).
 
 import logging
 import threading
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Literal, cast
 from uuid import UUID
 
@@ -43,14 +47,17 @@ from redis.retry import Retry
 
 from authz import metrics
 from authz.services.circuit_breaker import CircuitBreaker
+from authz.services.idempotency import IdempotencyConflict
 from authz.settings import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
 # KEYS[1] times (sorted set), KEYS[2] amounts (hash).
 # ARGV: network_request_id, amount_cents, max_authorizations, window_ms,
-#       daily_limit_cents, daily_window_ms.
-# Returns {1, new} when admitted (new = 0 if this network_request_id already
+#       daily_limit_cents, daily_window_ms, mode, [id, cents, timestamp_ms]...
+# Mode check returns 2 on a cold window. Restore merges the history and
+# decides in the same script. A bare limiter without a database uses raw.
+# Returns {1, new, timestamp_ms} when admitted (new = 0 if this network_request_id already
 # held a slot: a retry, counted once), or {0, "count" | "amount"} when over a
 # limit. Lua numbers are doubles: exact for integers up to 2^53, so
 # millisecond timestamps and cents are safe.
@@ -67,6 +74,25 @@ local day_ms = tonumber(ARGV[6])
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 
+local mode = ARGV[7]
+if mode == 'check' and (redis.call('EXISTS', KEYS[3]) == 0
+    or redis.call('ZCARD', times) == 0
+    or redis.call('ZCARD', times) ~= redis.call('HLEN', amounts)) then
+  return {2, 0}
+end
+if mode == 'restore' then
+  -- Preserve existing reservation times, including a timed-out Redis call.
+  for i = 8, #ARGV, 3 do
+    if tonumber(ARGV[i+2]) > now - day_ms then
+      redis.call('ZADD', times, 'NX', ARGV[i+2], ARGV[i])
+      redis.call('HSET', amounts, ARGV[i], ARGV[i+1])
+    end
+  end
+  redis.call('PEXPIRE', times, day_ms)
+  redis.call('PEXPIRE', amounts, day_ms)
+  redis.call('SET', KEYS[3], '1', 'PX', day_ms)
+end
+
 -- Forget swipes that have slid out of the longest window.
 local cutoff = string.format('%d', now - day_ms)
 local old = redis.call('ZRANGEBYSCORE', times, '-inf', cutoff)
@@ -79,8 +105,12 @@ if #old > 0 then
 end
 
 -- A retry of a swipe that already holds a slot: admitted, not counted again.
-if redis.call('ZSCORE', times, id) then
-  return {1, 0}
+local existing = redis.call('ZSCORE', times, id)
+if existing then
+  if redis.call('HGET', amounts, id) ~= ARGV[2] then
+    return {3, 0}
+  end
+  return {1, 0, tonumber(existing)}
 end
 
 -- Swipes admitted in (now - window, now].
@@ -105,7 +135,7 @@ redis.call('HSET', amounts, id, ARGV[2])
 -- costs no memory after a day.
 redis.call('PEXPIRE', times, day_ms)
 redis.call('PEXPIRE', amounts, day_ms)
-return {1, 1}
+return {1, 1, now}
 """
 
 _RELEASE = """
@@ -120,6 +150,7 @@ class Admitted:
     """Within both limits. new: this call took the slot (so it may give it back)."""
 
     new: bool
+    at: datetime | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -188,7 +219,12 @@ class VelocityLimiter:
         self._release = client.register_script(_RELEASE)
 
     def reserve(
-        self, card_id: UUID, network_request_id: str, amount_cents: int
+        self,
+        card_id: UUID,
+        network_request_id: str,
+        amount_cents: int,
+        *,
+        history: Callable[[], list[tuple[str, int, int]]] | None = None,
     ) -> Reservation:
         """Take a slot for this swipe if it fits both windows."""
         limits = self.limits
@@ -202,21 +238,27 @@ class VelocityLimiter:
                 Unavailable("circuit_open", "circuit breaker open"),
             )
         try:
-            # cast: redis-py types script calls as "sync or async result".
-            status, detail = cast(
+            keys = [*card_keys(card_id), f"velocity:{{{card_id}}}:ready"]
+            args: list[str | int] = [
+                network_request_id,
+                amount_cents,
+                limits.max_authorizations,
+                limits.window_ms,
+                limits.daily_limit_cents,
+                limits.daily_window_ms,
+            ]
+            status, detail, *timestamp = cast(
                 list[int | bytes],
-                self._reserve(
-                    keys=card_keys(card_id),
-                    args=[
-                        network_request_id,
-                        amount_cents,
-                        limits.max_authorizations,
-                        limits.window_ms,
-                        limits.daily_limit_cents,
-                        limits.daily_window_ms,
-                    ],
-                ),
+                self._reserve(keys=keys, args=[*args, "check" if history else "raw"]),
             )
+            if status == 2:
+                assert history is not None
+                args.append("restore")
+                for entry in history():
+                    args.extend(entry)
+                status, detail, *timestamp = cast(
+                    list[int | bytes], self._reserve(keys=keys, args=args)
+                )
         except redis.RedisError as exc:
             # Fail open (design-notes/redis-failure-policy.md). Every
             # RedisError counts against the breaker, including a
@@ -231,9 +273,14 @@ class VelocityLimiter:
             )
         # Any answer, over a limit or not, means Redis is healthy.
         self.breaker.record_success()
+        if status == 3:
+            raise IdempotencyConflict(network_request_id)
         if status == 1:
             metrics.VELOCITY_CHECKS.labels(result="admitted", reason="").inc()
-            return Admitted(new=detail == 1)
+            return Admitted(
+                new=detail == 1,
+                at=datetime.fromtimestamp(int(timestamp[0]) / 1000, UTC),
+            )
         metrics.VELOCITY_CHECKS.labels(result="exceeded", reason="").inc()
         rule = "count" if detail == b"count" else "amount"
         return Exceeded(rule)

@@ -2,6 +2,15 @@
 
 Each release is an annotated git tag on `main`. The numbers in brackets are pull requests.
 
+## Unreleased
+
+- Conflicting retries can no longer use a smaller swipe's velocity reservation.
+- A lost Postgres commit reply triggers a check of the durable decision before releasing the slot. If that check fails, the slot stays reserved.
+- The next new swipe on a card restores missing Redis windows from Postgres. The Redis flush experiment now requires both limits to hold throughout recovery.
+- Webhooks follow outbox insertion order per authorization, including decisions and stand-in advices created together.
+
+**Upgrade** — Stop the API and workers before running `uv run alembic upgrade head`, then restart them together. Revision `a8e73c01d915` backfills event sequences on existing outbox and delivery rows. Allow time for those table updates and index builds. Older delivery workers cannot populate the new required sequence column.
+
 ## v0.4 (2026-12-15)
 
 Tested under load and failure, and deployed once to AWS.

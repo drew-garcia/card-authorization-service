@@ -61,8 +61,8 @@ return 1
 DEFAULT_BATCH_SIZE = 500
 
 # Each pass rereads this far back from the newest approval it has already
-# backfilled. created_at is when a transaction *started* (Postgres now()), so
-# a swipe can commit after a later-started one; the overlap catches it.
+# backfilled. created_at precedes commit, so a swipe may commit after a
+# later decision; the overlap catches it.
 # Rereading costs only a no-op ZADD NX per swipe. Transactions here last
 # milliseconds; 60 s is well past the 30 s pool timeout.
 OVERLAP = timedelta(seconds=60)

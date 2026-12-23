@@ -20,10 +20,8 @@ authorizations as CSV. This module lines those up and checks:
    time, ready to the last flagged approval, is recorded.
 4. No unflagged approval after recovery takes its card over either limit,
    counting every approval in the window, the outage's flagged ones
-   included: they were backfilled into the windows. With `--flush-at`
-   (Redis lost its data, scenario `flush`) the same count is reported, not
-   judged: the backfill only restores flagged approvals, so that gap is a
-   known finding (design-notes/bugs.md, "Failure test 3").
+   included: they were backfilled into the windows. A flush must satisfy the same
+   limits immediately, using the recovered card history.
 5. Clients saw nothing: no 5xx other than a shed 503 anywhere in the run,
    and the share of swipe attempts that timed out inside the outages isn't
    more than `timeout_tolerance` above the share before the fault (this
@@ -373,14 +371,14 @@ def judge(
         over = over_limit(approvals, recovered_after, limits)
         label = "approvals after recovery over a limit, every approval counted"
         if flush_at is not None:
-            label = "approvals after the flush over a limit (REPORTED, not judged)"
+            label = "approvals after the flush over a limit"
         v.lines.append(f"{label}: {len(over)}")
         for a, why in over[:10]:
             v.lines.append(
                 f"  over: {a.created_at.isoformat()} card {a.card_id} "
                 f"{a.network_request_id}: {why}"
             )
-        if over and flush_at is None:
+        if over:
             problems.append(
                 f"{len(over)} approvals after recovery took a card over its limits"
             )

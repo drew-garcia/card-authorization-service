@@ -114,16 +114,16 @@ def test_flagged_approvals_count_against_the_limit_once_backfilled(
     assert swipe(client, card, "up-1") == "velocity_exceeded"
 
 
-def test_without_the_backfill_the_card_gets_a_fresh_allowance(
+def test_cold_window_counts_outage_approvals_before_the_worker_runs(
     client: TestClient, make_card: MakeCard, make_limiter: MakeLimiter
 ) -> None:
-    """The gap the backfill closes: 4 approvals in the outage, then 5 more."""
+    """The first swipe rebuilds the missing window including all four approvals."""
     card = make_card(1_000_000)
     for i in range(4):
         swipe_with_redis_down(client, make_limiter, card, f"down-{i}")
-    assert [swipe(client, card, f"up-{i}") for i in range(6)] == ["approved"] * 5 + [
+    assert [swipe(client, card, f"up-{i}") for i in range(6)] == ["approved"] + [
         "velocity_exceeded"
-    ]
+    ] * 5
 
 
 def test_backfill_is_idempotent_and_leaves_existing_slots_alone(
@@ -326,3 +326,26 @@ def test_the_worker_loop_survives_redis_being_down_then_backfills(
 def test_overlap_is_longer_than_the_pool_timeout() -> None:
     """A transaction can start, wait up to the pool timeout, then commit."""
     assert timedelta(seconds=30) < OVERLAP
+
+
+def test_worker_cannot_mark_a_partially_rebuilt_window_ready(
+    client: TestClient,
+    make_card: MakeCard,
+    make_limiter: MakeLimiter,
+    client_limiter: VelocityLimiter,
+    backfill_client: redis.Redis,
+    redis_client: redis.Redis,
+    engine: Engine,
+) -> None:
+    card = make_card(100_000)
+    assert swipe(client, card, "checked", 49_000) == "approved"
+    assert swipe_with_redis_down(client, make_limiter, card, "unchecked") == "approved"
+    redis_client.flushdb()
+    with Session(engine) as session:
+        result = backfill_unchecked(
+            session, backfill_client, client_limiter.limits, after=None
+        )
+    assert result.added == 1
+    assert slots(redis_client, card) == {"unchecked"}
+    assert swipe(client, card, "over", 1) == "velocity_exceeded"
+    assert slots(redis_client, card) == {"checked", "unchecked"}

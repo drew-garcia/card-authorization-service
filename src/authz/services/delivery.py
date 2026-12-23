@@ -123,9 +123,9 @@ def backoff_seconds(failed_attempts: int, max_backoff_seconds: int) -> int:
 # pg_try_advisory_xact_lock on a fixed key, and a fan-out that doesn't get it
 # returns at once (another thread is already doing the work). One fan-out at
 # a time, always taking the oldest events first, is what keeps the ordering
-# rule cheap: an authorization's earlier event is committed before its later
-# one exists, so it is fanned out in the same batch or an earlier one, never
-# after. _claim therefore only has to look at webhook_deliveries. (Checking
+# rule cheap. An authorization's events commit together or in dependency
+# order. Insertion sequence puts the decision first even when both events
+# share a transaction. _claim only needs webhook_deliveries. (Checking
 # the outbox there too, so fan-outs could run in parallel, was tried: under
 # load that anti-join compared every candidate with every unfanned event and
 # a claim took 30 s.) Fan-out is one bulk statement, so serialising it costs
@@ -149,17 +149,17 @@ _FAN_OUT_LOCK_SQL = text("SELECT pg_try_advisory_xact_lock(:key)")
 _FAN_OUT_SQL = text(
     """
     WITH batch AS (
-        SELECT id, aggregate_id, created_at
+        SELECT id, aggregate_id, created_at, event_sequence
         FROM outbox_events
         WHERE published_at IS NULL
           AND EXISTS (SELECT 1 FROM webhook_endpoints)
-        ORDER BY created_at, id
+        ORDER BY event_sequence
         LIMIT :limit
         FOR UPDATE
     ), queued AS (
         INSERT INTO webhook_deliveries
-            (id, event_id, endpoint_id, aggregate_id, event_created_at, status, attempts)
-        SELECT gen_random_uuid(), b.id, e.id, b.aggregate_id, b.created_at, 'pending', 0
+            (id, event_id, endpoint_id, aggregate_id, event_created_at, event_sequence, status, attempts)
+        SELECT gen_random_uuid(), b.id, e.id, b.aggregate_id, b.created_at, b.event_sequence, 'pending', 0
         FROM batch b CROSS JOIN webhook_endpoints e
         ON CONFLICT ON CONSTRAINT uq_webhook_deliveries_event_endpoint DO NOTHING
     )
@@ -293,7 +293,7 @@ def _claim(
             col(earlier.aggregate_id) == col(d.aggregate_id),
             col(earlier.status) == "pending",
         )
-        .order_by(col(earlier.event_created_at), col(earlier.event_id))
+        .order_by(col(earlier.event_sequence))
         .limit(1)
         .scalar_subquery()
     )

@@ -149,16 +149,16 @@ def test_an_approval_over_the_limit_after_recovery_fails() -> None:
     assert problems == ["1 approvals after recovery took a card over its limits"]
 
 
-def test_after_a_flush_over_limit_approvals_are_reported_not_failed() -> None:
+def test_after_a_flush_over_limit_approvals_fail() -> None:
     auths = [_auth(-5 + i * 0.1, card="hot") for i in range(5)]
     auths.append(_auth(10, card="hot"))  # the flush gave it a fresh allowance
     attempts = [_attempt(-6), _attempt(9.9)]
     verdict = judge(auths, attempts, [], [], HEALTHY, flush_at=_at(0))
-    assert verdict.ok, verdict.problems
-    assert (
-        "approvals after the flush over a limit (REPORTED, not judged): 1"
-        in verdict.render()
-    )
+    assert verdict.problems == [
+        "1 approvals after recovery took a card over its limits"
+    ]
+    assert "approvals after the flush over a limit: 1" in verdict.render()
+    assert judge(auths[:-1], attempts, [], [], HEALTHY, flush_at=_at(0)).ok
 
 
 def test_a_flag_after_a_flush_fails() -> None:

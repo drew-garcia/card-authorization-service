@@ -28,12 +28,8 @@
 # delivery, hold expiry) neither restarted nor ended unhealthy.
 # PASS needs that verdict and the run's own exit code (the checker).
 #
-# Scenario flush is a control: Redis keeps running but loses every window
-# (FLUSHALL, as a lost volume would). The backfill only restores flagged
-# approvals, so cards get a fresh allowance. The verdict reports the
-# over-limit approvals without failing on them, and the invariant checker
-# must catch the gap itself: its velocity policy rule must be its only
-# failure (a finding, in bugs.md).
+# A flush loses every window while Redis stays up. The API must rebuild
+# each card before admitting another swipe. Both policy and checker must pass.
 #
 # Settings (environment): SIM_SECONDS (60), SIM_RATE (15), SIM_CARDS (150:
 # about 6 swipes per card per minute, so the 5-per-10-minutes limit bites),
@@ -64,7 +60,7 @@ SCENARIOS=(
     "stop|docker compose stop redis, wait DOWN_FOR seconds, start it"
     "kill|SIGKILL redis (the append-only file may lose its last second), start it after DOWN_FOR"
     "flap|stop and start redis FLAPS times, FLAP_DOWN seconds down and FLAP_UP up"
-    "flush|control: FLUSHALL mid-run (Redis up, every window lost); over-limit approvals reported"
+    "flush|FLUSHALL mid-run (Redis up, every window lost); limits must still hold"
 )
 
 now_utc() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
@@ -219,22 +215,7 @@ run_scenario() {
         echo "-- policy"
         cat "$dir/policy.txt"
     } >"$dir/result.txt"
-    if [[ "$name" == flush ]]; then
-        # The control: the invariant checker must catch the gap on its own,
-        # with the velocity policy rule as its only failure, and everything
-        # else in the run (simulator, delivery) must still pass.
-        local failed_rules
-        failed_rules="$(grep '^FAILED: ' "$dir/simulate.log" | sort -u)"
-        echo "control: the checker's failed rules: ${failed_rules:-none}" >>"$dir/result.txt"
-        if [[ "$failed_rules" != "FAILED: policy: Velocity limits hold"* ]] \
-            || [[ "$(wc -l <<<"$failed_rules")" -ne 1 ]]; then
-            problems+=("the control expected exactly the checker's velocity policy rule to fail")
-        fi
-        grep -q '^== simulator exit 0, .*delivery checks 0 and 0' "$dir/simulate.log" \
-            || problems+=("the simulator or the delivery checks failed (see $dir/simulate.log)")
-    else
-        [[ "$status" -eq 0 ]] || problems+=("simulate_and_check exited $status (see $dir/simulate.log)")
-    fi
+    [[ "$status" -eq 0 ]] || problems+=("simulate_and_check exited $status (see $dir/simulate.log)")
     [[ "$policy" -eq 0 ]] || problems+=("the policy verdict failed (exit $policy)")
     report "$dir" ${problems[@]+"${problems[@]}"}
 }

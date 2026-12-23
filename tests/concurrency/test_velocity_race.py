@@ -141,10 +141,8 @@ def test_one_id_with_two_bodies_at_once_counts_its_approval_once(
 ) -> None:
     """Half the copies reuse the id with another amount: those get 409.
 
-    The copy that took the Redis slot may be one that then loses in Postgres
-    (as a repeat, or with a 409). It must keep the slot when the id ended up
-    approved, or the approval would go uncounted: this failed before the
-    slot's fate followed Postgres's verdict instead of who committed.
+    The slot must contain the winning amount. Counting slots alone
+    would miss an approval recorded against the other body's reservation.
     """
     card_id = make_card(HIGH_BALANCE_CENTS)
     bodies = [_body(card_id, "same", 1000 if i % 2 else 2000) for i in range(SWIPES)]
@@ -162,3 +160,23 @@ def test_one_id_with_two_bodies_at_once_counts_its_approval_once(
     assert all(w == winners[0] for w in winners)
     assert winners[0]["decision"] == "approved"
     assert _slots(redis_client, card_id) == 1
+    assert (
+        redis_client.hget(f"velocity:{{{card_id}}}:amounts", "same")
+        == str(winners[0]["amount_cents"]).encode()
+    )
+
+
+def test_concurrent_first_swipes_after_redis_loss_share_one_allowance(
+    velocity_server: str, make_card: MakeCard, redis_client: redis.Redis
+) -> None:
+    card = make_card(HIGH_BALANCE_CENTS)
+    first = [_body(card, f"old-{i}", 1000) for i in range(4)]
+    assert _outcomes(asyncio.run(_post_all(velocity_server, first))) == {"approved": 4}
+    redis_client.flushdb()
+    more = [_body(card, f"new-{i}", 1000) for i in range(SWIPES)]
+    assert _outcomes(asyncio.run(_post_all(velocity_server, more))) == {
+        "approved": 1,
+        "velocity_exceeded": SWIPES - 1,
+    }
+    assert _slots(redis_client, card) == 5
+    assert _balance(velocity_server, card) == HIGH_BALANCE_CENTS - 5000

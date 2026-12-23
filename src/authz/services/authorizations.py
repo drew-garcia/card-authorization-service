@@ -1,10 +1,11 @@
 """Business logic for approving or declining card swipes."""
 
-from dataclasses import dataclass
-from uuid import uuid4
+from datetime import datetime
+from uuid import UUID, uuid4
 
-from sqlalchemy import update
+from sqlalchemy import text, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from authz.models import AuthorizationRow, CardRow, HoldRow
@@ -20,7 +21,13 @@ from authz.services import outbox
 
 # Re-exported: they lived here before captures and reversals needed them too.
 from authz.services.idempotency import IdempotencyConflict, request_hash
-from authz.services.velocity import Admitted, Exceeded, Unavailable, VelocityLimiter
+from authz.services.velocity import (
+    Admitted,
+    Exceeded,
+    Reservation,
+    Unavailable,
+    VelocityLimiter,
+)
 
 __all__ = ["IdempotencyConflict", "authorize", "request_hash"]
 
@@ -65,19 +72,10 @@ def authorize(
     together. A repeat rolls back before the hold is written, so it never
     makes a second one.
 
-    Velocity limits (services/velocity.py), unless limiter is None: before
-    the transaction, a Lua script in Redis atomically takes a slot in the
-    card's sliding windows, or says the card is over a limit, in which case
-    the swipe is declined with velocity_exceeded without touching the
-    balance (and still recorded, so its retries are idempotent). Only
-    approvals count: if this call took a slot and the swipe didn't end up
-    approved in Postgres (a decline, or any exception, even from commit()),
-    the finally below gives the slot back. "The swipe", not "this call": a
-    concurrent repeat may win the slot in Redis but lose the row lock in
-    Postgres, so the slot's owner keeps it when the other copy approved. If Redis is down the
-    check is skipped (fail open) and an approval is recorded with
-    review_reason velocity_unchecked. design-notes/velocity-limits.md and
-    design-notes/redis-failure-policy.md.
+    With velocity enabled, serialize the reservation and its outcome on
+    the card row. A flush between reservation and commit cannot give the
+    next swipe a fresh window: it waits for this decision before restoring
+    history. The guarded debit remains the final balance check.
     """
     hash_hex = request_hash(request)
 
@@ -98,64 +96,95 @@ def authorize(
     # it; None is an explicit "no velocity limits".
     reservation = None
     if limiter is not None:
-        # End the lookup's read transaction first, so this request doesn't
-        # hold a pooled connection idle in a transaction while it waits on
-        # Redis (design-notes/bugs.md, bug 1). Nothing relies on that
-        # snapshot: under READ COMMITTED each statement sees fresh data.
-        session.rollback()
+        # A bounded Redis wait now costs one connection. Keep the fast replay
+        # above lock-free, and recheck after waiting for a concurrent winner.
+        _lock_card(session, request.card_id)
+        original = _find(session, request.network_request_id)
+        if original is not None:
+            return _replay(session, original, hash_hex)
         reservation = limiter.reserve(
-            request.card_id, request.network_request_id, request.amount_cents
+            request.card_id,
+            request.network_request_id,
+            request.amount_cents,
+            history=lambda: _window(
+                session, request.card_id, limiter.limits.daily_window_ms
+            ),
         )
-    # Only a slot this call added is this call's to give back. new=False
-    # means a concurrent repeat of this swipe holds it; that one decides.
     owns_slot = isinstance(reservation, Admitted) and reservation.new
-    verdict = _Verdict()
     try:
-        return _decide(
-            session,
-            request,
-            hash_hex,
-            over_velocity_limit=isinstance(reservation, Exceeded),
-            velocity_unchecked=isinstance(reservation, Unavailable),
-            verdict=verdict,
-        )
-    finally:
-        # finally runs on return and on any exception alike.
-        if owns_slot and not verdict.approved:
-            assert limiter is not None  # owns_slot implies a reservation
-            limiter.release(request.card_id, request.network_request_id)
+        response = _decide(session, request, hash_hex, reservation)
+    except Exception:
+        if owns_slot and limiter is not None:
+            _reconcile_slot(session, request, limiter)
+        raise
+    if owns_slot and limiter is not None and response.decision == "declined":
+        limiter.release(request.card_id, request.network_request_id)
+    return response
 
 
-@dataclass
-class _Verdict:
-    """Whether this network_request_id ended up approved in Postgres.
+def _reconcile_slot(
+    session: Session, request: AuthorizationRequest, limiter: VelocityLimiter
+) -> None:
+    """A connection failure can mean either rollback or a lost COMMIT reply.
 
-    Whoever committed it: this call, or a concurrent repeat answered from its
-    row. Filled in as soon as it is known, so authorize() can read it even
-    when an exception (an IdempotencyConflict) comes after. Unknown (an
-    error before anything committed) stays False: the slot is given back.
+    Reacquire the card lock in a fresh transaction. This waits for the first
+    transaction to finish and prevents another copy from adopting the slot
+    between our lookup and release. Preserve the original exception.
     """
+    try:
+        session.rollback()
+        with session.begin():
+            _lock_card(session, request.card_id)
+            stored = _find(session, request.network_request_id)
+            if (
+                stored is None
+                or stored.card_id != request.card_id
+                or stored.decision != "approved"
+            ):
+                limiter.release(request.card_id, request.network_request_id)
+    except SQLAlchemyError:
+        # Still uncertain. Keep the reservation until its normal expiry.
+        return
 
-    approved: bool = False
+
+def _lock_card(session: Session, card_id: UUID) -> None:
+    # SQLAlchemy renders key_share=True without read=True as FOR NO KEY UPDATE.
+    # Serialize writers but allow the KEY SHARE foreign-key check when a
+    # declined advice inserts the same network ID before we do.
+    session.exec(
+        select(CardRow.id).where(CardRow.id == card_id).with_for_update(key_share=True)
+    ).first()
+
+
+def _window(session: Session, card_id: UUID, day_ms: int) -> list[tuple[str, int, int]]:
+    """Rebuild at original times, excluding network-created stand-ins."""
+    rows = session.execute(  # pyright: ignore[reportDeprecated]  # raw SQL
+        text("""
+            SELECT network_request_id, amount_cents, coalesce(velocity_at, created_at)
+            FROM authorizations a
+            WHERE card_id = :card AND decision = 'approved'
+              AND coalesce(velocity_at, created_at) > now() - make_interval(secs => :seconds)
+              AND NOT EXISTS (SELECT 1 FROM advices v
+                              WHERE v.authorization_id = a.id AND v.outcome = 'created')
+        """),
+        {"card": card_id, "seconds": day_ms / 1000},
+    )
+    return [(rid, amount, int(at.timestamp() * 1000)) for rid, amount, at in rows]
 
 
 def _decide(
     session: Session,
     request: AuthorizationRequest,
     hash_hex: str,
-    *,
-    over_velocity_limit: bool,
-    velocity_unchecked: bool,
-    verdict: _Verdict,
+    reservation: Reservation | None,
 ) -> AuthorizationResponse:
     """The transaction: debit (unless over the velocity limit), record, event."""
-    if over_velocity_limit:
+    if isinstance(reservation, Exceeded):
         # No debit: the card is over its velocity limit whatever its balance.
-        return _record(session, request, hash_hex, "velocity_exceeded", None, verdict)
+        return _record(session, request, hash_hex, "velocity_exceeded", None, None)
 
     # update() rather than text(): the column names are checked by pyright and
     # follow the model. col() tells pyright these are SQL columns, not ints.
-    # The session begins a transaction on this first statement.
     statement = (
         update(CardRow)
         .where(
@@ -179,9 +208,14 @@ def _decide(
     # Only an approval is flagged: a decline moved no money, so there's
     # nothing for fraud review to look at.
     review_reason: ReviewReason | None = (
-        "velocity_unchecked" if velocity_unchecked and decline_reason is None else None
+        "velocity_unchecked"
+        if isinstance(reservation, Unavailable) and decline_reason is None
+        else None
     )
-    return _record(session, request, hash_hex, decline_reason, review_reason, verdict)
+    reserved_at = reservation.at if isinstance(reservation, Admitted) else None
+    return _record(
+        session, request, hash_hex, decline_reason, review_reason, reserved_at
+    )
 
 
 def _record(
@@ -190,7 +224,7 @@ def _record(
     hash_hex: str,
     decline_reason: DeclineReason | None,
     review_reason: ReviewReason | None,
-    verdict: _Verdict,
+    reserved_at: datetime | None,
 ) -> AuthorizationResponse:
     """Write the decision, its hold and its event, and commit (or replay a repeat)."""
     decision: Decision = "approved" if decline_reason is None else "declined"
@@ -208,6 +242,7 @@ def _record(
             decision=decision,
             decline_reason=decline_reason,
             review_reason=review_reason,
+            velocity_at=reserved_at if decision == "approved" else None,
         )
         .on_conflict_do_nothing(index_elements=["network_request_id"])
         .returning(col(AuthorizationRow.id))
@@ -222,8 +257,6 @@ def _record(
         session.rollback()
         original = _find(session, request.network_request_id)
         assert original is not None  # it just conflicted with us
-        # Before _replay, which raises on a different body.
-        verdict.approved = original.decision == "approved"
         return _replay(session, original, hash_hex)
 
     if decision == "approved":
@@ -261,9 +294,7 @@ def _record(
             review_reason=review_reason,
         ),
     )
-    # commit() flushes the pending HoldRow INSERT first.
     session.commit()
-    verdict.approved = decision == "approved"
     return AuthorizationResponse(
         authorization_id=authorization_id,
         network_request_id=request.network_request_id,
