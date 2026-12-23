@@ -530,7 +530,8 @@ def test_override_counts_from_advice_time_and_survives_late_release(
     advice = approve_advice(client, card, "override", 20_000)
     assert advice["outcome"] == "approved_override"
     assert swipe(client, card, "blocked", 1)["decline_reason"] == "velocity_exceeded"
-    assert redis_client.zscore(times, "override") > stale
+    restored = redis_client.zscore(times, "override")
+    assert restored is not None and restored > stale
     client_limiter.release(UUID(card), "override", revision=0)
     assert slots(redis_client, card) == 2
     redis_client.flushdb()
