@@ -7,6 +7,9 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 - Business endpoints require bearer keys. Configure at least one role before
   starting the native API and update clients to send the Authorization header.
   Compose provisions keys automatically. See [API access](README.md#api-access).
+- Configure `WEBHOOK_ALLOWED_URLS` before upgrading the API and delivery workers.
+  Unlisted endpoints cannot be registered or contacted, including on retry and
+  replay. Compose approves its demo receiver by default. See [Webhooks](README.md#webhooks).
 
 ## v0.5 (2026-12-23)
 

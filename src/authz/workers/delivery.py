@@ -76,7 +76,9 @@ def event_body(message: OutboxMessage) -> bytes:
     return json.dumps(body, separators=(",", ":")).encode()
 
 
-def make_sender(client: httpx.Client, worker_id: str) -> Send:
+def make_sender(
+    client: httpx.Client, worker_id: str, *, allowed_urls: frozenset[str]
+) -> Send:
     """Return a `send` function that POSTs one signed event to an endpoint.
 
     Anything but a 2xx is a failure, including a redirect (httpx doesn't
@@ -141,9 +143,29 @@ def make_sender(client: httpx.Client, worker_id: str) -> Send:
             "attempt": message.attempts + 1,
         }
         started = time.perf_counter()
+        # The row may predate the policy or have lost approval since registration.
+        # Reject before any network I/O, including retries and manual replays.
+        if endpoint.url not in allowed_urls:
+            error = "Webhook destination not allowed"
+            metrics.WEBHOOK_ATTEMPTS.labels(
+                outcome="failed", status_class="error"
+            ).inc()
+            _log_attempt(
+                logging.WARNING,
+                "webhook delivery failed",
+                fields,
+                started,
+                status_code=None,
+                error=error,
+            )
+            raise DeliveryError(error)
         try:
             with client.stream(
-                "POST", endpoint.url, content=body, headers=headers
+                "POST",
+                endpoint.url,
+                content=body,
+                headers=headers,
+                follow_redirects=False,
             ) as response:
                 status = response.status_code
             span.set_attribute("authz.webhook_status_code", status)
@@ -308,11 +330,15 @@ def main() -> None:
     totals = [0] * settings.delivery_concurrency
     # One client for the whole process, shared by the threads (httpx.Client
     # is thread-safe), so connections are kept alive and reused.
-    with httpx.Client(timeout=settings.delivery_timeout_seconds) as client:
+    with httpx.Client(
+        timeout=settings.delivery_timeout_seconds, trust_env=False
+    ) as client:
         # Each POST becomes a child span of webhook.deliver and carries a
         # traceparent header, so the customer can continue the trace.
         instrument_httpx_client(client)
-        send = make_sender(client, worker_id)
+        send = make_sender(
+            client, worker_id, allowed_urls=settings.webhook_allowed_urls
+        )
 
         def _loop(i: int) -> None:
             totals[i] = run(engine, settings, send, stop)

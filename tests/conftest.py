@@ -73,6 +73,7 @@ os.environ.setdefault("REDIS_URL", TEST_REDIS_URL)
 for role in ("ADMIN", "NETWORK", "READER", "WEBHOOK"):
     os.environ[f"API_{role}_KEY"] = secrets.token_urlsafe(32)
 os.environ["API_KEY"] = os.environ["API_ADMIN_KEY"]
+os.environ["WEBHOOK_ALLOWED_URLS"] = json.dumps(["https://example.com/hooks"])
 
 # The production defaults (settings.py), written out so a developer's .env
 # can't change what the velocity tests check. test_settings.py checks they

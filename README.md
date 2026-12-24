@@ -506,8 +506,32 @@ copies can run at once without releasing a hold twice. Stop it with Ctrl-C or SI
 
 ## Webhooks
 
-Every outbox event is delivered to every registered endpoint as a signed JSON
-`POST`. Register an endpoint, then run the delivery worker:
+Each registered endpoint receives signed JSON events. An operator must first
+approve its exact URL in `WEBHOOK_ALLOWED_URLS` on both the API and delivery
+workers. The native default is an empty list. Compose defaults to
+`["http://receiver:9000/events"]`. An override replaces the list, so include
+the receiver if you run the simulator.
+
+For the native fake customer, add this line to `.env` before starting the API
+and worker, then restart any running processes.
+
+```dotenv
+WEBHOOK_ALLOWED_URLS='["http://127.0.0.1:9000/events"]'
+```
+
+**Upgrade existing installations** by listing all approved endpoints first.
+The service compares normalized HTTP or HTTPS URLs including path and query.
+Use HTTPS and domains you control outside local development. The policy trusts
+the approved host's DNS and network routing. Workers ignore environment proxy
+settings and never follow redirects.
+
+Unlisted registrations return 403. After a worker restart, removing a URL
+also blocks sends to previously registered endpoints, including retries and
+replays. The worker records a failed attempt without an HTTP status and uses
+the usual retry and dead delivery rules. Removing approval leaves the stored
+registration intact.
+
+Register the endpoint with a webhook or admin key, then start the worker.
 
 ```bash
 curl -s localhost:8000/webhook-endpoints -H "Authorization: Bearer $API_KEY" -H 'content-type: application/json' \

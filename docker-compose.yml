@@ -296,6 +296,7 @@ services:
       - api-keys:/run/api-keys:ro
     environment:
       API_KEYS_DIR: /run/api-keys
+      WEBHOOK_ALLOWED_URLS: &webhook-urls '${WEBHOOK_ALLOWED_URLS:-["http://receiver:9000/events"]}'
       <<: *app-env
       # Metrics (design-notes/metrics.md). The 4 uvicorn workers are separate
       # processes; prometheus_client's multiprocess mode has each one write
@@ -365,6 +366,7 @@ services:
     <<: *app
     command: ["authz-delivery"]
     environment:
+      WEBHOOK_ALLOWED_URLS: *webhook-urls
       <<: *app-env
       HEARTBEAT_FILE: /tmp/heartbeat
       # Its own /metrics on this port, inside the compose network only;

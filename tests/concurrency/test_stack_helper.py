@@ -6,7 +6,10 @@ wait_for_deliveries must agree with what the customer saw. The failure cases:
 a receiver holding the wrong secret, a delivery left pending, a dead one.
 """
 
+import json
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
+from pathlib import Path
 from uuid import UUID
 
 import httpx
@@ -21,15 +24,29 @@ from authz.workers.delivery import make_sender
 SeedEvents = Callable[[int, int], list[UUID]]  # the seed_events fixture
 
 
+@pytest.fixture(scope="module")
+def live_server(
+    start_server: Callable[..., AbstractContextManager[tuple[str, Path]]],
+    customer_url: str,
+) -> Iterator[str]:
+    env = {"WEBHOOK_ALLOWED_URLS": json.dumps([f"{customer_url}/events"])}
+    with start_server(workers=4, env=env) as (url, _):
+        yield url
+
+
 @pytest.fixture
 def client() -> Iterator[httpx.Client]:
     with httpx.Client(timeout=10) as c:
         yield c
 
 
-def _deliver_everything(engine: Engine, client: httpx.Client) -> None:
+def _deliver_everything(
+    engine: Engine, client: httpx.Client, customer_url: str
+) -> None:
     """Fan out and send until nothing is claimed, as one worker thread would."""
-    send = make_sender(client, "test")
+    send = make_sender(
+        client, "test", allowed_urls=frozenset({f"{customer_url}/events"})
+    )
     for _ in range(100):
         with Session(engine) as s:
             fanned = fan_out(s, limit=500)
@@ -51,7 +68,7 @@ def test_every_event_is_delivered_once_and_the_report_passes(
 ) -> None:
     register_receiver(client, live_server, customer_url)
     seed_events(30, 10)
-    _deliver_everything(engine, client)
+    _deliver_everything(engine, client, customer_url)
 
     report = wait_for_deliveries(engine, client, customer_url, timeout=5)
 
@@ -71,7 +88,7 @@ def test_register_resets_the_receivers_counts(
     """A second run against the same receiver starts from zero."""
     register_receiver(client, live_server, customer_url)
     seed_events(5, 5)
-    _deliver_everything(engine, client)
+    _deliver_everything(engine, client, customer_url)
     with engine.begin() as conn:  # what the script's --reset does between runs
         conn.execute(text("TRUNCATE webhook_endpoints, outbox_events CASCADE"))
 
@@ -94,7 +111,9 @@ def test_a_receiver_with_the_wrong_secret_fails_the_report(
         f"{customer_url}/config", json={"secret": "whsec_" + "A" * 43 + "="}
     ).raise_for_status()
     seed_events(3, 3)
-    _deliver_everything(engine, client)  # max_attempts=1: each fails once, dies
+    _deliver_everything(
+        engine, client, customer_url
+    )  # max_attempts=1: each fails once, dies
 
     report = wait_for_deliveries(engine, client, customer_url, timeout=5)
 

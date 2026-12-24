@@ -142,6 +142,7 @@ def test_one_request_id_follows_each_swipe_from_request_to_webhook(
             env={
                 **os.environ,
                 "DATABASE_URL": test_database_url,
+                "WEBHOOK_ALLOWED_URLS": json.dumps([f"{customer_url}/events"]),
                 "DELIVERY_POLL_INTERVAL_SECONDS": "0.05",
             },
             stdout=log,

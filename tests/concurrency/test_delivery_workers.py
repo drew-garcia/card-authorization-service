@@ -22,6 +22,7 @@ The seeded events point at no real authorization, so check_invariants() is
 not run here (its outbox rule would flag them).
 """
 
+import json
 import os
 import signal
 import subprocess
@@ -134,8 +135,11 @@ class Workers:
 
 
 @pytest.fixture
-def workers(test_database_url: str, tmp_path: Path) -> Iterator[Workers]:
+def workers(
+    test_database_url: str, tmp_path: Path, customer_url: str
+) -> Iterator[Workers]:
     w = Workers(test_database_url, tmp_path)
+    w.env["WEBHOOK_ALLOWED_URLS"] = json.dumps([f"{customer_url}/events"])
     yield w
     w.kill_all()  # only matters if a test failed before stopping its workers
 
