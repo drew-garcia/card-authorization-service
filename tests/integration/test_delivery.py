@@ -32,6 +32,7 @@ from authz.services.delivery import (
     deliver_batch,
     fan_out,
 )
+from authz.services.webhook_secrets import UnreadableSecret
 from authz.settings import Settings
 from authz.workers.delivery import run
 
@@ -794,3 +795,40 @@ def test_stand_in_decision_precedes_advice_even_with_reversed_uuids(
     assert send.sent == [decision]
     assert _deliver(engine, send).delivered == 1
     assert send.sent == [decision, advised]
+
+
+def test_corrupt_secret_blocks_send_without_consuming_retry_budget(
+    engine: Engine, endpoint: WebhookEndpointCreated, seed_events: SeedEvents
+) -> None:
+    [event] = seed_events(1, 1)
+    with engine.begin() as conn:
+        stored = conn.scalar(text("SELECT secret FROM webhook_endpoints"))
+        assert endpoint.secret not in str(stored)
+        conn.execute(text("UPDATE webhook_endpoints SET secret = 'enc:v1:corrupt'"))
+    recorder = Recorder()
+    with pytest.raises(UnreadableSecret):
+        _deliver(engine, recorder)
+    assert recorder.sent == []
+    assert _row(engine, event)["attempts"] == 0
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE webhook_endpoints SET secret = :value"), {"value": stored}
+        )
+    _deliver(engine, recorder)
+    assert recorder.sent == [event]
+
+
+@pytest.mark.parametrize("column", ["secret", "pending_secret"])
+def test_database_rejects_plaintext_secret_writes(
+    engine: Engine, endpoint: WebhookEndpointCreated, column: str
+) -> None:
+    assign = (
+        "secret = :key"
+        if column == "secret"
+        else "pending_secret = :key, pending_rotation_id = gen_random_uuid()"
+    )
+    with pytest.raises(IntegrityError) as error, engine.begin() as conn:
+        conn.execute(
+            text(f"UPDATE webhook_endpoints SET {assign}"), {"key": "plaintext"}
+        )
+    assert "ck_webhook_secrets_encrypted" in str(error.value)

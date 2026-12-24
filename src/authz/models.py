@@ -581,13 +581,15 @@ class WebhookEndpointRow(SQLModel, table=True):
             "(pending_rotation_id IS NULL) = (pending_secret IS NULL)",
             name="ck_webhook_pending_rotation",
         ),
+        CheckConstraint(
+            "secret LIKE 'enc:v1:%' AND (pending_secret IS NULL OR pending_secret LIKE 'enc:v1:%')",
+            name="ck_webhook_secrets_encrypted",
+        ),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     url: str = Field(sa_type=Text)
-    # "whsec_" + base64 of 32 random bytes (the Standard Webhooks format).
-    # Stored as is, not hashed: signing needs the key itself, unlike a
-    # password check. Encrypting it at rest is a follow-up.
+    # Active and pending signing keys are authenticated ciphertext in Postgres.
     secret: str = Field(sa_type=Text, repr=False)
     active_rotation_id: UUID | None = None
     pending_rotation_id: UUID | None = None

@@ -30,6 +30,7 @@ from simulator.client import api_headers
 from sqlalchemy import Engine, text
 
 from authz.schemas import WebhookEndpointCreated
+from authz.services.webhook_secrets import get_webhook_cipher
 
 MakeCard = Callable[[int], str]
 MakeEndpoint = Callable[..., WebhookEndpointCreated]
@@ -109,7 +110,10 @@ def test_one_request_id_follows_each_swipe_from_request_to_webhook(
     with engine.begin() as conn:
         conn.execute(
             text("UPDATE webhook_endpoints SET secret = :s WHERE id = :id"),
-            {"s": customer_secret, "id": endpoint.id},
+            {
+                "s": get_webhook_cipher().encrypt(customer_secret, endpoint.id, None),
+                "id": endpoint.id,
+            },
         )
 
     # The live server is module-scoped, so with `--count 10` its log file

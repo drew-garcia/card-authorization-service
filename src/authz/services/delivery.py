@@ -42,6 +42,7 @@ from authz.models import (
     WebhookDeliveryRow,
     WebhookEndpointRow,
 )
+from authz.services.webhook_secrets import get_webhook_cipher
 
 logger = logging.getLogger(__name__)
 
@@ -333,8 +334,16 @@ def _claim(
 
 def _endpoint(session: Session, endpoint_id: UUID) -> Endpoint:
     row = session.get_one(WebhookEndpointRow, endpoint_id)
+    cipher = get_webhook_cipher()
     return Endpoint(
-        id=row.id, url=row.url, secret=row.secret, pending_secret=row.pending_secret
+        id=row.id,
+        url=row.url,
+        secret=cipher.decrypt(row.secret, row.id, row.active_rotation_id),
+        pending_secret=(
+            cipher.decrypt(row.pending_secret, row.id, row.pending_rotation_id)
+            if row.pending_secret is not None
+            else None
+        ),
     )
 
 

@@ -34,9 +34,10 @@ services:
     profiles: [local-db]
 
   migrate:
-    # !reset drops the base file's depends_on (stack-db -> postgres)
-    # instead of merging into it. RDS is up before the instance even boots.
-    depends_on: !reset {}
+    # RDS replaces stack-db. Provision the storage key before migration.
+    depends_on: !override
+      api-keys:
+        condition: service_completed_successfully
     environment: *aws-db-env
     volumes: [*rds-ca]
 

@@ -44,6 +44,7 @@ from simulator.client import api_headers
 from sqlalchemy import Engine, text
 
 from authz.schemas import WebhookEndpointCreated
+from authz.services.webhook_secrets import get_webhook_cipher
 
 MakeCard = Callable[[int], str]
 MakeEndpoint = Callable[..., WebhookEndpointCreated]
@@ -232,7 +233,12 @@ def test_one_trace_links_each_authorization_to_its_webhook(
         with engine.begin() as conn:
             conn.execute(
                 text("UPDATE webhook_endpoints SET secret = :s WHERE id = :id"),
-                {"s": customer_secret, "id": endpoint.id},
+                {
+                    "s": get_webhook_cipher().encrypt(
+                        customer_secret, endpoint.id, None
+                    ),
+                    "id": endpoint.id,
+                },
             )
 
         responses = asyncio.run(_swipe_all(api_url, card_ids, run))

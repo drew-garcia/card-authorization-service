@@ -231,6 +231,7 @@ jobs:
         # push that creates a branch, `before` is all zeros and the checker
         # skips the migration comparison (and says so).
         run: >-
+          WEBHOOK_ENCRYPTION_KEY="$(openssl rand -hex 32)"
           scripts/simulate_and_check.sh --seconds 10 --out simulator-runs/ci
           --migrations-base ${{ github.event.pull_request.base.sha || github.event.before }}
 

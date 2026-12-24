@@ -17,6 +17,7 @@ from authz.api.errors import database_unavailable_handler
 from authz.api.load_shedding import LoadShedMiddleware
 from authz.api.middleware import RequestIdMiddleware
 from authz.logging import configure_logging
+from authz.services.webhook_secrets import get_webhook_cipher
 from authz.settings import get_api_credentials, get_settings
 from authz.tracing import EXCLUDED_URLS, configure_tracing_from, shutdown_tracing
 
@@ -42,6 +43,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     (freeze_startup_objects).
     """
     get_api_credentials()  # Fail startup before accepting traffic if keys are missing or invalid.
+    get_webhook_cipher()  # Validate the storage key before accepting work.
     settings = get_settings()
     configure_logging(settings.log_level)
     configure_tracing_from(settings, "authz-api")

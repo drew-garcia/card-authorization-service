@@ -12,6 +12,28 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ApiRole = Literal["admin", "network", "reader", "webhook"]
 
 
+class WebhookKeySettings(BaseSettings):
+    """Only migrations, the API and delivery workers need this key."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+        secrets_dir=os.environ.get("WEBHOOK_KEY_DIR"),
+    )
+    webhook_encryption_key: SecretStr
+
+    @classmethod
+    def from_environment(cls) -> Self:
+        return cls()  # pyright: ignore[reportCallIssue]  # filled from env or secret file
+
+    def key_bytes(self) -> bytes:
+        value = self.webhook_encryption_key.get_secret_value()
+        if not re.fullmatch("[0-9a-fA-F]{64}", value):
+            raise ValueError("WEBHOOK_ENCRYPTION_KEY must be 64 hexadecimal characters")
+        return bytes.fromhex(value)
+
+
 class AccessSettings(BaseSettings):
     """Only the API process needs these credentials."""
 

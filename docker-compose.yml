@@ -265,24 +265,37 @@ services:
   migrate:
     <<: *app
     command: ["alembic", "upgrade", "head"]
+    environment:
+      <<: *app-env
+      WEBHOOK_KEY_DIR: /run/webhook-key
+    volumes:
+      - webhook-key:/run/webhook-key:ro
     depends_on:
+      api-keys:
+        condition: service_completed_successfully
       stack-db:
         condition: service_completed_successfully
     restart: "no"
 
   # Local demo credentials persist across restarts. Only this one-off can
-  # write the volume. API workers and trusted test drivers mount it read-only.
+  # write the volumes. Keep the storage key out of the simulator and k6.
   api-keys:
     <<: *app
     environment: {}
     volumes:
       - api-keys:/run/api-keys
+      - webhook-key:/run/webhook-key
     command:
       - python
       - -c
       - |
         from pathlib import Path
-        from secrets import token_urlsafe
+        from secrets import token_hex, token_urlsafe
+        storage = Path("/run/webhook-key/webhook_encryption_key")
+        if not storage.exists():
+            with storage.open("x") as out:
+                storage.chmod(0o600)
+                print(token_hex(32), file=out)
         for role in ("admin", "network", "reader", "webhook"):
             path = Path(f"/run/api-keys/api_{role}_key")
             if not path.exists():
@@ -294,7 +307,9 @@ services:
     <<: *app
     volumes:
       - api-keys:/run/api-keys:ro
+      - webhook-key:/run/webhook-key:ro
     environment:
+      WEBHOOK_KEY_DIR: /run/webhook-key
       API_KEYS_DIR: /run/api-keys
       WEBHOOK_ALLOWED_URLS: &webhook-urls '${WEBHOOK_ALLOWED_URLS:-["http://receiver:9000/events"]}'
       <<: *app-env
@@ -365,7 +380,10 @@ services:
   delivery:
     <<: *app
     command: ["authz-delivery"]
+    volumes:
+      - webhook-key:/run/webhook-key:ro
     environment:
+      WEBHOOK_KEY_DIR: /run/webhook-key
       WEBHOOK_ALLOWED_URLS: *webhook-urls
       <<: *app-env
       HEARTBEAT_FILE: /tmp/heartbeat
@@ -662,6 +680,7 @@ services:
     restart: "no"
 
 volumes:
+  webhook-key:
   api-keys:
   pgdata:
   redisdata:

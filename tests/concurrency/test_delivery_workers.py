@@ -42,6 +42,7 @@ from sqlmodel import Session
 from authz.schemas import WebhookEndpointCreated
 from authz.services.delivery import Endpoint, OutboxMessage, deliver_batch, fan_out
 from authz.services.signing import generate_secret
+from authz.services.webhook_secrets import get_webhook_cipher
 
 SeedEvents = Callable[[int, int], list[UUID]]
 MakeEndpoint = Callable[..., WebhookEndpointCreated]
@@ -75,7 +76,12 @@ def customer_endpoint(
         with engine.begin() as conn:
             conn.execute(
                 text("UPDATE webhook_endpoints SET secret = :s WHERE id = :id"),
-                {"s": secret or customer_secret, "id": endpoint.id},
+                {
+                    "s": get_webhook_cipher().encrypt(
+                        secret or customer_secret, endpoint.id, None
+                    ),
+                    "id": endpoint.id,
+                },
             )
         return endpoint
 

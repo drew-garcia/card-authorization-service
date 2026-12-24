@@ -20,6 +20,7 @@ from authz.services.delivery import (
     fan_out,
 )
 from authz.services.signing import InvalidSignature, verify
+from authz.services.webhook_secrets import UnreadableSecret
 from authz.workers.delivery import make_sender
 
 SeedEvents = Callable[[int, int], list[UUID]]
@@ -463,3 +464,27 @@ def test_stale_or_foreign_rotation_cannot_change_another_key(
         == 422
     )
     assert client.get(path).json()["pending_rotation_id"] == current
+
+
+def test_corrupted_replacement_cannot_overwrite_working_secret(
+    client: TestClient, engine: Engine, make_endpoint: MakeEndpoint
+) -> None:
+    endpoint = make_endpoint()
+    path = f"/webhook-endpoints/{endpoint.id}/rotations"
+    started = client.post(path).json()
+    finish = f"{path}/{started['rotation_id']}"
+    with engine.begin() as conn:
+        active, pending = conn.execute(
+            text("SELECT secret, pending_secret FROM webhook_endpoints")
+        ).one()
+        assert endpoint.secret not in active
+        assert started["secret"] not in pending
+        conn.execute(text("UPDATE webhook_endpoints SET pending_secret = secret"))
+    with pytest.raises(UnreadableSecret):
+        client.post(finish, json={"action": "complete"})
+    assert client.post(finish, json={"action": "cancel"}).status_code == 204
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT secret, pending_secret FROM webhook_endpoints")
+        ).one()
+        assert tuple(row) == (active, None)
