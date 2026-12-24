@@ -24,6 +24,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from simulator.client import api_headers
 
 # The start_server fixture in tests/concurrency/conftest.py.
 StartServer = Callable[..., AbstractContextManager[tuple[str, Path]]]
@@ -54,7 +55,10 @@ async def _send_all(
     """Send every (method, path, body) at once; a timeout comes back as a string."""
     limits = httpx.Limits(max_connections=len(requests))
     async with httpx.AsyncClient(
-        base_url=base_url, timeout=CLIENT_TIMEOUT_SECONDS, limits=limits
+        headers=api_headers(),
+        base_url=base_url,
+        timeout=CLIENT_TIMEOUT_SECONDS,
+        limits=limits,
     ) as client:
 
         async def one(method: str, path: str, body: dict[str, Any] | None) -> Any:
@@ -131,6 +135,8 @@ def test_a_burst_of_repeated_swipes_is_answered(
     assert all(len(found) == 1 for found in bodies.values())
     assert len(bodies) == len(ids)
     # The card was debited once per network ID, so it is now exactly empty.
-    card = httpx.get(f"{base_url}/cards/{card_id}", timeout=5).json()
+    card = httpx.get(
+        f"{base_url}/cards/{card_id}", headers=api_headers(), timeout=5
+    ).json()
     assert card["available_cents"] == 0
     _assert_still_answers(base_url)

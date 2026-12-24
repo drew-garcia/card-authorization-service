@@ -24,6 +24,7 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
+from simulator.client import api_headers
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
@@ -163,7 +164,9 @@ class Scenario:
 
 async def _post_all(base_url: str, requests: list[Request]) -> list[httpx.Response]:
     """Send every (path, body) at the same moment."""
-    async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+    async with httpx.AsyncClient(
+        headers=api_headers(), base_url=base_url, timeout=60
+    ) as client:
         return await asyncio.gather(
             *(client.post(path, json=body) for path, body in requests)
         )

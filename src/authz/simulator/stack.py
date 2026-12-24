@@ -22,6 +22,7 @@ the wait timed out), 2 couldn't run (receiver or API unreachable).
 """
 
 import argparse
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -55,8 +56,10 @@ def register_receiver(
     receiver = receiver_url.rstrip("/")
     try:
         client.post(f"{receiver}/reset").raise_for_status()
+        key = os.environ.get("API_KEY")
         created = client.post(
             f"{api_url.rstrip('/')}/webhook-endpoints",
+            headers={"Authorization": f"Bearer {key}"} if key else {},
             json={"url": f"{receiver}/events", "max_in_flight": max_in_flight},
         )
         created.raise_for_status()

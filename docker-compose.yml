@@ -270,9 +270,32 @@ services:
         condition: service_completed_successfully
     restart: "no"
 
+  # Local demo credentials persist across restarts. Only this one-off can
+  # write the volume. API workers and trusted test drivers mount it read-only.
+  api-keys:
+    <<: *app
+    environment: {}
+    volumes:
+      - api-keys:/run/api-keys
+    command:
+      - python
+      - -c
+      - |
+        from pathlib import Path
+        from secrets import token_urlsafe
+        for role in ("admin", "network", "reader", "webhook"):
+            path = Path(f"/run/api-keys/api_{role}_key")
+            if not path.exists():
+                with path.open("x") as out:
+                    print(token_urlsafe(32), file=out)
+    restart: "no"
+
   api:
     <<: *app
+    volumes:
+      - api-keys:/run/api-keys:ro
     environment:
+      API_KEYS_DIR: /run/api-keys
       <<: *app-env
       # Metrics (design-notes/metrics.md). The 4 uvicorn workers are separate
       # processes; prometheus_client's multiprocess mode has each one write
@@ -331,6 +354,8 @@ services:
       start_period: 20s
       start_interval: 1s
     depends_on:
+      api-keys:
+        condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
       redis:
@@ -442,6 +467,7 @@ services:
       HOST_UID: ${HOST_UID:-1000}
       HOST_GID: ${HOST_GID:-1000}
     volumes:
+      - api-keys:/run/api-keys:ro
       # The checker reads the repository (git history, source, migrations)
       # from here; read-only, so nothing in the container can change it.
       - .:/repo:ro
@@ -465,7 +491,7 @@ services:
         sim_args+=(--stand-in-limit-cents "$$SIM_STAND_IN_LIMIT_CENTS"); fi;
         read -ra more <<< "$$SIM_EXTRA_ARGS";
         sim_args+=("$${more[@]}");
-        scripts/simulate_and_check.sh --reset
+        API_KEY="$$(cat /run/api-keys/api_admin_key)" scripts/simulate_and_check.sh --reset
         --api-url http://api:8000 --receiver-url http://receiver:9000 --repo /repo
         --seconds "$$SIM_SECONDS" --seed "$$SIM_SEED" --out "$$out"
         --delivery-timeout "$$SIM_DELIVERY_TIMEOUT"
@@ -534,13 +560,14 @@ services:
       HOST_UID: ${HOST_UID:-1000}
       HOST_GID: ${HOST_GID:-1000}
     volumes:
+      - api-keys:/run/api-keys:ro
       - .:/repo:ro
       - ./simulator-runs:/app/simulator-runs
     command:
       - bash
       - -c
       - >-
-        scripts/simulate_and_check.sh --reset
+        API_KEY="$$(cat /run/api-keys/api_admin_key)" scripts/simulate_and_check.sh --reset
         --api-url http://api:8000 --receiver-url http://receiver:9000 --repo /repo
         --seconds "$$SIM_SECONDS" --seed "$$SIM_SEED" --out simulator-runs/compose-stand-in
         --rate "$$SIM_RATE" --cards "$$SIM_CARDS"
@@ -578,6 +605,7 @@ services:
     # The host user, so the summary it writes into loadtest-runs/ is yours.
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     environment:
+      API_KEY_FILE: /run/api-keys/api_admin_key
       BASE_URL: http://api:8000
       RECEIVER_URL: http://receiver:9000
       RATE: ${RATE:-}
@@ -590,6 +618,7 @@ services:
       # No anonymous usage report from k6.
       K6_NO_USAGE_REPORT: "true"
     volumes:
+      - api-keys:/run/api-keys:ro
       - ./loadtest:/scripts:ro
       - ./loadtest-runs:/results
     command: ["run", "--quiet", "/scripts/authorizations.js"]
@@ -631,5 +660,6 @@ services:
     restart: "no"
 
 volumes:
+  api-keys:
   pgdata:
   redisdata:

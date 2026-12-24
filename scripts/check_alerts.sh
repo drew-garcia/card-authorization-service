@@ -29,6 +29,11 @@ if [[ "${1:-}" == "--no-build" ]]; then
 fi
 
 API=${API_URL:-http://localhost:${API_PORT:-8080}}
+# Only send a stack credential to the local stack.
+if [[ -n "${API_URL:-}" && -z "${API_KEY:-}" ]]; then
+  echo "Set API_KEY when overriding API_URL" >&2
+  exit 2
+fi
 PROM=${PROMETHEUS_URL:-http://localhost:${PROMETHEUS_PORT:-9090}}
 AM=${ALERTMANAGER_URL:-http://localhost:${ALERTMANAGER_PORT:-9093}}
 FIRE_TIMEOUT=${FIRE_TIMEOUT:-240}
@@ -44,9 +49,14 @@ restart_delivery() { dc start delivery >/dev/null 2>&1 || true; }
 trap restart_delivery EXIT
 
 swipe() {
-  local n=$1
+  local n=$1 key
+  if [[ -n "${API_URL:-}" ]]; then
+    key=$API_KEY
+  else
+    key=$(dc exec -T api cat /run/api-keys/api_network_key)
+  fi
   for _ in $(seq "$n"); do
-    curl -fsS -o /dev/null -X POST "$API/authorizations" \
+    curl -fsS -H @- <<<"Authorization: Bearer $key" -o /dev/null -X POST "$API/authorizations" \
       -H 'content-type: application/json' \
       -d "{\"network_request_id\":\"alert-check-$(date +%s%N)-$RANDOM\",
            \"card_id\":\"$(python3 -c 'import uuid; print(uuid.uuid4())')\",

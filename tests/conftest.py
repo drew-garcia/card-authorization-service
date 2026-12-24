@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import os
+import secrets
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -67,6 +68,11 @@ TEST_REDIS_URL = os.environ.get("TEST_REDIS_URL", "redis://localhost:6380/15")
 # which inherit this environment) fall back to the test database. Set before
 # anything calls get_settings(). An explicit REDIS_URL still wins.
 os.environ.setdefault("REDIS_URL", TEST_REDIS_URL)
+
+# The same ephemeral keys for TestClient, live uvicorn workers and the simulator.
+for role in ("ADMIN", "NETWORK", "READER", "WEBHOOK"):
+    os.environ[f"API_{role}_KEY"] = secrets.token_urlsafe(32)
+os.environ["API_KEY"] = os.environ["API_ADMIN_KEY"]
 
 # The production defaults (settings.py), written out so a developer's .env
 # can't change what the velocity tests check. test_settings.py checks they

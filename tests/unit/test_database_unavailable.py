@@ -15,6 +15,7 @@ import psycopg
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
+from simulator.client import api_headers
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, create_engine
 
@@ -42,7 +43,7 @@ def client_without_database() -> Iterator[TestClient]:
             yield s
 
     app.dependency_overrides[get_session] = broken_session
-    yield TestClient(app)
+    yield TestClient(app, headers=api_headers())
     app.dependency_overrides.clear()
     engine.dispose()
 

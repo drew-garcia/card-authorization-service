@@ -26,6 +26,7 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
+from simulator.client import api_headers
 from sqlalchemy import Engine, text
 
 from authz.schemas import WebhookEndpointCreated
@@ -52,7 +53,9 @@ def _body(card_id: str, i: int) -> dict[str, Any]:
 async def _swipe_all(
     base_url: str, card_ids: list[str], run: str
 ) -> list[httpx.Response]:
-    async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
+    async with httpx.AsyncClient(
+        headers=api_headers(), base_url=base_url, timeout=30
+    ) as client:
         return await asyncio.gather(
             *(
                 client.post(

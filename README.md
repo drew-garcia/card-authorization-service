@@ -21,18 +21,54 @@ simulated swipes broke no invariant ([Results](#results)). Release notes are in
 A first swipe against the Docker stack (`jq` only pulls out the card id):
 
 ```bash
-CARD=$(curl -s localhost:8080/cards -H 'content-type: application/json' \
+API_KEY=$(docker compose exec -T api cat /run/api-keys/api_admin_key)
+CARD=$(curl -s localhost:8080/cards -H "Authorization: Bearer $API_KEY" -H 'content-type: application/json' \
   -d '{"initial_balance_cents": 5000}' | jq -r .id)
-curl -s localhost:8080/authorizations -H 'content-type: application/json' -d '{
+curl -s localhost:8080/authorizations -H "Authorization: Bearer $API_KEY" -H 'content-type: application/json' -d '{
   "network_request_id": "demo-'"$CARD"'", "card_id": "'"$CARD"'", "amount_cents": 1250,
   "currency": "USD", "merchant_name": "Corner Cafe", "merchant_category_code": "5814"}'
 # -> {"decision": "approved", "decline_reason": null, ...}; send it again: the same answer, no second debit
-curl -s localhost:8080/cards/$CARD   # -> "available_cents": 3750
+curl -s localhost:8080/cards/$CARD -H "Authorization: Bearer $API_KEY"   # -> "available_cents": 3750
 ```
 
 Stop with `docker compose down` (data is kept in the `pgdata` volume) or
 `docker compose down -v` (deletes it). `docker compose ps` shows each service's
 health and `docker compose logs -f api` follows its [JSON logs](#logs).
+
+## API access
+
+Send one `Authorization: Bearer <key>` header. In `/docs`, choose **Authorize**
+and paste the key alone. Missing or invalid keys get 401 with a Bearer challenge.
+A recognized key without the required permission gets 403.
+
+| Server setting | Allowed operations |
+| --- | --- |
+| `API_NETWORK_KEY` | POST authorizations, captures, reversals and advices |
+| `API_READER_KEY` | GET cards, webhook endpoint metadata and event deliveries |
+| `API_WEBHOOK_KEY` | Register and inspect webhook endpoints, inspect deliveries and replay events |
+| `API_ADMIN_KEY` | All of the above plus creating cards |
+
+Each key grants its role across the entire service. There is one key per role
+and no per-customer isolation. Use TLS outside local development. Keep
+`/metrics`, `/healthz`, `/readyz` and the OpenAPI documentation on a trusted
+network because they remain unauthenticated. Webhook signing secrets are separate.
+
+**Compose** generates all four keys on first startup in the `api-keys` volume.
+Read a key with `docker compose exec -T api cat /run/api-keys/api_network_key`
+(substitute the lower-case setting name). The simulation and k6 containers
+use the admin key for setup and traffic. Treat them as trusted clients.
+To rotate a key, stop the API, remove just that role's file using the
+`api-keys` service, then run `docker compose up -d --wait` and update clients.
+Deleting the volume rotates all four.
+
+**Native deployments** must configure at least one role before starting the
+API. Supply distinct random keys via environment variables, a local ignored
+`.env` or files in `API_KEYS_DIR` named as above, in that precedence order.
+Use 32–128 letters, digits, underscores or hyphens. Generate a fresh key for
+each role with `openssl rand -hex 32`. Restart all API workers after changes.
+The simulator and timing script read the client credential from the exported
+`API_KEY` variable. The simulator also sends it to an optional `--auth-url`,
+so only specify a trusted proxy.
 
 ## Architecture
 
@@ -199,6 +235,8 @@ Needs [uv](https://docs.astral.sh/uv/) and Docker.
 
 ```bash
 cp .env.example .env          # DATABASE_URL and REDIS_URL for the local databases
+export API_KEY=$(openssl rand -hex 32)  # client key for this shell
+printf 'API_ADMIN_KEY=%s\n' "$API_KEY" >> .env
 docker compose up -d postgres redis # Postgres 17 on localhost:5433, Redis on 6380 (plain `up` starts the whole stack)
 uv sync
 uv run alembic upgrade head   # create the tables
@@ -472,7 +510,7 @@ Every outbox event is delivered to every registered endpoint as a signed JSON
 `POST`. Register an endpoint, then run the delivery worker:
 
 ```bash
-curl -s localhost:8000/webhook-endpoints -H 'content-type: application/json' \
+curl -s localhost:8000/webhook-endpoints -H "Authorization: Bearer $API_KEY" -H 'content-type: application/json' \
   -d '{"url": "http://127.0.0.1:9000/events", "max_in_flight": 4}'
 # -> {"id": "...", "secret": "whsec_...", ...}  the secret is only shown here
 
@@ -559,7 +597,7 @@ it again while it sends that event. So one ID covers the request, the decision
 and every delivery attempt, retries and replays included:
 
 ```bash
-curl -s localhost:8080/authorizations -H 'X-Request-ID: trace-demo-1' \
+curl -s localhost:8080/authorizations -H "Authorization: Bearer $API_KEY" -H 'X-Request-ID: trace-demo-1' \
   -H 'content-type: application/json' -d '{...}'
 docker compose logs --no-log-prefix api delivery | jq -c 'select(.request_id == "trace-demo-1")'
 # authorization decided -> request completed -> webhook delivered (one per endpoint and attempt)
@@ -696,6 +734,7 @@ network. It only talks HTTP to the API and never imports `authz`.
 
 ```bash
 uv run uvicorn authz.main:app --workers 4      # one dev process tops out near 60 req/s
+# In a second shell, export API_KEY with the same admin key used above.
 uv run simulator --cards 100 --rate 50 --seconds 60
 ```
 

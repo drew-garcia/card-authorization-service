@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 
 import httpx
+from simulator.client import api_headers
 
 # The make_card fixture in tests/conftest.py: balance in cents -> new card id.
 MakeCard = Callable[[int], str]
@@ -30,7 +31,9 @@ async def _swipe_concurrently(base_url: str, card_id: str) -> int:
         }
         for i in range(SWIPES)
     ]
-    async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
+    async with httpx.AsyncClient(
+        headers=api_headers(), base_url=base_url, timeout=30
+    ) as client:
         responses = await asyncio.gather(
             *(client.post("/authorizations", json=body) for body in bodies)
         )
@@ -47,5 +50,5 @@ def test_concurrent_authorizations_approve_only_what_fits(
     approvals = asyncio.run(_swipe_concurrently(live_server, card_id))
     assert approvals == LIMIT_CENTS // AMOUNT_CENTS, f"{approvals} approvals"
     # Approvals alone could hide a lost update; the money must add up too.
-    card = httpx.get(f"{live_server}/cards/{card_id}").json()
+    card = httpx.get(f"{live_server}/cards/{card_id}", headers=api_headers()).json()
     assert card["available_cents"] == LIMIT_CENTS - approvals * AMOUNT_CENTS

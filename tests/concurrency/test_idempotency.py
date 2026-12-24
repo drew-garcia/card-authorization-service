@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from simulator.client import api_headers
 from sqlalchemy import Engine, func
 from sqlmodel import Session, select
 
@@ -37,7 +38,9 @@ async def _post_all(
     base_url: str, bodies: list[dict[str, Any]]
 ) -> list[httpx.Response]:
     """Send every body at the same moment (asyncio.gather starts them all first)."""
-    async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
+    async with httpx.AsyncClient(
+        headers=api_headers(), base_url=base_url, timeout=30
+    ) as client:
         return await asyncio.gather(
             *(client.post("/authorizations", json=body) for body in bodies)
         )
@@ -74,7 +77,9 @@ def test_concurrent_identical_requests_create_one_row(
     assert outbox_counts()[event_type] == (1, 1)
     if card == "existing_card":
         assert first["decision"] == "approved"
-        balance = httpx.get(f"{live_server}/cards/{card_id}").json()["available_cents"]
+        balance = httpx.get(
+            f"{live_server}/cards/{card_id}", headers=api_headers()
+        ).json()["available_cents"]
         assert balance == BALANCE_CENTS - AMOUNT_CENTS
     else:
         assert first["decline_reason"] == "card_not_found"
@@ -100,5 +105,7 @@ def test_concurrent_conflicting_bodies_one_wins_the_rest_get_409(
     assert len(winner_amounts) == 1
     assert all(r.json() == ok[0][1].json() for _, r in ok)
     assert _row_count(engine) == 1
-    balance = httpx.get(f"{live_server}/cards/{card_id}").json()["available_cents"]
+    balance = httpx.get(f"{live_server}/cards/{card_id}", headers=api_headers()).json()[
+        "available_cents"
+    ]
     assert balance == BALANCE_CENTS - winner_amounts.pop()

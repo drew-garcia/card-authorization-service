@@ -23,6 +23,7 @@ from collections import Counter
 from uuid import uuid4
 
 import httpx
+from simulator.client import api_headers
 
 AMOUNT_CENTS = 1_000  # $10
 
@@ -65,7 +66,9 @@ async def run_once(
     # The default pool allows 100 connections; size it so no request waits
     # for a client-side connection and skews the timing.
     limits = httpx.Limits(max_connections=requests)
-    async with httpx.AsyncClient(base_url=base_url, timeout=30, limits=limits) as c:
+    async with httpx.AsyncClient(
+        base_url=base_url, headers=api_headers(), timeout=30, limits=limits
+    ) as c:
         # Enough balance that every swipe is approved: we time the lock, not declines.
         if card_per_request:
             card_ids = [await _create_card(c, AMOUNT_CENTS) for _ in range(requests)]

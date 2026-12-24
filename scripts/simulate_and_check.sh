@@ -97,6 +97,16 @@ fi
 
 cd "$(dirname "$0")/.."
 
+# For a private, short-lived server generate a matching client/server pair.
+# Never forward a local server credential to an arbitrary --api-url.
+if [[ -z "$api_url" ]]; then
+    API_ADMIN_KEY=$(uv run python -c 'import secrets; print(secrets.token_urlsafe(32))')
+    export API_ADMIN_KEY API_KEY="$API_ADMIN_KEY"
+elif [[ -z "${API_KEY:-}" ]]; then
+    echo "Set API_KEY for --api-url" >&2
+    exit 2
+fi
+
 # --reset empties every table: refuse before touching anything (even the
 # migrations) unless the database is named *_stack, *_test or *_sim. The
 # same guard as the load test's reset (src/authz/loadtest/reset.py).
