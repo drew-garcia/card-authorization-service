@@ -20,6 +20,7 @@ from collections.abc import Callable
 from typing import Any
 
 import httpx
+from simulator.client import api_headers
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
@@ -126,7 +127,9 @@ def test_concurrent_workers_release_each_hold_once(
 async def _settle_all(
     base_url: str, requests: list[tuple[str, dict[str, Any]]]
 ) -> list[httpx.Response]:
-    async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+    async with httpx.AsyncClient(
+        headers=api_headers(), base_url=base_url, timeout=60
+    ) as client:
         return await asyncio.gather(
             *(client.post(path, json=body) for path, body in requests)
         )

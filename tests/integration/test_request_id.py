@@ -11,6 +11,7 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
+from simulator.client import api_headers
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
@@ -298,7 +299,7 @@ def broken_client() -> Iterator[TestClient]:
     app.dependency_overrides[get_session] = no_database
     # raise_server_exceptions=False: get the 500 response, as a real client
     # would, instead of the exception re-raised into the test.
-    yield TestClient(app, raise_server_exceptions=False)
+    yield TestClient(app, headers=api_headers(), raise_server_exceptions=False)
     app.dependency_overrides.clear()
 
 

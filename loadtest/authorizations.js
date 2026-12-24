@@ -129,9 +129,15 @@ export const options = {
 // here, but stating it keeps a future 201 or 202 from passing by accident.
 http.setResponseCallback(http.expectedStatuses(200));
 
-function postJson(url, body, phase) {
+const apiKey = __ENV.API_KEY_FILE ? open(__ENV.API_KEY_FILE).trim() : __ENV.API_KEY;
+if (!apiKey) throw new Error('Set API_KEY or API_KEY_FILE');
+const jsonHeaders = { 'Content-Type': 'application/json' };
+const apiHeaders = { ...jsonHeaders, Authorization: `Bearer ${apiKey}` };
+
+function postJson(url, body, phase, headers = jsonHeaders) {
   return http.post(url, JSON.stringify(body), {
-    headers: { 'Content-Type': 'application/json' },
+    headers,
+    redirects: 0,
     tags: { phase },
     timeout: '10s',
   });
@@ -141,7 +147,7 @@ function postJson(url, body, phase) {
 // its load shedder; a 503 is safe to send again (nothing was written).
 function postUntilAdmitted(url, body) {
   for (let attempt = 1; attempt <= 25; attempt++) {
-    const res = postJson(url, body, 'setup');
+    const res = postJson(url, body, 'setup', apiHeaders);
     if (res.status !== 503) return res;
   }
   throw new Error(`${url}: still shed after 25 attempts`);
@@ -211,7 +217,8 @@ export default function (data) {
     merchant_category_code: mcc,
   };
   const res = http.post(`${BASE_URL}/authorizations`, JSON.stringify(body), {
-    headers: { 'Content-Type': 'application/json' },
+    headers: apiHeaders,
+    redirects: 0,
     tags: { phase, name: 'POST /authorizations' },
     timeout: TIMEOUT,
   });

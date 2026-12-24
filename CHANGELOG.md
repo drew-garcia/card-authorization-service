@@ -2,6 +2,12 @@
 
 Each release is an annotated git tag on `main`. The numbers in brackets are pull requests.
 
+## Unreleased
+
+- Business endpoints require bearer keys. Configure at least one role before
+  starting the native API and update clients to send the Authorization header.
+  Compose provisions keys automatically. See [API access](README.md#api-access).
+
 ## v0.5 (2026-12-23)
 
 All approvals consume velocity capacity once, including network stand-ins and approvals made while Redis was unavailable. Reversals and hold expiry restore the balance while the original approval stays in both rolling windows.

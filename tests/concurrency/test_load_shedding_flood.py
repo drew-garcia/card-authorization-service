@@ -23,6 +23,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from simulator.client import api_headers
 
 StartServer = Callable[..., AbstractContextManager[tuple[str, Path]]]
 MakeCard = Callable[[int], str]
@@ -79,7 +80,10 @@ async def _flood(
     limits = httpx.Limits(max_connections=per_shard)
     clients = [
         httpx.AsyncClient(
-            base_url=base_url, timeout=CLIENT_TIMEOUT_SECONDS, limits=limits
+            headers=api_headers(),
+            base_url=base_url,
+            timeout=CLIENT_TIMEOUT_SECONDS,
+            limits=limits,
         )
         for _ in range(SHARDS)
     ]
@@ -201,7 +205,7 @@ def test_a_flood_is_answered_fast_and_shed_swipes_have_no_effect(
     shed_ids = [
         i for i, (status, _, _) in zip(ids, results, strict=True) if status == 503
     ]
-    with httpx.Client(base_url=base_url, timeout=5) as client:
+    with httpx.Client(base_url=base_url, headers=api_headers(), timeout=5) as client:
         for network_request_id in shed_ids:
             response = client.post(
                 "/authorizations", json=_swipe(card_id, network_request_id)

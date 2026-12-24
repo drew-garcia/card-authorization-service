@@ -29,6 +29,7 @@ from simulator.client import (
     RoutedClient,
     Sender,
     ShardedClient,
+    api_headers,
 )
 from simulator.config import Config
 from simulator.plan import CardPlan, Duplicate, Planner, Settlement, Swipe
@@ -678,7 +679,10 @@ async def run(config: Config, *, handle_signals: bool = True) -> Report:
                 [
                     await stack.enter_async_context(
                         httpx.AsyncClient(
-                            base_url=base_url, timeout=None, limits=limits
+                            base_url=base_url,
+                            headers=api_headers(),
+                            timeout=None,
+                            limits=limits,
                         )
                     )
                     for _ in range(CLIENT_SHARDS)

@@ -17,6 +17,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from prometheus_client.parser import text_string_to_metric_families
+from simulator.client import api_headers
 
 StartServer = Callable[..., AbstractContextManager[tuple[str, Path]]]
 
@@ -63,7 +64,9 @@ def _totals(text: str) -> tuple[float, float]:
 async def _swipe_concurrently(base_url: str) -> None:
     # Unknown cards: a decline (card_not_found) with no card to set up, and
     # still a full trip through authorize() and the database.
-    async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
+    async with httpx.AsyncClient(
+        headers=api_headers(), base_url=base_url, timeout=30
+    ) as client:
         responses = await asyncio.gather(
             *(
                 client.post(

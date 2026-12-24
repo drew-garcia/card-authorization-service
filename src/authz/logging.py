@@ -171,6 +171,7 @@ def configure_logging(level: str | int = "INFO", stream: TextIO | None = None) -
     # httpx logs every request at INFO; the delivery worker logs each
     # attempt itself, with more context.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)  # Also logs full URLs.
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 

@@ -5,18 +5,19 @@ import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from sqlalchemy.exc import OperationalError
 
 from authz import __version__, metrics
 from authz.api import advices, authorizations, cards, health, holds, webhooks
 from authz.api import metrics as metrics_route
+from authz.api.access import ACCESS_ERRORS, require
 from authz.api.errors import database_unavailable_handler
 from authz.api.load_shedding import LoadShedMiddleware
 from authz.api.middleware import RequestIdMiddleware
 from authz.logging import configure_logging
-from authz.settings import get_settings
+from authz.settings import get_api_credentials, get_settings
 from authz.tracing import EXCLUDED_URLS, configure_tracing_from, shutdown_tracing
 
 
@@ -40,6 +41,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     Last, the objects built so far are frozen out of the garbage collector
     (freeze_startup_objects).
     """
+    get_api_credentials()  # Fail startup before accepting traffic if keys are missing or invalid.
     settings = get_settings()
     configure_logging(settings.log_level)
     configure_tracing_from(settings, "authz-api")
@@ -99,10 +101,18 @@ app.add_exception_handler(OperationalError, database_unavailable_handler)
 FastAPIInstrumentor.instrument_app(
     app, excluded_urls=EXCLUDED_URLS, exclude_spans=["receive", "send"]
 )
-app.include_router(cards.router)
-app.include_router(authorizations.router)
-app.include_router(holds.router)
-app.include_router(advices.router)
-app.include_router(webhooks.router)
+app.include_router(cards.router, responses=ACCESS_ERRORS)
+app.include_router(
+    authorizations.router,
+    dependencies=[Depends(require("network"))],
+    responses=ACCESS_ERRORS,
+)
+app.include_router(
+    holds.router, dependencies=[Depends(require("network"))], responses=ACCESS_ERRORS
+)
+app.include_router(
+    advices.router, dependencies=[Depends(require("network"))], responses=ACCESS_ERRORS
+)
+app.include_router(webhooks.router, responses=ACCESS_ERRORS)
 app.include_router(health.router)
 app.include_router(metrics_route.router)

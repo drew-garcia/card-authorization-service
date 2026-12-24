@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
+from simulator.client import api_headers
 from sqlalchemy import Engine, func
 from sqlmodel import Session, select
 
@@ -47,14 +48,18 @@ def _advice(card_id: str, n: int, decision: str, advice_id: str = "") -> dict[st
 async def _gather(
     base_url: str, requests: list[tuple[str, dict[str, Any]]]
 ) -> list[httpx.Response]:
-    async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
+    async with httpx.AsyncClient(
+        headers=api_headers(), base_url=base_url, timeout=30
+    ) as client:
         return await asyncio.gather(
             *(client.post(path, json=body) for path, body in requests)
         )
 
 
 def _balance(base_url: str, card_id: str) -> int:
-    return httpx.get(f"{base_url}/cards/{card_id}").json()["available_cents"]
+    return httpx.get(f"{base_url}/cards/{card_id}", headers=api_headers()).json()[
+        "available_cents"
+    ]
 
 
 def _assert_consistent(engine: Engine, outbox_counts: OutboxCounts) -> None:
@@ -145,9 +150,11 @@ def test_a_declined_advice_racing_a_settlement_never_double_releases(
     balance = ROUNDS * AMOUNT
     card_id = make_card(balance)
     authorization_ids = [
-        httpx.post(f"{live_server}/authorizations", json=_swipe(card_id, n)).json()[
-            "authorization_id"
-        ]
+        httpx.post(
+            f"{live_server}/authorizations",
+            headers=api_headers(),
+            json=_swipe(card_id, n),
+        ).json()["authorization_id"]
         for n in range(ROUNDS)
     ]
     requests: list[tuple[str, dict[str, Any]]] = []
@@ -202,7 +209,9 @@ def test_concurrent_identical_advices_on_our_decline_record_one(
     simulator's stand-in run.
     """
     card_id = make_card(500)
-    ours = httpx.post(f"{live_server}/authorizations", json=_swipe(card_id, 0)).json()
+    ours = httpx.post(
+        f"{live_server}/authorizations", headers=api_headers(), json=_swipe(card_id, 0)
+    ).json()
     assert ours["decision"] == "declined"
     body = _advice(card_id, 0, decision)
 

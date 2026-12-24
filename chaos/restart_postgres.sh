@@ -121,8 +121,10 @@ poll_readyz() {  # poll_readyz <log> <stop file>
 # <n> GET /cards/<unknown> requests, <concurrency> at a time; one HTTP
 # status per line in <out> (000: no answer).
 burst() {  # burst <n> <concurrency> <out>
+    local key
+    key=$(compose exec -T api cat /run/api-keys/api_reader_key)
     seq "$1" | xargs -P "$2" -I{} \
-        curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 "$API/cards/$PROBE_CARD" >"$3"
+        curl -s -H "Authorization: Bearer $key" -o /dev/null -w '%{http_code}\n' --max-time 3 "$API/cards/$PROBE_CARD" >"$3"
 }
 
 statuses() {  # statuses <file>: "404 x396, 500 x4"

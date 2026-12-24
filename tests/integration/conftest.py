@@ -4,6 +4,7 @@ from collections.abc import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
+from simulator.client import api_headers
 from sqlalchemy import Engine
 from sqlmodel import Session
 
@@ -44,5 +45,5 @@ def client(engine: Engine, client_limiter: VelocityLimiter) -> Iterator[TestClie
     # tests it reads authz_test like everything else.
     app.dependency_overrides[get_metrics_session] = test_session
     app.dependency_overrides[get_velocity_limiter] = lambda: client_limiter
-    yield TestClient(app)
+    yield TestClient(app, headers=api_headers())
     app.dependency_overrides.clear()

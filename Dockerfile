@@ -42,6 +42,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # A fixed, unprivileged user. Containers run their command as this user, so
 # a bug in the app can't write to /app or install anything.
 RUN useradd --system --uid 10001 --no-create-home app
+RUN install -d -o app /run/api-keys
 USER app
 
 # Exec form (a JSON list): the process is started directly, without a shell

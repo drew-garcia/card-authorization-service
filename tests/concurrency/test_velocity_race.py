@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 import pytest
 import redis
+from simulator.client import api_headers
 
 MakeCard = Callable[[int], str]
 StartServer = Callable[..., AbstractContextManager[tuple[str, Path]]]
@@ -49,7 +50,9 @@ async def _post_all(
     base_url: str, bodies: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Send every body at once (asyncio.gather starts them all before awaiting)."""
-    async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
+    async with httpx.AsyncClient(
+        headers=api_headers(), base_url=base_url, timeout=30
+    ) as client:
         responses = await asyncio.gather(
             *(client.post("/authorizations", json=body) for body in bodies)
         )
@@ -62,7 +65,9 @@ def _outcomes(answers: list[dict[str, Any]]) -> Counter[str]:
 
 
 def _balance(base_url: str, card_id: str) -> int:
-    return httpx.get(f"{base_url}/cards/{card_id}").json()["available_cents"]
+    return httpx.get(f"{base_url}/cards/{card_id}", headers=api_headers()).json()[
+        "available_cents"
+    ]
 
 
 def _slots(redis_client: redis.Redis, card_id: str) -> int:
@@ -148,7 +153,9 @@ def test_one_id_with_two_bodies_at_once_counts_its_approval_once(
     bodies = [_body(card_id, "same", 1000 if i % 2 else 2000) for i in range(SWIPES)]
 
     async def post_raw() -> list[httpx.Response]:
-        async with httpx.AsyncClient(base_url=velocity_server, timeout=30) as client:
+        async with httpx.AsyncClient(
+            headers=api_headers(), base_url=velocity_server, timeout=30
+        ) as client:
             return await asyncio.gather(
                 *(client.post("/authorizations", json=body) for body in bodies)
             )
@@ -192,6 +199,7 @@ def test_first_concurrent_swipes_after_stand_in_share_remaining_capacity(
     }
     response = httpx.post(
         f"{velocity_server}/advices",
+        headers=api_headers(),
         json={
             "advice_id": "advice",
             "decision": "approved",

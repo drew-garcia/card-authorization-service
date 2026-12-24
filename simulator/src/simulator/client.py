@@ -10,6 +10,7 @@ what keeps it from charging the card twice.
 
 import asyncio
 import itertools
+import os
 import random
 import time
 from collections.abc import Sequence
@@ -19,6 +20,12 @@ from typing import Any, Protocol
 import httpx
 
 from simulator.recorder import Kind, Recorder
+
+
+def api_headers() -> dict[str, str]:
+    """Keep credentials out of Config, which is written to the run log."""
+    key = os.environ.get("API_KEY")
+    return {"Authorization": f"Bearer {key}"} if key else {}
 
 
 class Requester(Protocol):

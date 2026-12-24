@@ -1,11 +1,56 @@
 """Configuration, read from environment variables (and a local .env file)."""
 
+import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ApiRole = Literal["admin", "network", "reader", "webhook"]
+
+
+class AccessSettings(BaseSettings):
+    """Only the API process needs these credentials."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+        secrets_dir=os.environ.get("API_KEYS_DIR"),
+    )
+    api_admin_key: SecretStr | None = None
+    api_network_key: SecretStr | None = None
+    api_reader_key: SecretStr | None = None
+    api_webhook_key: SecretStr | None = None
+
+    def credentials(self) -> dict[ApiRole, SecretStr]:
+        configured: dict[ApiRole, SecretStr | None] = {
+            "admin": self.api_admin_key,
+            "network": self.api_network_key,
+            "reader": self.api_reader_key,
+            "webhook": self.api_webhook_key,
+        }
+        keys: dict[ApiRole, SecretStr] = {
+            role: key for role, key in configured.items() if key is not None
+        }
+        if not keys:
+            raise ValueError("Configure at least one API bearer key")
+        for role, key in keys.items():
+            if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", key.get_secret_value()):
+                raise ValueError(
+                    f"Invalid API key for {role} (expected 32-128 URL-safe characters)"
+                )
+        if len(set(keys.values())) != len(keys):
+            raise ValueError("API roles must use distinct keys")
+        return keys
+
+
+@lru_cache
+def get_api_credentials() -> dict[ApiRole, SecretStr]:
+    return AccessSettings().credentials()
 
 
 class Settings(BaseSettings):

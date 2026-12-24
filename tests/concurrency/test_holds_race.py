@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any
 
 import httpx
+from simulator.client import api_headers
 from sqlalchemy import Engine, func
 from sqlmodel import Session, select
 
@@ -22,6 +23,7 @@ REPEATS = 50
 def _approve(base_url: str, card_id: str) -> str:
     response = httpx.post(
         f"{base_url}/authorizations",
+        headers=api_headers(),
         json={
             "network_request_id": "req-1",
             "card_id": card_id,
@@ -39,14 +41,18 @@ async def _post_all(
     base_url: str, requests: list[tuple[str, dict[str, Any]]]
 ) -> list[httpx.Response]:
     """Send every (path, body) at the same moment."""
-    async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
+    async with httpx.AsyncClient(
+        headers=api_headers(), base_url=base_url, timeout=30
+    ) as client:
         return await asyncio.gather(
             *(client.post(path, json=body) for path, body in requests)
         )
 
 
 def _balance(base_url: str, card_id: str) -> int:
-    return httpx.get(f"{base_url}/cards/{card_id}").json()["available_cents"]
+    return httpx.get(f"{base_url}/cards/{card_id}", headers=api_headers()).json()[
+        "available_cents"
+    ]
 
 
 def _count(engine: Engine, model: type[CaptureRow] | type[ReversalRow]) -> int:
@@ -146,6 +152,7 @@ def test_releases_and_new_authorizations_on_one_card_add_up(
     for i in range(3):
         response = httpx.post(
             f"{live_server}/authorizations",
+            headers=api_headers(),
             json={
                 "network_request_id": f"hold-{i}",
                 "card_id": card_id,
