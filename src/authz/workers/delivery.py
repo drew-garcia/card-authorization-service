@@ -44,6 +44,7 @@ from authz.services.delivery import (
     fan_out,
 )
 from authz.services.signing import webhook_headers
+from authz.services.webhook_secrets import get_webhook_cipher
 from authz.settings import Settings, get_settings
 from authz.tracing import (
     configure_tracing_from,
@@ -287,6 +288,7 @@ def run(engine: Engine, settings: Settings, send: Send, stop: threading.Event) -
 
 def main() -> None:
     """Entry point: run the worker threads until SIGTERM or SIGINT."""
+    get_webhook_cipher()  # Validate the storage key before accepting work.
     settings = get_settings()
     # JSON lines, like the API; it also quiets httpx's per-request lines.
     configure_logging(settings.log_level)

@@ -1,6 +1,6 @@
 """Checks that the Alembic migrations and the SQLModel models agree."""
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from alembic import command
 from alembic.autogenerate import compare_metadata
@@ -11,6 +11,7 @@ from sqlmodel import SQLModel
 
 import authz.models  # noqa: F401  # registers the tables on SQLModel.metadata
 from authz.services.signing import generate_secret
+from authz.services.webhook_secrets import get_webhook_cipher
 
 
 def test_models_match_migrations(engine: Engine) -> None:
@@ -180,9 +181,14 @@ def test_webhook_migration_keeps_sent_events_sent_and_downgrade_resends(
             conn.execute(
                 text(
                     "INSERT INTO webhook_endpoints (id, url, secret, max_in_flight)"
-                    " VALUES (:e, 'https://example.com', 'whsec_AAAA', 1)"
+                    " VALUES (:e, 'https://example.com', :encrypted, 1)"
                 ),
-                {"e": CARD_ID},
+                {
+                    "e": CARD_ID,
+                    "encrypted": get_webhook_cipher().encrypt(
+                        generate_secret(), UUID(CARD_ID), None
+                    ),
+                },
             )
             conn.execute(
                 text(
@@ -268,6 +274,7 @@ def test_rotation_migration_preserves_existing_signing_secret(
     engine: Engine, alembic_config: Config
 ) -> None:
     secret = generate_secret()
+    endpoint_id = uuid4()
     try:
         command.downgrade(alembic_config, "f37b5c21e604")
         with engine.begin() as conn:
@@ -275,9 +282,9 @@ def test_rotation_migration_preserves_existing_signing_secret(
                 text(
                     "INSERT INTO webhook_endpoints (id, url, secret, max_in_flight) VALUES (:id, 'https://example.com/hooks', :secret, 1)"
                 ),
-                {"id": uuid4(), "secret": secret},
+                {"id": endpoint_id, "secret": secret},
             )
-        command.upgrade(alembic_config, "head")
+        command.upgrade(alembic_config, "9bbce12f42a8")
         with engine.connect() as conn:
             row = conn.execute(
                 text(
@@ -285,5 +292,49 @@ def test_rotation_migration_preserves_existing_signing_secret(
                 )
             ).one()
             assert tuple(row) == (secret, None, None, None)
+        command.upgrade(alembic_config, "head")
+        with engine.connect() as conn:
+            encrypted = conn.execute(
+                text("SELECT secret FROM webhook_endpoints")
+            ).scalar_one()
+        assert encrypted != secret
+        assert get_webhook_cipher().decrypt(encrypted, endpoint_id, None) == secret
+    finally:
+        command.upgrade(alembic_config, "head")
+
+
+def test_storage_migration_preserves_a_rotation_in_progress(
+    engine: Engine, alembic_config: Config
+) -> None:
+    endpoint, active_id, pending_id = uuid4(), uuid4(), uuid4()
+    active, pending = generate_secret(), generate_secret()
+    query = text("SELECT secret, pending_secret FROM webhook_endpoints")
+    try:
+        command.downgrade(alembic_config, "9bbce12f42a8")
+        with engine.begin() as conn:
+            conn.execute(
+                text("""
+                    INSERT INTO webhook_endpoints
+                    (id, url, secret, active_rotation_id, pending_secret, pending_rotation_id, max_in_flight)
+                    VALUES (:id, 'https://example.com/hooks', :active, :aid, :pending, :pid, 1)
+                """),
+                {
+                    "id": endpoint,
+                    "active": active,
+                    "aid": active_id,
+                    "pending": pending,
+                    "pid": pending_id,
+                },
+            )
+        command.upgrade(alembic_config, "head")
+        with engine.connect() as conn:
+            first, second = conn.execute(query).one()
+        cipher = get_webhook_cipher()
+        assert active not in first and pending not in second
+        assert cipher.decrypt(first, endpoint, active_id) == active
+        assert cipher.decrypt(second, endpoint, pending_id) == pending
+        command.downgrade(alembic_config, "9bbce12f42a8")
+        with engine.connect() as conn:
+            assert tuple(conn.execute(query).one()) == (active, pending)
     finally:
         command.upgrade(alembic_config, "head")

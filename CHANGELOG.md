@@ -4,6 +4,9 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 
 ## Unreleased
 
+- [Encrypt webhook signing secrets](README.md#signing-secret-storage) in Postgres.
+  Provision and back up the shared storage key before migration `81ad38dce14f`.
+  Stop the API and delivery workers during the upgrade.
 - Webhook and admin callers can [rotate signing secrets](README.md#rotate-a-webhook-signing-secret)
   with a dual-signature overlap and explicit completion or cancellation. Apply
   migration `9bbce12f42a8` before upgrading the API and workers. Finish or cancel

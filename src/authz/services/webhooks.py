@@ -27,6 +27,7 @@ from authz.schemas import (
     WebhookRotation,
 )
 from authz.services.signing import generate_secret
+from authz.services.webhook_secrets import get_webhook_cipher
 
 
 class EventNotFound(Exception):
@@ -46,17 +47,23 @@ def create_endpoint(
     session: Session, request: WebhookEndpointCreate
 ) -> WebhookEndpointCreated:
     """Register an endpoint with a fresh secret. The secret is only returned here."""
+    endpoint_id = uuid4()
+    secret = generate_secret()
+    cipher = get_webhook_cipher()
+    # Catch a misconfigured key before mixing keys in an existing database.
+    existing = session.exec(select(WebhookEndpointRow).limit(1)).first()
+    if existing is not None:
+        cipher.decrypt(existing.secret, existing.id, existing.active_rotation_id)
     row = WebhookEndpointRow(
+        id=endpoint_id,
         url=str(request.url),
-        secret=generate_secret(),
+        secret=cipher.encrypt(secret, endpoint_id, None),
         max_in_flight=request.max_in_flight,
     )
     session.add(row)
     session.commit()
     session.refresh(row)  # loads created_at, which Postgres filled in
-    return WebhookEndpointCreated(
-        **_endpoint_schema(row).model_dump(), secret=row.secret
-    )
+    return WebhookEndpointCreated(**_endpoint_schema(row).model_dump(), secret=secret)
 
 
 class RotationConflict(Exception):
@@ -78,12 +85,20 @@ def _commit_rotation(session: Session, endpoint_id: UUID, changed: UUID | None) 
 def start_rotation(session: Session, endpoint_id: UUID) -> WebhookRotation:
     """A concurrent start must never replace the secret just handed to a caller."""
     e = WebhookEndpointRow
+    current = session.get(e, endpoint_id)
+    if current is None:
+        raise EndpointNotFound(endpoint_id)
+    cipher = get_webhook_cipher()
+    cipher.decrypt(current.secret, endpoint_id, current.active_rotation_id)
     rotation = WebhookRotation(rotation_id=uuid4(), secret=generate_secret())
     changed = session.exec(
         update(e)
         .where(col(e.id) == endpoint_id, col(e.pending_rotation_id).is_(None))
         .values(
-            pending_secret=rotation.secret, pending_rotation_id=rotation.rotation_id
+            pending_secret=cipher.encrypt(
+                rotation.secret, endpoint_id, rotation.rotation_id
+            ),
+            pending_rotation_id=rotation.rotation_id,
         )
         .returning(col(e.id))
     ).scalar_one_or_none()
@@ -102,6 +117,18 @@ def finish_rotation(
         .values(pending_secret=None, pending_rotation_id=None)
     )
     if complete:
+        # Verify the candidate and promote only that exact ciphertext.
+        candidate = session.exec(
+            select(e.pending_secret).where(
+                col(e.id) == endpoint_id, col(e.pending_rotation_id) == rotation_id
+            )
+        ).first()
+        if candidate is None:
+            if session.get(e, endpoint_id) is None:
+                raise EndpointNotFound(endpoint_id)
+            raise RotationConflict(endpoint_id)
+        get_webhook_cipher().decrypt(candidate, endpoint_id, rotation_id)
+        statement = statement.where(col(e.pending_secret) == candidate)
         # SQL reads both values from the row before this UPDATE clears them.
         statement = statement.values(
             secret=col(e.pending_secret), active_rotation_id=rotation_id

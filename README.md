@@ -234,9 +234,11 @@ there yet: [design-notes/aws-deploy.md](design-notes/aws-deploy.md).
 Needs [uv](https://docs.astral.sh/uv/) and Docker.
 
 ```bash
-cp .env.example .env          # DATABASE_URL and REDIS_URL for the local databases
+umask 077                     # new files are private to your user
+cp .env.example .env          # first setup only, preserve existing keys on upgrades
 export API_KEY=$(openssl rand -hex 32)  # client key for this shell
 printf 'API_ADMIN_KEY=%s\n' "$API_KEY" >> .env
+printf 'WEBHOOK_ENCRYPTION_KEY=%s\n' "$(openssl rand -hex 32)" >> .env
 docker compose up -d postgres redis # Postgres 17 on localhost:5433, Redis on 6380 (plain `up` starts the whole stack)
 uv sync
 uv run alembic upgrade head   # create the tables
@@ -566,6 +568,37 @@ one):
 Each delivery also sends `X-Request-ID`: the ID of the API request that caused the
 event (see [Logs](#logs)). It is not signed, it isn't part of the body, and events
 written before it existed don't have one. Quote it to find the request in our logs.
+
+### Signing secret storage
+
+The API encrypts both active and pending signing secrets before writing them
+to Postgres. The delivery worker decrypts them when loading a batch. Each
+AES-256-GCM ciphertext is bound to the endpoint ID and the signing secret's
+rotation ID. If authentication fails, the batch rolls back before sending
+and remains pending. Restore the correct key or repair the affected data
+before resuming delivery.
+
+**Native setup** requires a separate 32-byte random key encoded as 64 hex
+characters. Supply the same `WEBHOOK_ENCRYPTION_KEY` to the API, migration
+process and delivery workers via your secret manager or local `.env`.
+Alternatively put the hex value in a file named `webhook_encryption_key`
+under `WEBHOOK_KEY_DIR`. See [Running locally](#running-locally) for first
+setup. Keep this key stable across restarts and signing-secret rotations.
+
+**Compose** generates the key in the `webhook-key` volume. The API, delivery
+workers and migration container mount it read-only. Back up the key separately
+from the database. Losing this volume while retaining Postgres, including
+when replacing the AWS demo instance with an existing RDS database, requires
+restoring the matching key. Creating a new key cannot recover the secrets.
+
+**Upgrade** with a database backup and the storage key available. Stop the API
+and delivery workers, apply `uv run alembic upgrade head` using the new code,
+then start the upgraded services. For Compose, stop `api` and `delivery` and
+run `docker compose up -d --build --wait`. Revision `81ad38dce14f` locks
+`webhook_endpoints` while rewriting existing keys in one transaction. It
+preserves ongoing rotations. Downgrading to `9bbce12f42a8` requires the same
+key and restores plaintext. Protect older backups, logs and database snapshots
+that may still contain plaintext.
 
 ### Rotate a webhook signing secret
 
