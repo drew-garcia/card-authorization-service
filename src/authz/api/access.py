@@ -27,16 +27,23 @@ def require(*roles: ApiRole) -> Callable[..., Awaitable[None]]:
         if bearer and len(request.headers.getlist("authorization")) == 1:
             token = bearer.credentials
             if token.isascii() and len(token) <= 128:
-                for role, key in get_api_credentials().items():
-                    if compare_digest(token, key.get_secret_value()):
-                        principal = role
+                for client in get_api_credentials().values():
+                    if compare_digest(token, client.key.get_secret_value()):
+                        principal = client
         if principal is None:
+            request.state.api_access = (
+                "invalid" if "authorization" in request.headers else "missing"
+            )
             raise HTTPException(
                 401,
                 "Invalid or missing API key",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        if principal != "admin" and principal not in roles:
+        request.state.api_client_id = principal.id
+        request.state.api_role = principal.role
+        if principal.role != "admin" and principal.role not in roles:
+            request.state.api_access = "role_denied"
             raise HTTPException(403, "Insufficient permissions")
+        request.state.api_access = "granted"
 
     return check
