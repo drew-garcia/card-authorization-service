@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
@@ -14,9 +15,11 @@ from authz.services.delivery import (
     DeliveryError,
     Endpoint,
     OutboxMessage,
+    Send,
     deliver_batch,
     fan_out,
 )
+from authz.workers.delivery import make_sender
 
 SeedEvents = Callable[[int, int], list[UUID]]
 MakeEndpoint = Callable[..., WebhookEndpointCreated]
@@ -34,7 +37,7 @@ class Recorder:
         return 200
 
 
-def _drain(engine: Engine, send: Recorder, max_attempts: int = 8) -> None:
+def _drain(engine: Engine, send: Send, max_attempts: int = 8) -> None:
     """Fan out, then deliver until nothing is claimable."""
     with Session(engine) as s:
         fan_out(s, limit=1_000)
@@ -324,3 +327,47 @@ def test_replay_with_malformed_ids_is_422(client: TestClient) -> None:
     assert client.post("/events/not-a-uuid/replay").status_code == 422
     response = client.post(f"/events/{uuid4()}/replay", params={"endpoint_id": "nope"})
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com/hooks",
+        "https://example.com:444/hooks",
+        "https://example.com/hooks/other",
+        "https://example.com/hooks?extra=1",
+        "https://example.com/hooks#fragment",
+        "https://example.com.other.test/hooks",
+        "http://127.0.0.1:9000/events",
+    ],
+)
+def test_unapproved_destination_is_refused_before_registration(
+    client: TestClient, engine: Engine, url: str
+) -> None:
+    response = client.post("/webhook-endpoints", json={"url": url})
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Webhook destination not allowed"}
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM webhook_endpoints")) == 0
+
+
+def test_replay_cannot_bypass_revocation(
+    client: TestClient, engine: Engine, seed_events: SeedEvents
+) -> None:
+    url = "https://example.com/hooks"
+    assert client.post("/webhook-endpoints", json={"url": url}).status_code == 201
+    [event_id] = seed_events(1, 1)
+    _drain(engine, Recorder())
+    assert client.post(f"/events/{event_id}/replay").status_code == 202
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        pytest.fail("revoked destination contacted")
+
+    with httpx.Client(transport=httpx.MockTransport(unexpected)) as http:
+        send = make_sender(http, "test", allowed_urls=frozenset())
+        _drain(engine, send, max_attempts=1)
+    [delivery] = client.get(f"/events/{event_id}/deliveries").json()["deliveries"]
+    assert delivery["status"] == "dead"
+    attempt = delivery["attempt_history"][-1]
+    assert attempt["status_code"] is None
+    assert attempt["error"] == "DeliveryError: Webhook destination not allowed"

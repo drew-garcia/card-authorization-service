@@ -4,9 +4,9 @@ import os
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import AfterValidator, Field, HttpUrl, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ApiRole = Literal["admin", "network", "reader", "webhook"]
@@ -51,6 +51,14 @@ class AccessSettings(BaseSettings):
 @lru_cache
 def get_api_credentials() -> dict[ApiRole, SecretStr]:
     return AccessSettings().credentials()
+
+
+def _destination(value: str) -> str:
+    """Match the same canonical HTTP URL that registration persists."""
+    url = HttpUrl(value)
+    if url.username or url.password or url.fragment is not None:
+        raise ValueError("Webhook destinations cannot contain credentials or fragments")
+    return str(url)
 
 
 class Settings(BaseSettings):
@@ -118,6 +126,10 @@ class Settings(BaseSettings):
 
     # Webhook delivery (see workers/delivery.py). Endpoints and their secrets
     # live in the webhook_endpoints table (POST /webhook-endpoints), not here.
+    # Exact destinations, provisioned independently of API keys. Empty denies all.
+    webhook_allowed_urls: frozenset[Annotated[str, AfterValidator(_destination)]] = (
+        Field(default_factory=frozenset, repr=False)
+    )
     # Deliveries claimed (and row-locked) per transaction, for one endpoint.
     delivery_batch_size: int = Field(default=50, gt=0)
     # Outbox events fanned out into deliveries per transaction.

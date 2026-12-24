@@ -232,3 +232,38 @@ def test_an_idle_timeout_longer_than_a_delivery_is_accepted(
 ) -> None:
     monkeypatch.setenv("DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", "10000")
     assert _settings().db_idle_in_transaction_timeout_ms == 10_000
+
+
+def test_webhooks_are_denied_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WEBHOOK_ALLOWED_URLS", raising=False)
+    assert not _settings().webhook_allowed_urls
+
+
+def test_webhook_configuration_uses_canonical_urls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "WEBHOOK_ALLOWED_URLS",
+        '["https://EXAMPLE.com:443/hooks","http://receiver:9000/events"]',
+    )
+    settings = _settings()
+    assert settings.webhook_allowed_urls == {
+        "https://example.com/hooks",
+        "http://receiver:9000/events",
+    }
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ftp://example.com/",
+        "https://user:pass@example.com/",
+        "https://example.com/#part",
+    ],
+)
+def test_invalid_webhook_configuration_stops_startup(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("WEBHOOK_ALLOWED_URLS", f'["{value}"]')
+    with pytest.raises(ValidationError):
+        _settings()

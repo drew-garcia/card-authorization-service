@@ -199,7 +199,9 @@ def _lag_sum() -> float:
 
 def _send_with(handler: httpx.MockTransport) -> int:
     with httpx.Client(transport=handler) as client:
-        return make_sender(client, "w1")(_endpoint(), _message())
+        endpoint = _endpoint()
+        send = make_sender(client, "w1", allowed_urls=frozenset({endpoint.url}))
+        return send(endpoint, _message())
 
 
 def test_a_delivered_webhook_counts_an_attempt_and_observes_its_lag() -> None:

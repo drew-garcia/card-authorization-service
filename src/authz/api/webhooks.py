@@ -15,6 +15,7 @@ from authz.schemas import (
     WebhookEndpointCreated,
 )
 from authz.services import webhooks
+from authz.settings import get_settings
 
 router = APIRouter(tags=["webhooks"], route_class=SessionClosingRoute)
 
@@ -46,6 +47,10 @@ def create_endpoint(
     The response holds the endpoint's secret. Store it: it is never shown
     again. Events created from now on are delivered to this endpoint.
     """
+    if str(body.url) not in get_settings().webhook_allowed_urls:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Webhook destination not allowed"
+        )
     return webhooks.create_endpoint(session, body)
 
 

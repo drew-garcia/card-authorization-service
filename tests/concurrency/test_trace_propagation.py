@@ -17,6 +17,7 @@ the isolation check catches it.
 """
 
 import asyncio
+import json
 import os
 import signal
 import subprocess
@@ -249,6 +250,7 @@ def test_one_trace_links_each_authorization_to_its_webhook(
                     **os.environ,
                     **tracing,
                     "DATABASE_URL": test_database_url,
+                    "WEBHOOK_ALLOWED_URLS": json.dumps([f"{customer_url}/events"]),
                     "REDIS_URL": server_env_default_limits["REDIS_URL"],
                     "DELIVERY_POLL_INTERVAL_SECONDS": "0.05",
                 },
