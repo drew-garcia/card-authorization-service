@@ -72,6 +72,8 @@ def get_engine() -> Engine:
                 # pool_timeout (settings.db_pool_timeout_seconds).
                 _engine = create_engine(
                     settings.database_url,
+                    # SQL errors must not include bound webhook signing keys.
+                    hide_parameters=True,
                     pool_pre_ping=settings.db_pool_pre_ping,
                     pool_size=settings.db_pool_size,
                     max_overflow=settings.db_max_overflow,

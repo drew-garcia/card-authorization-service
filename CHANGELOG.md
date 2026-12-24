@@ -4,6 +4,10 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 
 ## Unreleased
 
+- Webhook and admin callers can [rotate signing secrets](README.md#rotate-a-webhook-signing-secret)
+  with a dual-signature overlap and explicit completion or cancellation. Apply
+  migration `9bbce12f42a8` before upgrading the API and workers. Finish or cancel
+  pending rotations before downgrading, which drops pending secrets.
 - Business endpoints require bearer keys. Configure at least one role before
   starting the native API and update clients to send the Authorization header.
   Compose provisions keys automatically. See [API access](README.md#api-access).

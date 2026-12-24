@@ -19,6 +19,7 @@ from authz.services.delivery import (
     deliver_batch,
     fan_out,
 )
+from authz.services.signing import InvalidSignature, verify
 from authz.workers.delivery import make_sender
 
 SeedEvents = Callable[[int, int], list[UUID]]
@@ -371,3 +372,94 @@ def test_replay_cannot_bypass_revocation(
     attempt = delivery["attempt_history"][-1]
     assert attempt["status_code"] is None
     assert attempt["error"] == "DeliveryError: Webhook destination not allowed"
+
+
+@pytest.mark.parametrize("action", ["complete", "cancel"])
+def test_rotation_signs_replays_with_the_keys_for_each_phase(
+    client: TestClient,
+    engine: Engine,
+    seed_events: SeedEvents,
+    json_logs: Callable[[], list[dict[str, Any]]],
+    action: str,
+) -> None:
+    url = "https://example.com/hooks"
+    created = client.post("/webhook-endpoints", json={"url": url})
+    assert created.headers["cache-control"] == "no-store"
+    original = created.json()["secret"]
+    path = f"/webhook-endpoints/{created.json()['id']}"
+    [event] = seed_events(1, 1)
+    requests: list[httpx.Request] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as http:
+        send = make_sender(http, "test", allowed_urls=frozenset({url}))
+        _drain(engine, send)
+        response = client.post(f"{path}/rotations")
+        assert response.status_code == 201
+        assert response.headers["cache-control"] == "no-store"
+        rotation_id = response.json()["rotation_id"]
+        replacement = response.json()["secret"]
+        assert replacement != original
+        metadata = client.get(path)
+        assert metadata.json()["pending_rotation_id"] == rotation_id
+        assert metadata.json()["active_rotation_id"] is None
+        assert original not in metadata.text and replacement not in metadata.text
+        assert client.post(f"{path}/rotations").status_code == 409
+        assert client.post(f"/events/{event}/replay").status_code == 202
+        _drain(engine, send)
+
+        finish = f"{path}/rotations/{rotation_id}"
+        assert client.post(finish, json={"action": action}).status_code == 204
+        assert client.post(finish, json={"action": action}).status_code == 409
+        final = client.get(path).json()
+        assert final["pending_rotation_id"] is None
+        assert final["active_rotation_id"] == (
+            rotation_id if action == "complete" else None
+        )
+        assert client.post(f"/events/{event}/replay").status_code == 202
+        _drain(engine, send)
+
+    before, overlap, after = requests
+    assert before.content == overlap.content == after.content
+    assert verify(original, before.headers, before.content) == str(event)
+    for key in (original, replacement):
+        assert verify(key, overlap.headers, overlap.content) == str(event)
+    active, retired = (
+        (replacement, original) if action == "complete" else (original, replacement)
+    )
+    assert verify(active, after.headers, after.content) == str(event)
+    with pytest.raises(InvalidSignature):
+        verify(retired, after.headers, after.content)
+    for key in (original, replacement):
+        assert key not in str(final)
+        assert key not in str(json_logs())
+
+
+def test_stale_or_foreign_rotation_cannot_change_another_key(
+    client: TestClient, make_endpoint: MakeEndpoint
+) -> None:
+    path = f"/webhook-endpoints/{make_endpoint().id}"
+    other = f"/webhook-endpoints/{make_endpoint().id}"
+    old = client.post(f"{path}/rotations").json()["rotation_id"]
+    cancel = {"action": "cancel"}
+    assert client.post(f"{path}/rotations/{old}", json=cancel).status_code == 204
+    current = client.post(f"{path}/rotations").json()["rotation_id"]
+    complete = {"action": "complete"}
+    assert client.post(f"{path}/rotations/{old}", json=complete).status_code == 409
+    assert client.post(f"{other}/rotations/{current}", json=complete).status_code == 409
+    assert (
+        client.post(
+            f"/webhook-endpoints/{uuid4()}/rotations/{current}", json=complete
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"{path}/rotations/{current}", json={"action": "invalid"}
+        ).status_code
+        == 422
+    )
+    assert client.get(path).json()["pending_rotation_id"] == current

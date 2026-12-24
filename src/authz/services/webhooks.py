@@ -4,7 +4,7 @@ Sending lives in services/delivery.py; this module is what the API needs.
 """
 
 from collections import defaultdict
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import update
 from sqlmodel import Session, col, select
@@ -24,6 +24,7 @@ from authz.schemas import (
     WebhookEndpoint,
     WebhookEndpointCreate,
     WebhookEndpointCreated,
+    WebhookRotation,
 )
 from authz.services.signing import generate_secret
 
@@ -56,6 +57,57 @@ def create_endpoint(
     return WebhookEndpointCreated(
         **_endpoint_schema(row).model_dump(), secret=row.secret
     )
+
+
+class RotationConflict(Exception):
+    """Another request already changed the endpoint's rotation state."""
+
+
+def _commit_rotation(session: Session, endpoint_id: UUID, changed: UUID | None) -> None:
+    if changed is None:
+        exists = session.exec(
+            select(WebhookEndpointRow.id).where(WebhookEndpointRow.id == endpoint_id)
+        ).first()
+        session.rollback()
+        if exists is None:
+            raise EndpointNotFound(endpoint_id)
+        raise RotationConflict(endpoint_id)
+    session.commit()
+
+
+def start_rotation(session: Session, endpoint_id: UUID) -> WebhookRotation:
+    """A concurrent start must never replace the secret just handed to a caller."""
+    e = WebhookEndpointRow
+    rotation = WebhookRotation(rotation_id=uuid4(), secret=generate_secret())
+    changed = session.exec(
+        update(e)
+        .where(col(e.id) == endpoint_id, col(e.pending_rotation_id).is_(None))
+        .values(
+            pending_secret=rotation.secret, pending_rotation_id=rotation.rotation_id
+        )
+        .returning(col(e.id))
+    ).scalar_one_or_none()
+    _commit_rotation(session, endpoint_id, changed)
+    return rotation
+
+
+def finish_rotation(
+    session: Session, endpoint_id: UUID, rotation_id: UUID, *, complete: bool
+) -> None:
+    """Compare the rotation ID in the write so stale retries cannot affect a later key."""
+    e = WebhookEndpointRow
+    statement = (
+        update(e)
+        .where(col(e.id) == endpoint_id, col(e.pending_rotation_id) == rotation_id)
+        .values(pending_secret=None, pending_rotation_id=None)
+    )
+    if complete:
+        # SQL reads both values from the row before this UPDATE clears them.
+        statement = statement.values(
+            secret=col(e.pending_secret), active_rotation_id=rotation_id
+        )
+    changed = session.exec(statement.returning(col(e.id))).scalar_one_or_none()
+    _commit_rotation(session, endpoint_id, changed)
 
 
 def get_endpoint(session: Session, endpoint_id: UUID) -> WebhookEndpoint | None:
@@ -181,6 +233,8 @@ def _endpoint_schema(row: WebhookEndpointRow) -> WebhookEndpoint:
     return WebhookEndpoint(
         id=row.id,
         url=row.url,
+        active_rotation_id=row.active_rotation_id,
+        pending_rotation_id=row.pending_rotation_id,
         max_in_flight=row.max_in_flight,
         created_at=row.created_at,  # pyright: ignore[reportArgumentType]  # NOT NULL
     )
@@ -190,8 +244,11 @@ __all__ = [
     "EndpointNotFound",
     "EventNotFannedOut",
     "EventNotFound",
+    "RotationConflict",
     "create_endpoint",
+    "finish_rotation",
     "get_deliveries",
     "get_endpoint",
     "replay",
+    "start_rotation",
 ]

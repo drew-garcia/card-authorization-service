@@ -1,5 +1,7 @@
 """Checks that the Alembic migrations and the SQLModel models agree."""
 
+from uuid import uuid4
+
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
@@ -8,6 +10,7 @@ from sqlalchemy import Engine, inspect, text
 from sqlmodel import SQLModel
 
 import authz.models  # noqa: F401  # registers the tables on SQLModel.metadata
+from authz.services.signing import generate_secret
 
 
 def test_models_match_migrations(engine: Engine) -> None:
@@ -259,3 +262,28 @@ def test_legacy_advice_and_queued_deliveries_get_decision_first(
         command.upgrade(alembic_config, "head")
         with engine.begin() as conn:
             conn.execute(text("TRUNCATE outbox_events, webhook_endpoints CASCADE"))
+
+
+def test_rotation_migration_preserves_existing_signing_secret(
+    engine: Engine, alembic_config: Config
+) -> None:
+    secret = generate_secret()
+    try:
+        command.downgrade(alembic_config, "f37b5c21e604")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO webhook_endpoints (id, url, secret, max_in_flight) VALUES (:id, 'https://example.com/hooks', :secret, 1)"
+                ),
+                {"id": uuid4(), "secret": secret},
+            )
+        command.upgrade(alembic_config, "head")
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT secret, active_rotation_id, pending_rotation_id, pending_secret FROM webhook_endpoints"
+                )
+            ).one()
+            assert tuple(row) == (secret, None, None, None)
+    finally:
+        command.upgrade(alembic_config, "head")
