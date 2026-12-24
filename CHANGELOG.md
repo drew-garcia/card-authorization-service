@@ -4,6 +4,8 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 
 ## Unreleased
 
+- Added [offline storage-key rotation](design-notes/webhook-storage-key.md)
+  with a read-only preview, transactional updates and verification.
 - [Encrypt webhook signing secrets](README.md#signing-secret-storage) in Postgres.
   Provision and back up the shared storage key before migration `81ad38dce14f`.
   Stop the API and delivery workers during the upgrade.

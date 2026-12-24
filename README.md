@@ -600,6 +600,12 @@ preserves ongoing rotations. Downgrading to `9bbce12f42a8` requires the same
 key and restores plaintext. Protect older backups, logs and database snapshots
 that may still contain plaintext.
 
+To change the storage key, follow the [offline rotation runbook](design-notes/webhook-storage-key.md).
+The `authz-rekey-webhooks` command verifies keys, previews a change and
+re-encrypts existing secrets only with `--apply`. Keep API and delivery
+workers stopped through the database change and key installation.
+Receivers keep their signing secrets.
+
 ### Rotate a webhook signing secret
 
 Use the webhook or admin role. Run `uv run alembic upgrade head` and upgrade
