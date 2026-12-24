@@ -325,13 +325,27 @@ class WebhookEndpoint(BaseModel):
     url: str
     max_in_flight: int
     created_at: datetime
+    active_rotation_id: UUID | None = None
+    pending_rotation_id: UUID | None = None
 
 
 class WebhookEndpointCreated(WebhookEndpoint):
     """The response to POST /webhook-endpoints: the only time the secret is shown."""
 
     # whsec_... ; the receiver verifies webhook-signature with it.
-    secret: str
+    secret: str = Field(repr=False)
+
+
+class WebhookRotation(BaseModel):
+    """The replacement secret is only returned when rotation starts."""
+
+    rotation_id: UUID
+    secret: str = Field(repr=False)
+
+
+class RotationDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["complete", "cancel"]
 
 
 class WebhookDeliveryAttempt(BaseModel):

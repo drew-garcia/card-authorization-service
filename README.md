@@ -45,7 +45,7 @@ A recognized key without the required permission gets 403.
 | --- | --- |
 | `API_NETWORK_KEY` | POST authorizations, captures, reversals and advices |
 | `API_READER_KEY` | GET cards, webhook endpoint metadata and event deliveries |
-| `API_WEBHOOK_KEY` | Register and inspect webhook endpoints, inspect deliveries and replay events |
+| `API_WEBHOOK_KEY` | Manage webhook endpoints and signing secrets, inspect deliveries and replay events |
 | `API_ADMIN_KEY` | All of the above plus creating cards |
 
 Each key grants its role across the entire service. There is one key per role
@@ -566,6 +566,33 @@ one):
 Each delivery also sends `X-Request-ID`: the ID of the API request that caused the
 event (see [Logs](#logs)). It is not signed, it isn't part of the body, and events
 written before it existed don't have one. Quote it to find the request in our logs.
+
+### Rotate a webhook signing secret
+
+Use the webhook or admin role. Run `uv run alembic upgrade head` and upgrade
+all delivery workers and API processes before the first rotation. Existing
+endpoints keep their original secret.
+
+1. Send `POST /webhook-endpoints/{endpoint_id}/rotations` with no body. The
+   201 response contains `rotation_id` and a fresh `secret`. Store the secret
+   securely now. It is only returned once.
+2. Install the new secret on the receiver alongside the old one. During the
+   overlap, new batches carry two space-separated signatures in one
+   `webhook-signature` header. Check that the receiver verifies the replacement
+   against the raw body. The overlap lasts until you explicitly end it.
+3. Send `POST /webhook-endpoints/{endpoint_id}/rotations/{rotation_id}` with
+   `{"action":"complete"}` to promote the replacement or `{"action":"cancel"}`
+   to discard it. Both return 204. Keep the selected key on the receiver.
+   Workers load keys once per batch, so let batches already in progress drain
+   before removing the retired key from the receiver. Retries and replays
+   use the keys loaded for their new batch.
+
+Only one rotation can be pending. A competing start or a stale decision
+returns 409. If a response is lost, check `GET /webhook-endpoints/{endpoint_id}`.
+The `pending_rotation_id` identifies an open rotation. The `active_rotation_id`
+identifies the most recently promoted secret and is null for the original.
+If the replacement secret was lost, cancel its pending rotation and start
+again. Endpoint reads never return signing secrets.
 
 ### Retries, dead deliveries and replay
 

@@ -121,10 +121,13 @@ def make_sender(
 
     def _send(endpoint: Endpoint, message: OutboxMessage, span: Span) -> int:
         body = event_body(message)
+        keys = [endpoint.secret]
+        if endpoint.pending_secret is not None:
+            keys.append(endpoint.pending_secret)
         headers = {
             # webhook-id (the dedupe key), webhook-timestamp, webhook-signature.
             # Signed per attempt, so each retry has a fresh timestamp.
-            **webhook_headers([endpoint.secret], str(message.id), body),
+            **webhook_headers(keys, str(message.id), body),
             "Content-Type": "application/json",
             "X-Event-Type": message.event_type,
             "User-Agent": user_agent,

@@ -577,6 +577,10 @@ class WebhookEndpointRow(SQLModel, table=True):
             f"max_in_flight BETWEEN 1 AND {MAX_IN_FLIGHT_LIMIT}",
             name="ck_webhook_endpoints_max_in_flight",
         ),
+        CheckConstraint(
+            "(pending_rotation_id IS NULL) = (pending_secret IS NULL)",
+            name="ck_webhook_pending_rotation",
+        ),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)
@@ -584,7 +588,10 @@ class WebhookEndpointRow(SQLModel, table=True):
     # "whsec_" + base64 of 32 random bytes (the Standard Webhooks format).
     # Stored as is, not hashed: signing needs the key itself, unlike a
     # password check. Encrypting it at rest is a follow-up.
-    secret: str = Field(sa_type=Text)
+    secret: str = Field(sa_type=Text, repr=False)
+    active_rotation_id: UUID | None = None
+    pending_rotation_id: UUID | None = None
+    pending_secret: str | None = Field(default=None, sa_type=Text, repr=False)
     # How many deliveries to this endpoint may be in flight at once, across
     # every worker process and thread.
     max_in_flight: int = Field(sa_type=Integer)

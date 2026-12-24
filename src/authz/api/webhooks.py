@@ -3,16 +3,18 @@
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from authz.api.access import require
 from authz.api.deps import SessionClosingRoute, SessionDep
 from authz.schemas import (
     EventDeliveries,
     ReplayResponse,
+    RotationDecision,
     WebhookEndpoint,
     WebhookEndpointCreate,
     WebhookEndpointCreated,
+    WebhookRotation,
 )
 from authz.services import webhooks
 from authz.settings import get_settings
@@ -40,7 +42,7 @@ _REPLAY_ERRORS: dict[int | str, dict[str, Any]] = {
     status_code=status.HTTP_201_CREATED,
 )
 def create_endpoint(
-    body: WebhookEndpointCreate, session: SessionDep
+    body: WebhookEndpointCreate, session: SessionDep, response: Response
 ) -> WebhookEndpointCreated:
     """Register a URL to receive every event, signed (Standard Webhooks).
 
@@ -51,6 +53,7 @@ def create_endpoint(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Webhook destination not allowed"
         )
+    response.headers["Cache-Control"] = "no-store"
     return webhooks.create_endpoint(session, body)
 
 
@@ -64,6 +67,51 @@ def get_endpoint(endpoint_id: UUID, session: SessionDep) -> WebhookEndpoint:
     if endpoint is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, ENDPOINT_NOT_FOUND)
     return endpoint
+
+
+_ROTATION_ERRORS: dict[int | str, dict[str, Any]] = {
+    404: {"description": ENDPOINT_NOT_FOUND},
+    409: {"description": "Rotation already pending or no longer current"},
+}
+
+
+@router.post(
+    "/webhook-endpoints/{endpoint_id}/rotations",
+    dependencies=[Depends(require("webhook"))],
+    status_code=201,
+    responses=_ROTATION_ERRORS,
+)
+def start_rotation(
+    endpoint_id: UUID, session: SessionDep, response: Response
+) -> WebhookRotation:
+    """Start signing with both secrets. Save the new secret from this response."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return webhooks.start_rotation(session, endpoint_id)
+    except webhooks.EndpointNotFound:
+        raise HTTPException(404, ENDPOINT_NOT_FOUND) from None
+    except webhooks.RotationConflict:
+        raise HTTPException(409, "Rotation already pending") from None
+
+
+@router.post(
+    "/webhook-endpoints/{endpoint_id}/rotations/{rotation_id}",
+    dependencies=[Depends(require("webhook"))],
+    status_code=204,
+    responses=_ROTATION_ERRORS,
+)
+def finish_rotation(
+    endpoint_id: UUID, rotation_id: UUID, body: RotationDecision, session: SessionDep
+) -> None:
+    """Complete to keep the replacement, or cancel to keep the original secret."""
+    try:
+        webhooks.finish_rotation(
+            session, endpoint_id, rotation_id, complete=body.action == "complete"
+        )
+    except webhooks.EndpointNotFound:
+        raise HTTPException(404, ENDPOINT_NOT_FOUND) from None
+    except webhooks.RotationConflict:
+        raise HTTPException(409, "Rotation is not pending") from None
 
 
 @router.get(

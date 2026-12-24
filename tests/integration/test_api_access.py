@@ -20,6 +20,13 @@ ROUTES = [
     ("POST", "/reversals", {"network"}, 422),
     ("POST", "/advices", {"network"}, 422),
     ("POST", "/webhook-endpoints", {"webhook"}, 422),
+    ("POST", "/webhook-endpoints/{endpoint_id}/rotations", {"webhook"}, 404),
+    (
+        "POST",
+        "/webhook-endpoints/{endpoint_id}/rotations/{rotation_id}",
+        {"webhook"},
+        422,
+    ),
     ("GET", "/webhook-endpoints/{endpoint_id}", {"reader", "webhook"}, 404),
     ("GET", "/events/{event_id}/deliveries", {"reader", "webhook"}, 404),
     ("POST", "/events/{event_id}/replay", {"webhook"}, 404),
@@ -35,7 +42,9 @@ def test_access_matrix(
     client: TestClient, method: str, path: str, roles: set[str], allowed: int
 ) -> None:
     del client.headers["Authorization"]
-    url = path.format(card_id=uuid4(), endpoint_id=uuid4(), event_id=uuid4())
+    url = path.format(
+        card_id=uuid4(), endpoint_id=uuid4(), event_id=uuid4(), rotation_id=uuid4()
+    )
     missing = client.request(method, url)
     assert missing.status_code == 401
     assert missing.headers["WWW-Authenticate"] == "Bearer"

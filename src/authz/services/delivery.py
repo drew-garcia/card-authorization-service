@@ -25,7 +25,7 @@ and still use a real database.
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -68,7 +68,8 @@ class Endpoint:
 
     id: UUID
     url: str
-    secret: str
+    secret: str = field(repr=False)
+    pending_secret: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -332,7 +333,9 @@ def _claim(
 
 def _endpoint(session: Session, endpoint_id: UUID) -> Endpoint:
     row = session.get_one(WebhookEndpointRow, endpoint_id)
-    return Endpoint(id=row.id, url=row.url, secret=row.secret)
+    return Endpoint(
+        id=row.id, url=row.url, secret=row.secret, pending_secret=row.pending_secret
+    )
 
 
 def _deliver_batch(
