@@ -1,12 +1,22 @@
 """Configuration, read from environment variables (and a local .env file)."""
 
+import json
 import os
 import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, Field, HttpUrl, SecretStr, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    SecretStr,
+    TypeAdapter,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ApiRole = Literal["admin", "network", "reader", "webhook"]
@@ -34,6 +44,36 @@ class WebhookKeySettings(BaseSettings):
         return bytes.fromhex(value)
 
 
+class ApiCredential(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,30}$")
+    role: ApiRole
+    key: SecretStr = Field(repr=False)
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # Never silently accept a second role or key in the same JSON object.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate field")
+    return fields
+
+
+def _read_clients(path: Path) -> list[ApiCredential]:
+    try:
+        data = json.loads(
+            path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields
+        )
+        clients = TypeAdapter(list[ApiCredential]).validate_python(data)
+    except (OSError, ValueError, RecursionError):
+        # Validation errors may contain the complete input, including secrets.
+        raise ValueError("Cannot read or validate API_CLIENTS_FILE") from None
+    if not clients:
+        raise ValueError("API_CLIENTS_FILE must contain at least one client")
+    return clients
+
+
 class AccessSettings(BaseSettings):
     """Only the API process needs these credentials."""
 
@@ -47,31 +87,43 @@ class AccessSettings(BaseSettings):
     api_network_key: SecretStr | None = None
     api_reader_key: SecretStr | None = None
     api_webhook_key: SecretStr | None = None
+    api_clients_file: str | None = None
 
-    def credentials(self) -> dict[ApiRole, SecretStr]:
+    def credentials(self) -> dict[str, ApiCredential]:
         configured: dict[ApiRole, SecretStr | None] = {
             "admin": self.api_admin_key,
             "network": self.api_network_key,
             "reader": self.api_reader_key,
             "webhook": self.api_webhook_key,
         }
-        keys: dict[ApiRole, SecretStr] = {
-            role: key for role, key in configured.items() if key is not None
+        clients: dict[str, ApiCredential] = {
+            role: ApiCredential(id=role, role=role, key=key)
+            for role, key in configured.items()
+            if key is not None
         }
-        if not keys:
+        if self.api_clients_file:
+            for client in _read_clients(Path(self.api_clients_file)):
+                if client.id in configured or client.id in clients:
+                    raise ValueError(
+                        "API client IDs must be unique and cannot be role names"
+                    )
+                clients[client.id] = client
+        if not clients:
             raise ValueError("Configure at least one API bearer key")
-        for role, key in keys.items():
-            if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", key.get_secret_value()):
+        for client in clients.values():
+            if not re.fullmatch(
+                r"[A-Za-z0-9_-]{32,128}", client.key.get_secret_value()
+            ):
                 raise ValueError(
-                    f"Invalid API key for {role} (expected 32-128 URL-safe characters)"
+                    f"Invalid API key for {client.role} (expected 32-128 URL-safe characters)"
                 )
-        if len(set(keys.values())) != len(keys):
-            raise ValueError("API roles must use distinct keys")
-        return keys
+        if len({client.key for client in clients.values()}) != len(clients):
+            raise ValueError("API credentials must use distinct keys")
+        return clients
 
 
 @lru_cache
-def get_api_credentials() -> dict[ApiRole, SecretStr]:
+def get_api_credentials() -> dict[str, ApiCredential]:
     return AccessSettings().credentials()
 
 
