@@ -4,6 +4,10 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 
 ## Unreleased
 
+- Validation errors (422) omit rejected inputs, unknown field names and
+  validator context. Clients should use `type` and `loc` in each issue.
+  Invalid binary bodies now return a validation response without attempting
+  to encode the submitted bytes as JSON.
 - API routes accepting JSON return 413 above 64 KiB by default, including
   chunked uploads. Set `MAX_REQUEST_BODY_BYTES` to adjust the limit.
 - Business routes now check the bearer key and role before reading JSON.

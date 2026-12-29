@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from sqlalchemy.exc import OperationalError
 
@@ -16,6 +17,7 @@ from authz.api.access import ACCESS_ERRORS
 from authz.api.errors import database_unavailable_handler
 from authz.api.load_shedding import LoadShedMiddleware
 from authz.api.middleware import RequestIdMiddleware
+from authz.api.validation import ValidationResponse, validation_error_handler
 from authz.logging import configure_logging
 from authz.services.webhook_secrets import get_webhook_cipher
 from authz.settings import get_api_credentials, get_settings
@@ -90,6 +92,7 @@ app.add_middleware(RequestIdMiddleware)
 # A lost or refused database connection: a handled 500 with Retry-After,
 # so uvicorn keeps the client's connection open (api/errors.py).
 app.add_exception_handler(OperationalError, database_unavailable_handler)
+app.add_exception_handler(RequestValidationError, validation_error_handler)
 # A server span per request, continuing the caller's trace when it sends a
 # W3C traceparent. Added here, at import: middleware can't be added once the
 # app has started. Until configure_tracing installs a provider (in the
@@ -103,10 +106,14 @@ app.add_exception_handler(OperationalError, database_unavailable_handler)
 FastAPIInstrumentor.instrument_app(
     app, excluded_urls=EXCLUDED_URLS, exclude_spans=["receive", "send"]
 )
-app.include_router(cards.router, responses=ACCESS_ERRORS)
-app.include_router(authorizations.router, responses=ACCESS_ERRORS)
-app.include_router(holds.router, responses=ACCESS_ERRORS)
-app.include_router(advices.router, responses=ACCESS_ERRORS)
-app.include_router(webhooks.router, responses=ACCESS_ERRORS)
+BUSINESS_ERRORS = {
+    **ACCESS_ERRORS,
+    422: {"model": ValidationResponse, "description": "Request validation failed"},
+}
+app.include_router(cards.router, responses=BUSINESS_ERRORS)
+app.include_router(authorizations.router, responses=BUSINESS_ERRORS)
+app.include_router(holds.router, responses=BUSINESS_ERRORS)
+app.include_router(advices.router, responses=BUSINESS_ERRORS)
+app.include_router(webhooks.router, responses=BUSINESS_ERRORS)
 app.include_router(health.router)
 app.include_router(metrics_route.router)

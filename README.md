@@ -52,6 +52,13 @@ counts bytes while reading, including for chunked uploads. On 413, reduce
 the payload before retrying. This limit bounds what the API collects for
 JSON parsing. Configure upload timeouts separately at the proxy.
 
+For a 422 response, use `detail[].type` and `detail[].loc` to identify the error.
+For example, a missing swipe amount in a stand-in advice has type `missing`
+and location `["body", "authorization", "amount_cents"]`. Unexpected fields
+point to their containing object so the response never repeats the unknown
+key. Each issue includes a short `msg`. Submitted values and validator context
+are omitted.
+
 | Server setting | Allowed operations |
 | --- | --- |
 | `API_NETWORK_KEY` | POST authorizations, captures, reversals and advices |
