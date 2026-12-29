@@ -8,6 +8,9 @@ It stays correct under concurrency, retries and failures: one run of 102,000
 simulated swipes broke no invariant ([Results](#results)). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
 
+Upgrading an existing v0.5 installation? Follow the [v0.6 upgrade and
+rollback guide](design-notes/upgrade-v06.md) before starting the new services.
+
 ## Quick start
 
 | I want to... | Needs | Run | Then |
