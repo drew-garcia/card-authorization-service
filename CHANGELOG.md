@@ -4,6 +4,9 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 
 ## Unreleased
 
+- API request logs now use route templates for `path` and `<unmatched>` when
+  no template or known fixed business path is available. API server spans redact raw URL attributes. Update
+  log filters that relied on individual IDs in paths.
 - Validation errors (422) omit rejected inputs, unknown field names and
   validator context. Clients should use `type` and `loc` in each issue.
   Invalid binary bodies now return a validation response without attempting

@@ -25,6 +25,28 @@ logger = logging.getLogger(__name__)
 QUIET_PATHS = frozenset({"/healthz", "/readyz", "/metrics"})
 
 
+# Load shedding can respond before FastAPI selects a route. Preserve the
+# fixed operation names used by the load and failure reports in that case.
+_STATIC_PATHS = frozenset(
+    {
+        "/cards",
+        "/authorizations",
+        "/captures",
+        "/reversals",
+        "/advices",
+        "/webhook-endpoints",
+    }
+)
+
+
+def _log_path(scope: Scope) -> str:
+    template = getattr(scope.get("route"), "path", None)
+    if isinstance(template, str):
+        return template
+    path: str = scope["path"]
+    return path if path in _STATIC_PATHS else "<unmatched>"
+
+
 class RequestIdMiddleware:
     """Bind a request ID for each HTTP request, echo it, and log the outcome.
 
@@ -118,7 +140,7 @@ def _fields(scope: Scope, status: int, started: float) -> dict[str, object]:
             if k in state
         },
         "method": scope["method"],
-        "path": scope["path"],
+        "path": _log_path(scope),
         "status": status,
         "duration_ms": round((time.perf_counter() - started) * 1000, 2),
     }

@@ -51,6 +51,7 @@ Two columns rather than a JSONB carrier: they're queryable, they have length CHE
 | Hold expiry | one `hold_expiry.batch` root span per batch; its `authorization.expired` events (and their webhooks) join it | there's no request to belong to |
 | Caller's `baggage` header | never stored, never forwarded | `inject_trace_context` uses `TraceContextTextMapPropagator`, not the global propagator, whose default includes baggage |
 | Oversized `tracestate` from a caller (> 512 chars) | dropped, `traceparent` kept | the W3C limit; the DB CHECK is a second guard |
+| API URLs on server spans | keep the route template and request ID, redact raw URL attributes | path parameters and query strings can contain private values even on rejected requests |
 | Webhook URLs on spans | reduced to `scheme://host:port` | customers put secrets in hook URLs (`?token=`, Slack-style paths); the logs already record endpoint ids instead |
 | SQL on spans | statements with placeholders, never values | SQLAlchemy's default |
 | Incoming `traceparent` | continued, so a network that traces sees our spans inside its trace | trusted caller. An untrusted one could force sampling with the sampled flag; if the API were ever public, start a new root at the edge instead |

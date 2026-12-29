@@ -751,6 +751,13 @@ docker compose logs --no-log-prefix api delivery | jq -c 'select(.request_id == 
 
 Things to know:
 
+- API request logs use route templates such as `/cards/{card_id}` for `path`.
+  Unknown URLs use `<unmatched>`. Requests shed before routing retain known
+  fixed business paths and use `<unmatched>` for dynamic paths. API
+  server spans retain `http.route` when available and replace raw URL, path
+  and query attributes with `[redacted]`. Use `request_id` to find one
+  request. Keep secrets out of URLs and request IDs. Proxies and clients
+  can log those independently.
 - `api_access` records the permission check (`missing`, `invalid`, `role_denied`
   or `granted`). A granted request can still fail validation or a business rule.
 - A network retry (same `network_request_id`) is a new request with its own ID. Its
