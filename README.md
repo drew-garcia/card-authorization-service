@@ -580,6 +580,11 @@ replays. The worker records a failed attempt without an HTTP status and uses
 the usual retry and dead delivery rules. Removing approval leaves the stored
 registration intact.
 
+Delivery workers reuse HTTP connections across deliveries. They discard
+`Set-Cookie` on every response, including redirects and errors, and send no
+`Cookie` header. Receivers should verify each delivery using its signature.
+Retries and replays follow the same rule.
+
 Register the endpoint with a webhook or admin key, then start the worker.
 
 ```bash

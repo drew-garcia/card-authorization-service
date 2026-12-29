@@ -9,7 +9,9 @@ import json
 import secrets
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from threading import Barrier
 from typing import Any
 from uuid import uuid4
 
@@ -448,3 +450,83 @@ def test_transport_details_stay_out_of_logs_and_traces(
     for span in finished:
         assert span.status.status_code == StatusCode.ERROR
         assert token not in span.to_json()
+
+
+@pytest.mark.parametrize("status", [204, 307, 503])
+def test_receiver_cookies_never_reach_other_deliveries_or_retries(status: int) -> None:
+    first = _endpoint()
+    other = dataclasses.replace(_endpoint(), url="http://customer.test/other")
+    seen: list[httpx.Request] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(
+                status,
+                headers=[
+                    ("Set-Cookie", "session=first; Path=/"),
+                    ("set-cookie", "tenant=first; Path=/"),
+                    ("Location", other.url),
+                ],
+            )
+        return httpx.Response(204)
+
+    with delivery_client(1, transport=httpx.MockTransport(receive)) as client:
+        send = make_sender(
+            client, "test", allowed_urls=frozenset({first.url, other.url})
+        )
+        message = _message()
+        if status == 204:
+            assert send(first, message) == status
+        else:
+            with pytest.raises(DeliveryError) as error:
+                send(first, message)
+            assert error.value.status_code == status
+        assert send(other, message) == 204
+        assert send(first, dataclasses.replace(message, attempts=1)) == 204
+        assert [str(req.url) for req in seen] == [first.url, other.url, first.url]
+        assert all("cookie" not in req.headers for req in seen)
+        assert not client.cookies
+        for endpoint, request in zip((first, other, first), seen, strict=True):
+            verify(endpoint.secret, dict(request.headers), request.content)
+
+
+def test_worker_drops_preexisting_cookie_headers() -> None:
+    seen, transport = _capture()
+    with delivery_client(1, transport=transport) as client:
+        client.cookies.set("session", "unrelated", domain="customer.test")
+        assert _approved_sender(client)(_endpoint(), _message()) == 204
+    [request] = seen
+    assert "cookie" not in request.headers
+
+
+def test_concurrent_receivers_cannot_share_domain_cookies() -> None:
+    endpoints = [
+        dataclasses.replace(_endpoint(), url=f"https://{name}.customer.test/events")
+        for name in ("one", "two")
+    ]
+    barrier = Barrier(2, timeout=10)
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        assert "cookie" not in request.headers
+        return httpx.Response(
+            204,
+            headers={
+                "Set-Cookie": f"session={request.url.host}; Domain=customer.test; Path=/; Secure"
+            },
+        )
+
+    with delivery_client(1, transport=httpx.MockTransport(receive)) as client:
+        send = make_sender(
+            client, "test", allowed_urls=frozenset(ep.url for ep in endpoints)
+        )
+
+        def deliver(endpoint: Endpoint) -> None:
+            assert send(endpoint, _message()) == 204
+            # Both receivers have replied before either thread sends again.
+            barrier.wait()
+            assert send(endpoint, _message()) == 204
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(deliver, endpoints))
+        assert not client.cookies

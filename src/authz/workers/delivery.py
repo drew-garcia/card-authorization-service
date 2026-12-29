@@ -91,7 +91,13 @@ class _WebhookTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         try:
-            return self.inner.handle_request(request)
+            # Strip every Set-Cookie before HTTPX traces the response or
+            # updates its shared cookie jar. Clearing the jar later would race
+            # other delivery threads using the same connection pool.
+            response = self.inner.handle_request(request)
+            if "set-cookie" in response.headers:
+                del response.headers["set-cookie"]
+            return response
         except Exception as exc:  # noqa: BLE001  # even unexpected transport failures can contain URLs
             # HTTPX instrumentation records exceptions before make_sender sees
             # them. Suppress the original chain as well as the raw message.
@@ -101,6 +107,12 @@ class _WebhookTransport(httpx.BaseTransport):
         self.inner.close()
 
 
+def _remove_cookie(request: httpx.Request) -> None:
+    # HTTPX merges client defaults before this hook, then starts the HTTP span.
+    if "cookie" in request.headers:
+        del request.headers["cookie"]
+
+
 def delivery_client(
     timeout: float, *, transport: httpx.BaseTransport | None = None
 ) -> httpx.Client:
@@ -108,7 +120,10 @@ def delivery_client(
     if transport is None:
         transport = httpx.HTTPTransport(trust_env=False)
     client = httpx.Client(
-        timeout=timeout, trust_env=False, transport=_WebhookTransport(transport)
+        timeout=timeout,
+        trust_env=False,
+        transport=_WebhookTransport(transport),
+        event_hooks={"request": [_remove_cookie]},
     )
     instrument_httpx_client(client)
     return client
