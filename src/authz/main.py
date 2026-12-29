@@ -5,14 +5,14 @@ import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import FastAPI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from sqlalchemy.exc import OperationalError
 
 from authz import __version__, metrics
 from authz.api import advices, authorizations, cards, health, holds, webhooks
 from authz.api import metrics as metrics_route
-from authz.api.access import ACCESS_ERRORS, require
+from authz.api.access import ACCESS_ERRORS
 from authz.api.errors import database_unavailable_handler
 from authz.api.load_shedding import LoadShedMiddleware
 from authz.api.middleware import RequestIdMiddleware
@@ -104,17 +104,9 @@ FastAPIInstrumentor.instrument_app(
     app, excluded_urls=EXCLUDED_URLS, exclude_spans=["receive", "send"]
 )
 app.include_router(cards.router, responses=ACCESS_ERRORS)
-app.include_router(
-    authorizations.router,
-    dependencies=[Depends(require("network"))],
-    responses=ACCESS_ERRORS,
-)
-app.include_router(
-    holds.router, dependencies=[Depends(require("network"))], responses=ACCESS_ERRORS
-)
-app.include_router(
-    advices.router, dependencies=[Depends(require("network"))], responses=ACCESS_ERRORS
-)
+app.include_router(authorizations.router, responses=ACCESS_ERRORS)
+app.include_router(holds.router, responses=ACCESS_ERRORS)
+app.include_router(advices.router, responses=ACCESS_ERRORS)
 app.include_router(webhooks.router, responses=ACCESS_ERRORS)
 app.include_router(health.router)
 app.include_router(metrics_route.router)

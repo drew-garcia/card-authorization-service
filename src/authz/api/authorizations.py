@@ -7,13 +7,17 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from authz import metrics
-from authz.api.deps import SessionClosingRoute, SessionDep
+from authz.api.access import ProtectedRoute, RequireRole
+from authz.api.deps import SessionDep
 from authz.schemas import AuthorizationRequest, AuthorizationResponse
 from authz.services.authorizations import IdempotencyConflict, authorize
 from authz.services.velocity import VelocityLimiter, get_velocity_limiter
 
 router = APIRouter(
-    prefix="/authorizations", tags=["authorizations"], route_class=SessionClosingRoute
+    prefix="/authorizations",
+    tags=["authorizations"],
+    route_class=ProtectedRoute,
+    dependencies=[Depends(RequireRole("network"))],
 )
 logger = logging.getLogger(__name__)
 

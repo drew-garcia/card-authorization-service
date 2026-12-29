@@ -3,14 +3,20 @@
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
-from authz.api.deps import SessionClosingRoute, SessionDep
+from authz.api.access import ProtectedRoute, RequireRole
+from authz.api.deps import SessionDep
 from authz.schemas import AdviceRequest, AdviceResponse
 from authz.services import advices
 from authz.services.idempotency import IdempotencyConflict
 
-router = APIRouter(prefix="/advices", tags=["advices"], route_class=SessionClosingRoute)
+router = APIRouter(
+    prefix="/advices",
+    tags=["advices"],
+    route_class=ProtectedRoute,
+    dependencies=[Depends(RequireRole("network"))],
+)
 logger = logging.getLogger(__name__)
 
 # The same name as in api/holds.py. (Not CARD_..., which CodeQL takes for

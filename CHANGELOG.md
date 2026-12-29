@@ -4,6 +4,8 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 
 ## Unreleased
 
+- Business routes now check the bearer key and role before reading JSON.
+  Malformed bodies no longer mask a 401 or 403 with a validation error.
 - [Named API keys](README.md#named-api-keys) let callers share a role with
   separate credentials. Request logs include the permission result and the
   configured ID and role for recognized keys.

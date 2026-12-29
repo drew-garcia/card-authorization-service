@@ -3,14 +3,16 @@
 import json
 import os
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import pytest
+from fastapi import APIRouter, Depends
 from fastapi.testclient import TestClient
 
+from authz.api.access import ProtectedRoute, RequireRole
 from authz.main import app
 from authz.settings import get_api_credentials
 
@@ -183,3 +185,68 @@ def test_named_clients_overlap_and_revoke_on_restart(
         assert old not in str(json_logs()) and new not in str(json_logs())
     finally:
         get_api_credentials.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "path", [path for method, path, _, _ in ROUTES if method == "POST"]
+)
+def test_access_precedes_body_parsing(client: TestClient, path: str) -> None:
+    del client.headers["Authorization"]
+    url = path.format(endpoint_id=uuid4(), event_id=uuid4(), rotation_id=uuid4())
+    client.headers["Content-Type"] = "application/json"
+    for headers, expected in (
+        ({}, 401),
+        ({"Authorization": "Bearer invalid"}, 401),
+        (bearer("reader"), 403),
+    ):
+        response = client.post(url, content=b"{", headers=headers)
+        assert response.status_code == expected
+        assert "X-Request-ID" in response.headers
+        if expected == 401:
+            assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_only_authorized_requests_consume_the_stream(
+    client: TestClient, json_logs: Callable[[], list[dict[str, Any]]]
+) -> None:
+    del client.headers["Authorization"]
+    client.headers["Content-Type"] = "application/json"
+    reads = 0
+
+    def body() -> Iterator[bytes]:
+        nonlocal reads
+        reads += 1
+        yield b"{"
+
+    for headers, status, access, identity in (
+        ({}, 401, "missing", None),
+        ({"Authorization": "Bearer invalid"}, 401, "invalid", None),
+        (bearer("reader"), 403, "role_denied", "reader"),
+        (bearer("network"), 422, "granted", "network"),
+    ):
+        response = client.post("/authorizations", headers=headers, content=body())
+        assert response.status_code == status
+        assert reads == (1 if status == 422 else 0)
+        [line] = [
+            line
+            for line in json_logs()
+            if line["msg"] == "request completed"
+            and line["request_id"] == response.headers["X-Request-ID"]
+        ]
+        assert line["api_access"] == access
+        assert line.get("api_client_id") == identity
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_protected_route_requires_one_explicit_policy(count: int) -> None:
+    router = APIRouter(route_class=ProtectedRoute)
+
+    def endpoint() -> None:
+        pass
+
+    with pytest.raises(ValueError, match="one RequireRole"):
+        router.add_api_route(
+            "/example",
+            endpoint,
+            dependencies=[Depends(RequireRole("reader")) for _ in range(count)],
+        )
