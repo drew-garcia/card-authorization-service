@@ -72,6 +72,7 @@ def test_all_business_operations_document_bearer_security() -> None:
         operation = paths[path][method.lower()]
         assert operation["security"] == [{"HTTPBearer": []}]
         assert {"401", "403"} <= operation["responses"].keys()
+        assert ("413" in operation["responses"]) == ("requestBody" in operation)
 
 
 def test_probes_and_scrapes_remain_public(client: TestClient) -> None:

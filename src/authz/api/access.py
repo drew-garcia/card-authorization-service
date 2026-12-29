@@ -7,8 +7,9 @@ from typing import Annotated, Any
 from fastapi import Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from authz.api.body_limit import TOO_LARGE, limit_body
 from authz.api.deps import SessionClosingRoute
-from authz.settings import ApiRole, get_api_credentials
+from authz.settings import ApiRole, get_api_credentials, get_settings
 
 _bearer = HTTPBearer(auto_error=False, description="Service API key")
 ACCESS_ERRORS: dict[int | str, dict[str, Any]] = {
@@ -70,9 +71,14 @@ class ProtectedRoute(SessionClosingRoute):
         if len(policies) != 1:
             raise ValueError("Declare one RequireRole on the protected route or router")
         policy = policies[0]
+        has_body = self.body_field is not None
+        if has_body:
+            self.responses = {**self.responses, 413: {"description": TOO_LARGE}}
 
         async def authorize_then_handle(request: Request) -> Response:
             await policy(request, await _bearer(request))
+            if has_body:
+                request = limit_body(request, get_settings().max_request_body_bytes)
             return await handle(request)
 
         return authorize_then_handle

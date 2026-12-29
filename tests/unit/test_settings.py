@@ -30,6 +30,7 @@ def _no_worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "VELOCITY_DAILY_WINDOW_SECONDS",
         "REDIS_TIMEOUT_SECONDS",
         "LOAD_SHEDDING_ENABLED",
+        "MAX_REQUEST_BODY_BYTES",
         "MAX_IN_FLIGHT_REQUESTS",
         "LOAD_SHED_RESERVED_SLOTS",
         "DB_CONNECT_TIMEOUT_SECONDS",
@@ -267,3 +268,13 @@ def test_invalid_webhook_configuration_stops_startup(
     monkeypatch.setenv("WEBHOOK_ALLOWED_URLS", f'["{value}"]')
     with pytest.raises(ValidationError):
         _settings()
+
+
+def test_request_size_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _settings().max_request_body_bytes == 65536
+    monkeypatch.setenv("MAX_REQUEST_BODY_BYTES", "8192")
+    assert _settings().max_request_body_bytes == 8192
+    for invalid in ("0", "-1", "oops"):
+        monkeypatch.setenv("MAX_REQUEST_BODY_BYTES", invalid)
+        with pytest.raises(ValidationError):
+            _settings()
