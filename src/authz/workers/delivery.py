@@ -77,6 +77,43 @@ def event_body(message: OutboxMessage) -> bytes:
     return json.dumps(body, separators=(",", ":")).encode()
 
 
+class _TransportFailure(Exception):
+    """Only the exception category may cross the HTTP tracing boundary."""
+
+    def __init__(self, cause: Exception) -> None:
+        self.category = type(cause).__name__
+        super().__init__(self.category)
+
+
+class _WebhookTransport(httpx.BaseTransport):
+    def __init__(self, inner: httpx.BaseTransport) -> None:
+        self.inner = inner
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            return self.inner.handle_request(request)
+        except Exception as exc:  # noqa: BLE001  # even unexpected transport failures can contain URLs
+            # HTTPX instrumentation records exceptions before make_sender sees
+            # them. Suppress the original chain as well as the raw message.
+            raise _TransportFailure(exc) from None
+
+    def close(self) -> None:
+        self.inner.close()
+
+
+def delivery_client(
+    timeout: float, *, transport: httpx.BaseTransport | None = None
+) -> httpx.Client:
+    """Place the privacy filter inside the instrumented transport."""
+    if transport is None:
+        transport = httpx.HTTPTransport(trust_env=False)
+    client = httpx.Client(
+        timeout=timeout, trust_env=False, transport=_WebhookTransport(transport)
+    )
+    instrument_httpx_client(client)
+    return client
+
+
 def make_sender(
     client: httpx.Client, worker_id: str, *, allowed_urls: frozenset[str]
 ) -> Send:
@@ -173,7 +210,14 @@ def make_sender(
             ) as response:
                 status = response.status_code
             span.set_attribute("authz.webhook_status_code", status)
-        except httpx.HTTPError as exc:
+        except (_TransportFailure, httpx.HTTPError, httpx.InvalidURL) as exc:
+            # URL construction and response handling can also fail outside
+            # the transport. Never copy those exception messages into history.
+            category = (
+                exc.category
+                if isinstance(exc, _TransportFailure)
+                else type(exc).__name__
+            )
             metrics.WEBHOOK_ATTEMPTS.labels(
                 outcome="failed", status_class="error"
             ).inc()
@@ -183,9 +227,9 @@ def make_sender(
                 fields,
                 started,
                 status_code=None,
-                error=f"{type(exc).__name__}: {exc}",
+                error=category,
             )
-            raise DeliveryError(f"{type(exc).__name__}: {exc}") from exc
+            raise DeliveryError(category) from None
         if not 200 <= status < 300:
             metrics.WEBHOOK_ATTEMPTS.labels(
                 outcome="failed", status_class=metrics.status_class(status)
@@ -335,12 +379,7 @@ def main() -> None:
     totals = [0] * settings.delivery_concurrency
     # One client for the whole process, shared by the threads (httpx.Client
     # is thread-safe), so connections are kept alive and reused.
-    with httpx.Client(
-        timeout=settings.delivery_timeout_seconds, trust_env=False
-    ) as client:
-        # Each POST becomes a child span of webhook.deliver and carries a
-        # traceparent header, so the customer can continue the trace.
-        instrument_httpx_client(client)
+    with delivery_client(settings.delivery_timeout_seconds) as client:
         send = make_sender(
             client, worker_id, allowed_urls=settings.webhook_allowed_urls
         )
