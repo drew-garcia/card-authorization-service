@@ -5,8 +5,8 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
-from authz.api.access import require
-from authz.api.deps import SessionClosingRoute, SessionDep
+from authz.api.access import ProtectedRoute, RequireRole
+from authz.api.deps import SessionDep
 from authz.schemas import (
     EventDeliveries,
     ReplayResponse,
@@ -19,7 +19,7 @@ from authz.schemas import (
 from authz.services import webhooks
 from authz.settings import get_settings
 
-router = APIRouter(tags=["webhooks"], route_class=SessionClosingRoute)
+router = APIRouter(tags=["webhooks"], route_class=ProtectedRoute)
 
 EVENT_NOT_FOUND = "event not found"
 ENDPOINT_NOT_FOUND = "webhook endpoint not found"
@@ -38,7 +38,7 @@ _REPLAY_ERRORS: dict[int | str, dict[str, Any]] = {
 
 @router.post(
     "/webhook-endpoints",
-    dependencies=[Depends(require("webhook"))],
+    dependencies=[Depends(RequireRole("webhook"))],
     status_code=status.HTTP_201_CREATED,
 )
 def create_endpoint(
@@ -59,7 +59,7 @@ def create_endpoint(
 
 @router.get(
     "/webhook-endpoints/{endpoint_id}",
-    dependencies=[Depends(require("webhook", "reader"))],
+    dependencies=[Depends(RequireRole("webhook", "reader"))],
     responses={status.HTTP_404_NOT_FOUND: {"description": ENDPOINT_NOT_FOUND}},
 )
 def get_endpoint(endpoint_id: UUID, session: SessionDep) -> WebhookEndpoint:
@@ -77,7 +77,7 @@ _ROTATION_ERRORS: dict[int | str, dict[str, Any]] = {
 
 @router.post(
     "/webhook-endpoints/{endpoint_id}/rotations",
-    dependencies=[Depends(require("webhook"))],
+    dependencies=[Depends(RequireRole("webhook"))],
     status_code=201,
     responses=_ROTATION_ERRORS,
 )
@@ -96,7 +96,7 @@ def start_rotation(
 
 @router.post(
     "/webhook-endpoints/{endpoint_id}/rotations/{rotation_id}",
-    dependencies=[Depends(require("webhook"))],
+    dependencies=[Depends(RequireRole("webhook"))],
     status_code=204,
     responses=_ROTATION_ERRORS,
 )
@@ -116,7 +116,7 @@ def finish_rotation(
 
 @router.get(
     "/events/{event_id}/deliveries",
-    dependencies=[Depends(require("webhook", "reader"))],
+    dependencies=[Depends(RequireRole("webhook", "reader"))],
     responses={status.HTTP_404_NOT_FOUND: {"description": EVENT_NOT_FOUND}},
 )
 def get_deliveries(event_id: UUID, session: SessionDep) -> EventDeliveries:
@@ -129,7 +129,7 @@ def get_deliveries(event_id: UUID, session: SessionDep) -> EventDeliveries:
 
 @router.post(
     "/events/{event_id}/replay",
-    dependencies=[Depends(require("webhook"))],
+    dependencies=[Depends(RequireRole("webhook"))],
     status_code=status.HTTP_202_ACCEPTED,
     responses=_REPLAY_ERRORS,
 )

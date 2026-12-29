@@ -39,7 +39,10 @@ health and `docker compose logs -f api` follows its [JSON logs](#logs).
 
 Send one `Authorization: Bearer <key>` header. In `/docs`, choose **Authorize**
 and paste the key alone. Missing or invalid keys get 401 with a Bearer challenge.
-A recognized key without the required permission gets 403.
+A recognized key without the required permission gets 403. Business routes
+check permissions before reading the request body, so malformed JSON returns
+422 only after access is granted. The outer load limiter can still return
+503 before the route runs.
 
 | Server setting | Allowed operations |
 | --- | --- |
