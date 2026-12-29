@@ -4,6 +4,8 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 
 ## Unreleased
 
+- API routes accepting JSON return 413 above 64 KiB by default, including
+  chunked uploads. Set `MAX_REQUEST_BODY_BYTES` to adjust the limit.
 - Business routes now check the bearer key and role before reading JSON.
   Malformed bodies no longer mask a 401 or 403 with a validation error.
 - [Named API keys](README.md#named-api-keys) let callers share a role with

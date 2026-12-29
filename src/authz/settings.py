@@ -272,6 +272,9 @@ class Settings(BaseSettings):
     # so the windows are whole again within seconds of the limits returning.
     velocity_backfill_interval_seconds: float = Field(default=5.0, gt=0)
 
+    # Maximum bytes buffered for one API request before parsing JSON.
+    max_request_body_bytes: int = Field(default=64 * 1024, gt=0)
+
     # Load shedding (api/load_shedding.py, design-notes/load-shedding.md).
     # At most max_in_flight_requests requests run at once in each API
     # process; past that a request gets a 503 at once instead of queueing

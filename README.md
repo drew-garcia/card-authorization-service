@@ -44,6 +44,14 @@ check permissions before reading the request body, so malformed JSON returns
 422 only after access is granted. The outer load limiter can still return
 503 before the route runs.
 
+Routes that accept JSON allow up to 65,536 bytes (64 KiB) per request by
+default, including whitespace. Set `MAX_REQUEST_BODY_BYTES` to a positive
+byte count and restart the native API or recreate the Compose API to change
+it. A larger `Content-Length` gets 413 before any body read. The API also
+counts bytes while reading, including for chunked uploads. On 413, reduce
+the payload before retrying. This limit bounds what the API collects for
+JSON parsing. Configure upload timeouts separately at the proxy.
+
 | Server setting | Allowed operations |
 | --- | --- |
 | `API_NETWORK_KEY` | POST authorizations, captures, reversals and advices |

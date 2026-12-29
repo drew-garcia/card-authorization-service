@@ -311,6 +311,7 @@ services:
     environment:
       WEBHOOK_KEY_DIR: /run/webhook-key
       API_KEYS_DIR: /run/api-keys
+      MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-65536}
       WEBHOOK_ALLOWED_URLS: &webhook-urls '${WEBHOOK_ALLOWED_URLS:-["http://receiver:9000/events"]}'
       <<: *app-env
       # Metrics (design-notes/metrics.md). The 4 uvicorn workers are separate
