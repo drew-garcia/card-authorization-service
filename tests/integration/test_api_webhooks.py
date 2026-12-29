@@ -1,5 +1,6 @@
 """The webhook API: endpoints, delivery history and replay, over HTTP."""
 
+import secrets
 from collections.abc import Callable
 from typing import Any
 from uuid import UUID, uuid4
@@ -21,7 +22,7 @@ from authz.services.delivery import (
 )
 from authz.services.signing import InvalidSignature, verify
 from authz.services.webhook_secrets import UnreadableSecret
-from authz.workers.delivery import make_sender
+from authz.workers.delivery import delivery_client, make_sender
 
 SeedEvents = Callable[[int, int], list[UUID]]
 MakeEndpoint = Callable[..., WebhookEndpointCreated]
@@ -488,3 +489,48 @@ def test_corrupted_replacement_cannot_overwrite_working_secret(
             text("SELECT secret, pending_secret FROM webhook_endpoints")
         ).one()
         assert tuple(row) == (active, None)
+
+
+def test_transport_failure_history_omits_private_details(
+    client: TestClient,
+    engine: Engine,
+    seed_events: SeedEvents,
+    make_endpoint: MakeEndpoint,
+    json_logs: Callable[[], list[dict[str, Any]]],
+) -> None:
+    token = secrets.token_urlsafe(32)
+    url = f"https://example.com/hooks/{token}"
+    make_endpoint(url)
+    [event_id] = seed_events(1, 1)
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError(
+            f"bad response from {request.url}", request=request
+        )
+
+    with delivery_client(1, transport=httpx.MockTransport(fail)) as http:
+        send = make_sender(http, "test", allowed_urls=frozenset({url}))
+        _drain(engine, send, max_attempts=1)
+
+    response = client.get(f"/events/{event_id}/deliveries")
+    assert response.status_code == 200
+    assert token not in response.text
+    assert token not in str(json_logs())
+    [delivery] = response.json()["deliveries"]
+    assert delivery["status"] == "dead"
+    [attempt] = delivery["attempt_history"]
+    assert attempt["status_code"] is None
+    assert (
+        delivery["last_error"]
+        == attempt["error"]
+        == "DeliveryError: RemoteProtocolError"
+    )
+    with engine.connect() as conn:
+        assert (
+            conn.scalar(text("SELECT last_error FROM webhook_deliveries"))
+            == delivery["last_error"]
+        )
+        assert (
+            conn.scalar(text("SELECT error FROM webhook_delivery_attempts"))
+            == attempt["error"]
+        )

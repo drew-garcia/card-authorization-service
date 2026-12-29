@@ -693,7 +693,11 @@ again. Endpoint reads never return signing secrets.
   default backoff) failures in a row, the delivery is marked `dead` and logged. A
   dead delivery no longer holds up later events of its authorization.
 - **History.** `GET /events/{id}/deliveries` shows each endpoint's status and every
-  attempt.
+  attempt. For new transport failures, the worker records the exception
+  category (for example, `DeliveryError: ReadTimeout`) and a null status.
+  Logs and traces omit the underlying transport message, which can contain
+  private URL values. HTTP failures still include the response status.
+  Existing history keeps its original text.
 - **Replay.** `POST /events/{id}/replay` (optionally `?endpoint_id=...`) sends a
   delivered or dead event again with a fresh set of attempts; a delivery that is
   still pending is left alone, so replaying twice in a row sends once. `webhook-id`

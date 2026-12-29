@@ -6,6 +6,7 @@ so these tests see exactly what the worker would send.
 
 import dataclasses
 import json
+import secrets
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -28,7 +29,7 @@ from authz.services.delivery import (
 )
 from authz.services.signing import generate_secret, verify
 from authz.tracing import instrument_httpx_client
-from authz.workers.delivery import event_body, make_sender
+from authz.workers.delivery import delivery_client, event_body, make_sender
 
 URL = "http://customer.test/events"
 JsonLogs = Callable[[], list[dict[str, Any]]]
@@ -284,7 +285,7 @@ def test_a_transport_error_logs_a_warning_without_a_status(
     [line] = [ln for ln in json_logs() if ln["logger"] == "authz.workers.delivery"]
     assert line["request_id"] == "req-down"
     assert line["status_code"] is None
-    assert line["error"] == "ConnectError: refused"
+    assert line["error"] == "ConnectError"
 
 
 # --- Tracing ------------------------------------------------------------------
@@ -419,3 +420,31 @@ def test_redirect_is_never_followed_even_if_client_would_follow() -> None:
     ):
         _approved_sender(client)(_endpoint(), _message())
     assert seen == [URL]
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [httpx.RemoteProtocolError, httpx.ReadTimeout, httpx.InvalidURL, RuntimeError],
+)
+def test_transport_details_stay_out_of_logs_and_traces(
+    error_type: type[Exception], json_logs: JsonLogs, spans: InMemorySpanExporter
+) -> None:
+    token = secrets.token_urlsafe(32)
+    endpoint = dataclasses.replace(_endpoint(), url=f"{URL}/{token}?token={token}")
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise error_type(f"problem contacting {request.url}")
+
+    with delivery_client(1, transport=httpx.MockTransport(fail)) as client:
+        send = make_sender(client, "test", allowed_urls=frozenset({endpoint.url}))
+        with pytest.raises(DeliveryError) as failure:
+            send(endpoint, _traced_message())
+
+    assert str(failure.value) == error_type.__name__
+    assert failure.value.status_code is None
+    assert token not in str(json_logs())
+    finished = spans.get_finished_spans()
+    assert {span.kind for span in finished} == {SpanKind.CLIENT, SpanKind.CONSUMER}
+    for span in finished:
+        assert span.status.status_code == StatusCode.ERROR
+        assert token not in span.to_json()

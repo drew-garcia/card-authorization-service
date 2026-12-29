@@ -4,6 +4,9 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 
 ## Unreleased
 
+- Webhook workers now record transport failure categories without raw
+  exception messages in logs, traces and new delivery attempts. Previously
+  stored error text remains unchanged.
 - API request logs now use route templates for `path` and `<unmatched>` when
   no template or known fixed business path is available. API server spans redact raw URL attributes. Update
   log filters that relied on individual IDs in paths.
