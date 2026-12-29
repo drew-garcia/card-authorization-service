@@ -21,7 +21,12 @@ from authz.api.validation import ValidationResponse, validation_error_handler
 from authz.logging import configure_logging
 from authz.services.webhook_secrets import get_webhook_cipher
 from authz.settings import get_api_credentials, get_settings
-from authz.tracing import EXCLUDED_URLS, configure_tracing_from, shutdown_tracing
+from authz.tracing import (
+    EXCLUDED_URLS,
+    configure_tracing_from,
+    redact_api_url,
+    shutdown_tracing,
+)
 
 
 @asynccontextmanager
@@ -104,7 +109,10 @@ app.add_exception_handler(RequestValidationError, validation_error_handler)
 # send"s per response). They add nothing the server span doesn't show and
 # would more than double the spans a request exports.
 FastAPIInstrumentor.instrument_app(
-    app, excluded_urls=EXCLUDED_URLS, exclude_spans=["receive", "send"]
+    app,
+    excluded_urls=EXCLUDED_URLS,
+    server_request_hook=redact_api_url,
+    exclude_spans=["receive", "send"],
 )
 BUSINESS_ERRORS = {
     **ACCESS_ERRORS,

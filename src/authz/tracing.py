@@ -219,6 +219,17 @@ def instrument_engine(engine: Engine) -> None:
     )
 
 
+def redact_api_url(span: Span, _scope: Mapping[str, object]) -> None:
+    """Keep FastAPI's route template and drop raw URL values on server spans."""
+    if not span.is_recording():
+        return
+    # OpenTelemetry can emit either convention or both during migration.
+    recorded: Mapping[str, object] = getattr(span, "attributes", None) or {}
+    for key in ("http.url", "http.target", "url.full", "url.path", "url.query"):
+        if key in recorded:
+            span.set_attribute(key, "[redacted]")
+
+
 def safe_url(url: str) -> str:
     """Only scheme, host and port: what a span may say about a webhook URL.
 
@@ -310,6 +321,7 @@ __all__ = [
     "instrument_engine",
     "instrument_httpx_client",
     "make_sampler",
+    "redact_api_url",
     "safe_url",
     "shutdown_tracing",
     "tracer",

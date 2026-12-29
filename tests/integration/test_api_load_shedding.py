@@ -85,6 +85,7 @@ def test_a_shed_swipe_is_a_503_with_a_request_id_and_writes_nothing(
     # Logged once, by the request ID middleware; the route never ran, so
     # there is no "authorization decided" line.
     lines = [line for line in json_logs() if line["request_id"] == "shed-1"]
+    assert lines[0]["path"] == "/authorizations"
     assert [(line["msg"], line["status"]) for line in lines] == [
         ("request completed", 503)
     ]
@@ -118,3 +119,13 @@ def test_the_same_swipe_is_approved_once_there_is_room(
 
     assert response.status_code == 200
     assert response.json()["decision"] == "approved"
+
+
+def test_shed_dynamic_path_keeps_submitted_value_private(
+    client: TestClient, full_process: LoadShedMiddleware, json_logs: JsonLogs
+) -> None:
+    response = client.get("/cards/private-value", headers={"X-Request-ID": "shed-url"})
+    assert response.status_code == 503
+    [line] = [entry for entry in json_logs() if entry["request_id"] == "shed-url"]
+    assert line["path"] == "<unmatched>"
+    assert "private-value" not in str(line)

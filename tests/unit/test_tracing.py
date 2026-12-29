@@ -26,6 +26,7 @@ from authz.tracing import (
     inject_trace_context,
     instrument_httpx_client,
     make_sampler,
+    redact_api_url,
     safe_url,
 )
 
@@ -251,3 +252,21 @@ def test_sample_ratio_must_be_between_0_and_1(
     monkeypatch.setenv("TRACING_SAMPLE_RATIO", ratio)
     with pytest.raises(ValidationError):
         Settings(database_url="postgresql://x", redis_url="redis://x", _env_file=None)  # pyright: ignore[reportCallIssue]
+
+
+def test_api_redaction_covers_both_http_conventions(
+    local: tuple[TracerProvider, InMemorySpanExporter],
+) -> None:
+    provider, exporter = local
+    fields = ("http.url", "http.target", "url.full", "url.path", "url.query")
+    with provider.get_tracer("test").start_as_current_span(
+        "GET /cards/{card_id}", kind=SpanKind.SERVER
+    ) as span:
+        for field in fields:
+            span.set_attribute(field, "private")
+        span.set_attribute("http.route", "/cards/{card_id}")
+        redact_api_url(span, {})
+    [finished] = exporter.get_finished_spans()
+    assert finished.attributes is not None
+    assert all(finished.attributes[key] == "[redacted]" for key in fields)
+    assert finished.attributes["http.route"] == "/cards/{card_id}"
