@@ -2,43 +2,48 @@
 
 Each release is an annotated git tag on `main`. The numbers in brackets are pull requests.
 
-## Unreleased
+## v0.6 (unreleased)
 
-- Webhook workers discard response cookies and omit cookies from outgoing
-  deliveries. Receivers that depend on session cookies must switch to
-  [signature verification](README.md#signatures) before upgrading.
-- Webhook workers now record transport failure categories without raw
-  exception messages in logs, traces and new delivery attempts. Previously
-  stored error text remains unchanged.
-- API request logs now use route templates for `path` and `<unmatched>` when
-  no template or known fixed business path is available. API server spans redact raw URL attributes. Update
-  log filters that relied on individual IDs in paths.
+**Upgrade requires downtime.** Follow the [upgrade and rollback guide](design-notes/upgrade-v06.md)
+before deploying. Stop writers, back up the database, provision credentials
+and apply migrations `9bbce12f42a8` and `81ad38dce14f` together.
+
+### API access and request handling
+
+- Business routes now require [bearer keys](README.md#api-access) and enforce
+  role permissions before reading JSON. Missing or invalid keys return 401.
+  A key without the required role returns 403. Compose provisions demo keys.
+- [Named keys](README.md#named-api-keys) allow independent revocation and
+  overlapping credentials for callers sharing a role.
+- JSON bodies over 64 KiB return 413 by default, including chunked uploads.
+  Configure the byte limit with `MAX_REQUEST_BODY_BYTES`.
 - Validation errors (422) omit rejected inputs, unknown field names and
-  validator context. Clients should use `type` and `loc` in each issue.
-  Invalid binary bodies now return a validation response without attempting
-  to encode the submitted bytes as JSON.
-- API routes accepting JSON return 413 above 64 KiB by default, including
-  chunked uploads. Set `MAX_REQUEST_BODY_BYTES` to adjust the limit.
-- Business routes now check the bearer key and role before reading JSON.
-  Malformed bodies no longer mask a 401 or 403 with a validation error.
-- [Named API keys](README.md#named-api-keys) let callers share a role with
-  separate credentials. Request logs include the permission result and the
-  configured ID and role for recognized keys.
-- Added [offline storage-key rotation](design-notes/webhook-storage-key.md)
-  with a read-only preview, transactional updates and verification.
-- [Encrypt webhook signing secrets](README.md#signing-secret-storage) in Postgres.
-  Provision and back up the shared storage key before migration `81ad38dce14f`.
-  Stop the API and delivery workers during the upgrade.
+  validator context. Use `type` and `loc` in each issue. Invalid binary
+  input no longer needs to be encoded into the error response.
+
+### Webhook delivery and secrets
+
+- Operators must [approve exact webhook URLs](README.md#webhooks) on both
+  the API and delivery workers. This includes existing endpoints, retries
+  and replays. Compose approves the demo receiver by default.
+- The API and workers use a shared [storage key](README.md#signing-secret-storage)
+  to encrypt signing secrets in Postgres. Back it up separately. Use
+  [offline key rotation](design-notes/webhook-storage-key.md) to verify or
+  replace it without changing receiver credentials.
 - Webhook and admin callers can [rotate signing secrets](README.md#rotate-a-webhook-signing-secret)
-  with a dual-signature overlap and explicit completion or cancellation. Apply
-  migration `9bbce12f42a8` before upgrading the API and workers. Finish or cancel
-  pending rotations before downgrading, which drops pending secrets.
-- Business endpoints require bearer keys. Configure at least one role before
-  starting the native API and update clients to send the Authorization header.
-  Compose provisions keys automatically. See [API access](README.md#api-access).
-- Configure `WEBHOOK_ALLOWED_URLS` before upgrading the API and delivery workers.
-  Unlisted endpoints cannot be registered or contacted, including on retry and
-  replay. Compose approves its demo receiver by default. See [Webhooks](README.md#webhooks).
+  with a dual-signature overlap and explicit completion or cancellation.
+- Delivery workers discard cookies. Receivers relying on session cookies
+  must switch to [signature verification](README.md#signatures).
+
+### Logs, tracing and delivery history
+
+- Request logs include the permission result and the configured ID and role
+  for recognized keys. Update filters to use route templates for `path`.
+  Unknown paths and dynamic paths shed before routing use `<unmatched>`.
+  API server spans redact raw URL attributes.
+- Webhook transport failures retain the error category and omit raw
+  exception messages from logs, traces and new attempts. Existing history
+  remains unchanged.
 
 ## v0.5 (2026-12-23)
 
