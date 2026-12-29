@@ -318,6 +318,8 @@ def test_an_unhandled_error_is_logged_with_its_traceback_and_id(
     ]
     assert failed["level"] == "ERROR"
     assert failed["status"] == 500
+    assert failed["api_client_id"] == failed["api_role"] == "admin"
+    assert failed["api_access"] == "granted"
     assert "RuntimeError: database is on fire" in failed["exc"]
 
 

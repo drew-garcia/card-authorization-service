@@ -73,6 +73,7 @@ os.environ.setdefault("REDIS_URL", TEST_REDIS_URL)
 for role in ("ADMIN", "NETWORK", "READER", "WEBHOOK"):
     os.environ[f"API_{role}_KEY"] = secrets.token_urlsafe(32)
 os.environ["WEBHOOK_ENCRYPTION_KEY"] = secrets.token_hex(32)
+os.environ["API_CLIENTS_FILE"] = ""
 os.environ["API_KEY"] = os.environ["API_ADMIN_KEY"]
 os.environ["WEBHOOK_ALLOWED_URLS"] = json.dumps(["https://example.com/hooks"])
 

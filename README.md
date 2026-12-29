@@ -48,8 +48,8 @@ A recognized key without the required permission gets 403.
 | `API_WEBHOOK_KEY` | Manage webhook endpoints and signing secrets, inspect deliveries and replay events |
 | `API_ADMIN_KEY` | All of the above plus creating cards |
 
-Each key grants its role across the entire service. There is one key per role
-and no per-customer isolation. Use TLS outside local development. Keep
+Each key grants its role across the entire service. There is no per-customer
+isolation. Use TLS outside local development. Keep
 `/metrics`, `/healthz`, `/readyz` and the OpenAPI documentation on a trusted
 network because they remain unauthenticated. Webhook signing secrets are separate.
 
@@ -69,6 +69,35 @@ each role with `openssl rand -hex 32`. Restart all API workers after changes.
 The simulator and timing script read the client credential from the exported
 `API_KEY` variable. The simulator also sends it to an optional `--auth-url`,
 so only specify a trusted proxy.
+
+### Named API keys
+
+For separate credentials per caller, set `API_CLIENTS_FILE` to a private UTF-8
+JSON file. The API reads it at startup alongside any role keys above. You can
+also use the file alone. Keep it outside the repository. In Compose, mount
+it read-only into the API container alone and set `API_CLIENTS_FILE` there
+to the container path. Leave the shared demo volume for demo keys.
+
+Replace both placeholders with distinct keys from `openssl rand -hex 32`.
+
+```json
+[
+  {"id": "issuer-a-01", "role": "network", "key": "<first key>"},
+  {"id": "issuer-b-01", "role": "network", "key": "<second key>"}
+]
+```
+
+Use `network`, `reader`, `webhook` or `admin` as the role. These names are
+reserved as log IDs for the corresponding role keys. Choose unique, public
+IDs of 1–31 lowercase ASCII letters, digits, underscores or hyphens starting
+with a letter. Missing files, empty lists, invalid entries, duplicate IDs
+and reused keys prevent startup.
+
+To rotate a key, add a second entry with a fresh ID and the same role,
+restart all API workers, then switch the client. Check `api_client_id` in
+request logs before removing the old entry. Revocation takes effect on each
+worker when it restarts. To retire the last named key, unset
+`API_CLIENTS_FILE` and ensure at least one role key remains.
 
 ## Architecture
 
@@ -695,7 +724,7 @@ docker compose logs --no-log-prefix api delivery | jq -c 'select(.request_id == 
 
 | Line | Where | Key fields |
 | --- | --- | --- |
-| `request completed` / `request failed` (with `exc`) | every request | `method`, `path`, `status`, `duration_ms` |
+| `request completed` / `request failed` (with `exc`) | every request | `method`, `path`, `status`, `duration_ms`, plus `api_access` when access was checked and `api_client_id`, `api_role` for recognized keys |
 | `authorization decided` | `POST /authorizations` | `authorization_id`, `network_request_id`, `decision`, `decline_reason` |
 | `idempotency conflict` (WARNING) | 409 on a reused network ID | `network_request_id` |
 | `capture recorded` / `reversal recorded`, `... rejected` (WARNING) | captures, reversals | `authorization_id`, `released_cents`, `hold_status` / `status`, `reason` |
@@ -704,6 +733,8 @@ docker compose logs --no-log-prefix api delivery | jq -c 'select(.request_id == 
 
 Things to know:
 
+- `api_access` records the permission check (`missing`, `invalid`, `role_denied`
+  or `granted`). A granted request can still fail validation or a business rule.
 - A network retry (same `network_request_id`) is a new request with its own ID. Its
   `authorization decided` line has the original `authorization_id`, and the event keeps
   the first request's ID, since a retry writes no event. Follow retries by

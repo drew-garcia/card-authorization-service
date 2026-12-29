@@ -110,7 +110,13 @@ async def _send_plain_500(send: Send) -> None:
 
 
 def _fields(scope: Scope, status: int, started: float) -> dict[str, object]:
+    state = scope.get("state", {})
     return {
+        **{
+            k: state[k]
+            for k in ("api_access", "api_client_id", "api_role")
+            if k in state
+        },
         "method": scope["method"],
         "path": scope["path"],
         "status": status,

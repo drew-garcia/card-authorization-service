@@ -4,6 +4,9 @@ Each release is an annotated git tag on `main`. The numbers in brackets are pull
 
 ## Unreleased
 
+- [Named API keys](README.md#named-api-keys) let callers share a role with
+  separate credentials. Request logs include the permission result and the
+  configured ID and role for recognized keys.
 - Added [offline storage-key rotation](design-notes/webhook-storage-key.md)
   with a read-only preview, transactional updates and verification.
 - [Encrypt webhook signing secrets](README.md#signing-secret-storage) in Postgres.

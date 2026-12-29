@@ -1,8 +1,10 @@
 """The service's permission matrix, through real requests to the assembled app."""
 
+import json
 import os
 import secrets
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -10,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from authz.main import app
+from authz.settings import get_api_credentials
 
 # A valid key reaches body validation (422) or a lookup of a missing UUID (404).
 ROUTES = [
@@ -125,3 +128,58 @@ def test_denied_swipe_does_not_debit_or_claim_request_id(
         client.get(f"/cards/{card}", headers=bearer("reader")).json()["available_cents"]
         == 50
     )
+
+
+def test_named_clients_overlap_and_revoke_on_restart(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    json_logs: Callable[[], list[dict[str, Any]]],
+) -> None:
+    path = tmp_path / "clients.json"
+    monkeypatch.setenv("API_CLIENTS_FILE", str(path))
+    old, new = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    entries = [
+        {"id": "issuer-old", "role": "network", "key": old},
+        {"id": "issuer-new", "role": "network", "key": new},
+    ]
+    path.write_text(json.dumps(entries))
+
+    def check(
+        key: str, route: str, status: int, access: str, identity: str | None
+    ) -> None:
+        response = client.post(
+            route,
+            headers={
+                "Authorization": "Bearer " + key,
+                "X-API-Client-ID": "admin",
+                "X-API-Role": "admin",
+            },
+        )
+        assert response.status_code == status
+        [line] = [
+            line
+            for line in json_logs()
+            if line["msg"] == "request completed"
+            and line["request_id"] == response.headers["X-Request-ID"]
+        ]
+        assert line["api_access"] == access
+        assert line.get("api_client_id") == identity
+        assert line.get("api_role") == ("network" if identity else None)
+        assert key not in response.text
+
+    get_api_credentials.cache_clear()
+    try:
+        check(old, "/authorizations", 422, "granted", "issuer-old")
+        check(new, "/cards", 403, "role_denied", "issuer-new")
+        check(
+            os.environ["API_NETWORK_KEY"], "/authorizations", 422, "granted", "network"
+        )
+        path.write_text(json.dumps(entries[1:]))
+        check(old, "/authorizations", 422, "granted", "issuer-old")
+        get_api_credentials.cache_clear()
+        check(old, "/authorizations", 401, "invalid", None)
+        check(new, "/authorizations", 422, "granted", "issuer-new")
+        assert old not in str(json_logs()) and new not in str(json_logs())
+    finally:
+        get_api_credentials.cache_clear()

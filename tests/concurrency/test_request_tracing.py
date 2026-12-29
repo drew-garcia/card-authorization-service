@@ -16,11 +16,13 @@ reset), some authorization would be logged or stored under the wrong ID.
 import asyncio
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -182,3 +184,61 @@ def test_one_request_id_follows_each_swipe_from_request_to_webhook(
         assert trail[2]["authorization_id"] == authorization_id
         assert trail[2]["endpoint_id"] == str(endpoint.id)
         assert trail[2]["event_type"] == "authorization.approved"
+
+
+async def _mixed_access(
+    base_url: str, run: str, tokens: tuple[str, ...]
+) -> list[httpx.Response]:
+    async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
+        return await asyncio.gather(
+            *(
+                client.get(
+                    f"/cards/{uuid4()}",
+                    headers={
+                        "Authorization": f"Bearer {tokens[i % len(tokens)]}",
+                        "X-Request-ID": f"{run}-{i}",
+                    },
+                )
+                for i in range(30)
+            )
+        )
+
+
+def test_concurrent_access_logs_keep_identities_separate(
+    start_server: Callable[..., AbstractContextManager[tuple[str, Path]]],
+    tmp_path: Path,
+) -> None:
+    run = str(uuid4())
+    a, b = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    path = tmp_path / "clients.json"
+    path.write_text(
+        json.dumps(
+            [
+                {"id": "reader-a", "role": "reader", "key": a},
+                {"id": "reader-b", "role": "reader", "key": b},
+            ]
+        )
+    )
+    tokens = (a, b, os.environ["API_NETWORK_KEY"], "invalid")
+    with start_server(workers=4, env={"API_CLIENTS_FILE": str(path)}) as (url, log):
+        responses = asyncio.run(_mixed_access(url, run, tokens))
+
+    # Wait for shutdown above so even the last response has its log line.
+    lines = {
+        line["request_id"]: line
+        for line in _json_lines(log)
+        if line["msg"] == "request completed"
+    }
+    expected = (
+        (404, "granted", "reader-a", "reader"),
+        (404, "granted", "reader-b", "reader"),
+        (403, "role_denied", "network", "network"),
+        (401, "invalid", None, None),
+    )
+    for i, response in enumerate(responses):
+        line = lines[f"{run}-{i}"]
+        status, access, identity, role = expected[i % len(tokens)]
+        assert line["status"] == response.status_code == status
+        assert line["api_access"] == access
+        assert line.get("api_client_id") == identity
+        assert line.get("api_role") == role
