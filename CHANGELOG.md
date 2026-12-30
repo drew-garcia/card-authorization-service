@@ -1,6 +1,17 @@
 # Changelog
 
-Each release is an annotated git tag on `main`. The numbers in brackets are pull requests.
+Each release has an annotated Git tag. The repository's squash-merge rule can
+leave the tag on its release commit while `main` holds the same file tree in a
+combined commit. The numbers in brackets are pull requests.
+
+## v0.9
+
+### Performance and recovery
+
+- Added an isolated k6 driver that requires a throwaway PostgreSQL database and a separate Redis database. It preserves the existing Compose stack data and checks invariants after every run.
+- Measured the swipe-only latency limit on the four-CPU host. At 40 swipes/s, both 60-second runs met p99 under 100 ms with no steady-phase errors. A 60 swipes/s run missed both thresholds. The mixed network workload still misses its decision latency target.
+- Added a Compose PostgreSQL backup and restore drill. It restores into a new database, checks row counts, upgrades the copy, verifies webhook signing secrets and checks invariants. A 102,000-swipe copy passed. A disposable v0.8-to-v0.7 schema rollback and re-upgrade passed.
+- Documented the benchmark scope, backup procedure and recovery limits in [v0.9 performance and recovery verification](design-notes/v09-performance-recovery.md).
 
 ## v0.8
 
