@@ -8,6 +8,11 @@ It stays correct under concurrency, retries and failures: one run of 102,000
 simulated swipes broke no invariant ([Results](#results)). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
 
+The [v0.9 performance and recovery report](design-notes/v09-performance-recovery.md)
+records isolated k6 results, a 102,000-swipe database restore drill and the
+limits of those checks. Its benchmark driver uses a disposable database and
+leaves the existing Compose stack data in place.
+
 Upgrading an existing v0.5 installation? Follow the [v0.6 upgrade and
 rollback guide](design-notes/upgrade-v06.md) before starting the new services.
 
