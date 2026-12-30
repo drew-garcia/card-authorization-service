@@ -2,6 +2,14 @@
 
 Each release is an annotated git tag on `main`. The numbers in brackets are pull requests.
 
+## v0.8
+
+### Review and investigation
+
+- Added an administrator review queue for flagged authorizations and advices. Resolutions record the reviewer, outcome, note and time. A review can be resolved once, and the resolution is immutable in PostgreSQL.
+- Added read endpoints for authorization details, events, and a card's authorizations, holds and ledger transactions.
+- Added regression tests for review resolution and investigation reads.
+
 ## v0.7
 
 ### Correctness

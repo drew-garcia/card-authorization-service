@@ -360,6 +360,37 @@ class AdviceRow(SQLModel, table=True):
     )
 
 
+class ReviewResolutionRow(SQLModel, table=True):
+    """Immutable operator decision for one flagged authorization or advice."""
+
+    __tablename__ = "review_resolutions"  # pyright: ignore[reportAssignmentType]
+    __table_args__ = (
+        CheckConstraint(
+            "source_type IN ('authorization', 'advice')", name="ck_review_source_type"
+        ),
+        CheckConstraint(
+            "outcome IN ('confirmed', 'dismissed', 'escalated')",
+            name="ck_review_outcome",
+        ),
+        UniqueConstraint(
+            "source_type", "source_id", name="uq_review_resolution_source"
+        ),
+    )
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    source_type: str = Field(sa_type=Text)
+    source_id: UUID
+    reviewer_id: str = Field(sa_type=Text)
+    outcome: str = Field(sa_type=Text)
+    note: str = Field(sa_type=Text)
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=True), nullable=False, server_default=func.now()
+        ),
+    )
+
+
 # The ledger. Every movement of money is one ledger transaction made of signed
 # entries that sum to zero (hard rule 5): money leaves one account and arrives
 # in another, so it is never created or destroyed. A capture posts

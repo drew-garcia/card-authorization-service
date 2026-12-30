@@ -11,7 +11,16 @@ from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from sqlalchemy.exc import OperationalError
 
 from authz import __version__, metrics
-from authz.api import advices, authorizations, cards, health, holds, webhooks
+from authz.api import (
+    advices,
+    authorizations,
+    cards,
+    health,
+    holds,
+    investigation,
+    reviews,
+    webhooks,
+)
 from authz.api import metrics as metrics_route
 from authz.api.access import ACCESS_ERRORS
 from authz.api.errors import database_unavailable_handler
@@ -122,6 +131,8 @@ app.include_router(cards.router, responses=BUSINESS_ERRORS)
 app.include_router(authorizations.router, responses=BUSINESS_ERRORS)
 app.include_router(holds.router, responses=BUSINESS_ERRORS)
 app.include_router(advices.router, responses=BUSINESS_ERRORS)
+app.include_router(reviews.router, responses=BUSINESS_ERRORS)
+app.include_router(investigation.router, responses=BUSINESS_ERRORS)
 app.include_router(webhooks.router, responses=BUSINESS_ERRORS)
 app.include_router(health.router)
 app.include_router(metrics_route.router)

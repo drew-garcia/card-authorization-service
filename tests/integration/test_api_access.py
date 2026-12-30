@@ -24,6 +24,15 @@ ROUTES = [
     ("POST", "/captures", {"network"}, 422),
     ("POST", "/reversals", {"network"}, 422),
     ("POST", "/advices", {"network"}, 422),
+    ("GET", "/reviews", set(), 200),
+    ("GET", "/reviews/{source_type}/{source_id}", set(), 404),
+    ("GET", "/reviews/{source_type}/{source_id}/history", set(), 404),
+    ("POST", "/reviews/{source_type}/{source_id}/resolve", set(), 422),
+    ("GET", "/authorizations/{authorization_id}", {"reader"}, 404),
+    ("GET", "/authorizations/{authorization_id}/events", {"reader"}, 404),
+    ("GET", "/cards/{card_id}/authorizations", {"reader"}, 404),
+    ("GET", "/cards/{card_id}/holds", {"reader"}, 404),
+    ("GET", "/cards/{card_id}/transactions", {"reader"}, 404),
     ("POST", "/webhook-endpoints", {"webhook"}, 422),
     ("POST", "/webhook-endpoints/{endpoint_id}/rotations", {"webhook"}, 404),
     (
@@ -48,7 +57,13 @@ def test_access_matrix(
 ) -> None:
     del client.headers["Authorization"]
     url = path.format(
-        card_id=uuid4(), endpoint_id=uuid4(), event_id=uuid4(), rotation_id=uuid4()
+        card_id=uuid4(),
+        endpoint_id=uuid4(),
+        event_id=uuid4(),
+        rotation_id=uuid4(),
+        source_type="advice",
+        source_id=uuid4(),
+        authorization_id=uuid4(),
     )
     missing = client.request(method, url)
     assert missing.status_code == 401
@@ -193,7 +208,13 @@ def test_named_clients_overlap_and_revoke_on_restart(
 )
 def test_access_precedes_body_parsing(client: TestClient, path: str) -> None:
     del client.headers["Authorization"]
-    url = path.format(endpoint_id=uuid4(), event_id=uuid4(), rotation_id=uuid4())
+    url = path.format(
+        endpoint_id=uuid4(),
+        event_id=uuid4(),
+        rotation_id=uuid4(),
+        source_type="advice",
+        source_id=uuid4(),
+    )
     client.headers["Content-Type"] = "application/json"
     for headers, expected in (
         ({}, 401),
