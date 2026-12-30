@@ -97,6 +97,21 @@ def test_the_sixth_swipe_in_ten_minutes_is_declined_and_recorded(
     assert counts["authorization.approved"] == (5, 5)
 
 
+def test_partially_restored_redis_window_cannot_admit_a_sixth_swipe(
+    client: TestClient, make_card: MakeCard, redis_client: redis.Redis
+) -> None:
+    card = make_card(100_000)
+    for index in range(5):
+        assert swipe(client, card, f"partial-{index}")["decision"] == "approved"
+    times = f"velocity:{{{card}}}:times"
+    amounts = f"velocity:{{{card}}}:amounts"
+    redis_client.zrem(times, "partial-4")
+    redis_client.hdel(amounts, "partial-4")
+    assert slots(redis_client, card) == 4
+    assert swipe(client, card, "partial-sixth")["decline_reason"] == "velocity_exceeded"
+    assert slots(redis_client, card) == 5
+
+
 def test_the_daily_amount_is_enforced(client: TestClient, make_card: MakeCard) -> None:
     card_id = make_card(1_000_000)
     assert swipe(client, card_id, "r0", 400_00)["decision"] == "approved"
