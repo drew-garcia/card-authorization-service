@@ -211,11 +211,10 @@ def _decide(
         .values(available_cents=col(CardRow.available_cents) - request.amount_cents)
         .returning(col(CardRow.available_cents))
     )
-    if not isinstance(reservation, Admitted):
-        # Also cover fail-open approvals and periods with limits disabled.
-        statement = statement.values(
-            velocity_revision=col(CardRow.velocity_revision) + 1
-        )
+    # Each committed approval advances the durable revision. Redis may lose
+    # only some recent writes while retaining a nonempty, internally consistent
+    # window. The next swipe then sees a stale marker and restores from Postgres.
+    statement = statement.values(velocity_revision=col(CardRow.velocity_revision) + 1)
     new_balance_cents = session.exec(statement).scalar_one_or_none()
 
     if new_balance_cents is not None:

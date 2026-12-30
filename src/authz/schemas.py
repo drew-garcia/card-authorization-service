@@ -56,6 +56,34 @@ class Card(BaseModel):
     available_cents: int
 
 
+class ReviewItem(BaseModel):
+    source_type: Literal["authorization", "advice"]
+    source_id: UUID
+    authorization_id: UUID
+    card_id: UUID
+    network_request_id: str
+    amount_cents: int
+    review_reason: str
+    created_at: datetime
+    resolution: "ReviewResolution | None" = None
+
+
+class ReviewResolutionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    outcome: Literal["confirmed", "dismissed", "escalated"]
+    note: Annotated[str, StringConstraints(min_length=1, max_length=1000)]
+
+
+class ReviewResolution(BaseModel):
+    id: UUID
+    source_type: Literal["authorization", "advice"]
+    source_id: UUID
+    reviewer_id: str
+    outcome: Literal["confirmed", "dismissed", "escalated"]
+    note: str
+    created_at: datetime
+
+
 # Literal types give a closed set of values: pyright flags typos, and /docs
 # lists the allowed strings in the response schema.
 Decision = Literal["approved", "declined"]

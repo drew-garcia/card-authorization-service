@@ -237,6 +237,38 @@ def test_database_refuses_to_unbalance_a_committed_transaction(
             s.commit()
 
 
+def test_database_checks_both_sides_when_entry_moves_between_transactions(
+    engine: Engine, client: TestClient, make_card: MakeCard
+) -> None:
+    for index in range(3):
+        card = make_card(BALANCE_CENTS)
+        assert (
+            capture(
+                client,
+                approve(client, card, f"move-{index}"),
+                capture_id=f"move-cap-{index}",
+            ).status_code
+            == 200
+        )
+    with Session(engine) as session:
+        session.execute(
+            text("""
+            UPDATE ledger_entries SET ledger_transaction_id = (
+                SELECT id FROM ledger_transactions WHERE capture_id = (
+                    SELECT id FROM captures WHERE network_capture_id = 'move-cap-2'
+                )
+            ) WHERE (account, ledger_transaction_id) IN (
+                ('merchant_settlement', (SELECT id FROM ledger_transactions WHERE
+                    capture_id = (SELECT id FROM captures WHERE network_capture_id = 'move-cap-0'))),
+                ('card_spend', (SELECT id FROM ledger_transactions WHERE
+                    capture_id = (SELECT id FROM captures WHERE network_capture_id = 'move-cap-1')))
+            )
+        """)
+        )
+        with pytest.raises(IntegrityError, match="unbalanced"):
+            session.commit()
+
+
 def test_card_spend_entry_needs_a_card(
     engine: Engine, client: TestClient, authorization_id: str
 ) -> None:

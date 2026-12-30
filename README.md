@@ -40,6 +40,24 @@ health and `docker compose logs -f api` follows its [JSON logs](#logs).
 
 ## API access
 
+### Review and investigation
+
+Administrators can list flagged decisions with `GET /reviews?status=open&limit=50&offset=0`.
+Use `status=resolved` or `status=all` to inspect completed work. Each item has a
+`source_type` (`authorization` or `advice`) and a `source_id`. Read one at
+`GET /reviews/{source_type}/{source_id}` and its resolution history at
+`GET /reviews/{source_type}/{source_id}/history`. Resolve once with
+`POST /reviews/{source_type}/{source_id}/resolve` and a JSON body such as
+`{"outcome":"escalated","note":"Investigate overspend"}`. Allowed outcomes are
+`confirmed`, `dismissed` and `escalated`. The API records the authenticated
+client ID as reviewer. A second resolution returns 409.
+
+Reader and administrator keys can inspect `GET /authorizations/{id}` and
+`GET /authorizations/{id}/events`, plus `GET /cards/{id}/authorizations`,
+`GET /cards/{id}/holds` and `GET /cards/{id}/transactions`. Card history
+endpoints accept `limit` (1–100) and `offset`. These are read-only views.
+
+
 Send one `Authorization: Bearer <key>` header. In `/docs`, choose **Authorize**
 and paste the key alone. Missing or invalid keys get 401 with a Bearer challenge.
 A recognized key without the required permission gets 403. Business routes
