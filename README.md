@@ -8,6 +8,10 @@ It stays correct under concurrency, retries and failures: one run of 102,000
 simulated swipes broke no invariant ([Results](#results)). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
 
+For a short tour, see the [v1.0 overview](docs/v1-overview.md) and
+[five-minute demo](docs/demo-v1.md). They summarize what this portfolio
+service supports and where its measured limits are.
+
 The [v0.9 performance and recovery report](design-notes/v09-performance-recovery.md)
 records isolated k6 results, a 102,000-swipe database restore drill and the
 limits of those checks. Its benchmark driver uses a disposable database and
@@ -21,6 +25,7 @@ rollback guide](design-notes/upgrade-v06.md) before starting the new services.
 | I want to... | Needs | Run | Then |
 |---|---|---|---|
 | Try the whole system | Docker | `docker compose up -d --wait` | API on <http://localhost:8080> (docs at `/docs`), fake customer's stats on <http://localhost:9000/stats> |
+| Demonstrate a swipe through settlement | Docker, curl, jq, Python 3 | `docker compose up -d --build --wait && scripts/demo_v1.sh` | Card balance, replay, capture, reversal, ledger and events are checked; see the [walkthrough](docs/demo-v1.md) |
 | Simulate a card network against it and check every invariant | Docker | `docker compose run --rm --build simulate` | exit code 0 = every check passed; reports in `simulator-runs/compose/` |
 | Watch it work | Docker | `docker compose up -d --wait`, then a simulation | Grafana dashboard on <http://localhost:3000>, traces on <http://localhost:16686> (see [Metrics, dashboard and alerts](#metrics-dashboard-and-alerts)) |
 | Develop | Docker, [uv](https://docs.astral.sh/uv/) | see [Running locally](#running-locally) | API on <http://localhost:8000> with reload |
@@ -45,6 +50,13 @@ health and `docker compose logs -f api` follows its [JSON logs](#logs).
 
 ## API access
 
+Send one `Authorization: Bearer <key>` header. In `/docs`, choose **Authorize**
+and paste the key alone. Missing or invalid keys get 401 with a Bearer challenge.
+A recognized key without the required permission gets 403. Business routes
+check permissions before reading the request body, so malformed JSON returns
+422 only after access is granted. The outer load limiter can still return
+503 before the route runs.
+
 ### Review and investigation
 
 Administrators can list flagged decisions with `GET /reviews?status=open&limit=50&offset=0`.
@@ -61,14 +73,6 @@ Reader and administrator keys can inspect `GET /authorizations/{id}` and
 `GET /authorizations/{id}/events`, plus `GET /cards/{id}/authorizations`,
 `GET /cards/{id}/holds` and `GET /cards/{id}/transactions`. Card history
 endpoints accept `limit` (1–100) and `offset`. These are read-only views.
-
-
-Send one `Authorization: Bearer <key>` header. In `/docs`, choose **Authorize**
-and paste the key alone. Missing or invalid keys get 401 with a Bearer challenge.
-A recognized key without the required permission gets 403. Business routes
-check permissions before reading the request body, so malformed JSON returns
-422 only after access is granted. The outer load limiter can still return
-503 before the route runs.
 
 Routes that accept JSON allow up to 65,536 bytes (64 KiB) per request by
 default, including whitespace. Set `MAX_REQUEST_BODY_BYTES` to a positive
@@ -523,8 +527,9 @@ outage test: [design-notes/redis-failure-policy.md](design-notes/redis-failure-p
 If we don't answer a swipe within the network's 1 s, the network **stands in**. It
 approves small swipes itself (up to $50 in the simulator) and declines the rest,
 then sends us the decision with `POST /advices`. The merchant has already been
-told, so we never refuse an advice; we reconcile it with whatever we have for the
-same `network_request_id`:
+told, so an advice for a known card is binding; we reconcile it with whatever
+we have for the same `network_request_id`. An advice for an unknown card
+returns 404 and is not recorded, because this project has no suspense account.
 
 | Ours | Advice | Outcome | Money |
 |---|---|---|---|
