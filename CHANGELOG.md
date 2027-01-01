@@ -4,6 +4,13 @@ Each release has an annotated Git tag. The repository's squash-merge rule can
 leave the tag on its release commit while `main` holds the same file tree in a
 combined commit. The numbers in brackets are pull requests.
 
+## v1.0 (proposed)
+
+- Added a concise [architecture and support overview](docs/v1-overview.md) that separates implemented behavior from measured capacity and remaining limits.
+- Added a [five-minute local demo](docs/demo-v1.md) and a repeatable script for authorization replay, partial capture, reversal, ledger reads and event inspection.
+- Corrected the stand-in advice documentation to describe the existing 404 response for unknown cards.
+- Verified the v0.9 release checks before preparing this milestone. No authorization or money-handling behavior changed in v1.0.
+
 ## v0.9
 
 ### Performance and recovery
